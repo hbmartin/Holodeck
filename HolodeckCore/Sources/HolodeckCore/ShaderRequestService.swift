@@ -67,6 +67,11 @@ nonisolated public struct ShaderRequestConfiguration: Codable, Sendable, Equatab
     }
 }
 
+nonisolated private struct RequestWorkerReplyLimitError: LocalizedError, Sendable {
+    let message: String
+    var errorDescription: String? { message }
+}
+
 nonisolated struct RequestWorkerEvent: Decodable, Sendable {
     var event: String
     var recoveryRequired: Bool?
@@ -82,6 +87,7 @@ nonisolated struct RequestWorkerEvent: Decodable, Sendable {
     var failureError: Error? {
         guard event == "failure" else { return nil }
         let detail = message ?? "Shader worker failed"
+        if failureKind == "malformedImplementationReply" { return RequestWorkerReplyLimitError(message: detail) }
         if failureKind == "checkoutCleanup", recoveryRequired == true { return RequestWorkerEvidenceError(cause: detail) }
         if recoveryRequired == true { return RequestWorkerTeardownError(cause: detail) }
         if failureKind == "supervision" || failureKind == "interrupted" {
@@ -294,9 +300,46 @@ public actor ShaderRequestService {
 
     private var schedulingWakeupPending = false
     private var schedulingDeferred = false
-    private struct ClarificationAnswer: Encodable, Sendable {
-        let answer: String
-        let clarification: ShaderClarification?
+    private struct ClarificationHistory: Codable, Sendable {
+        struct Round: Codable, Sendable {
+            let question: String?
+            let options: [String]
+            let answer: String
+
+            init(answer: String, clarification: ShaderClarification?) {
+                question = clarification?.question
+                options = clarification?.options ?? []
+                self.answer = answer
+            }
+        }
+
+        enum CodingKeys: String, CodingKey { case clarifications }
+        enum LegacyKeys: String, CodingKey { case answer, clarification }
+        var clarifications: [Round] = []
+
+        init(from decoder: any Decoder) throws {
+            if let answer = try? decoder.singleValueContainer().decode(String.self) {
+                clarifications = [.init(answer: answer, clarification: nil)]
+            } else {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                if container.contains(.clarifications) {
+                    clarifications = try container.decode([Round].self, forKey: .clarifications)
+                } else {
+                    let legacy = try decoder.container(keyedBy: LegacyKeys.self)
+                    clarifications = [.init(answer: try legacy.decode(String.self, forKey: .answer),
+                                            clarification: try legacy.decodeIfPresent(ShaderClarification.self, forKey: .clarification))]
+                }
+            }
+        }
+
+        private init() {}
+
+        static func read(at url: URL) throws -> Self {
+            let bytes: Data
+            do { bytes = try Data(contentsOf: url) }
+            catch let error as CocoaError where error.code == .fileReadNoSuchFile { return Self() }
+            return try JSONDecoder().decode(Self.self, from: bytes)
+        }
     }
 
     /// Caller drafts never enter accepted state while the writer is suspended.
@@ -2265,7 +2308,10 @@ public actor ShaderRequestService {
                     try await completeConfigurationRepair(key, lease: lease)
                 } else if entry.disposition == .retainResult {
                     try await journalChange("retire worker operation", in: journal) { try RequestWorkerOperation.retire(in: journal) }
-                } else if entry.disposition != .detach, try RequestWorkerOperation.read(in: journal) != nil {
+                } else if entry.disposition != .detach, let operation = try RequestWorkerOperation.read(in: journal) {
+                    if operation.phase == .paused, let message = operation.replyLimitMessage, localRecoveryAttempt == nil {
+                        throw RequestWorkerReplyLimitError(message: message)
+                    }
                     guard let target = entry.configuration else { throw RequestWorkerOwnershipError() }
                     let saved = try Self.savedConfiguration(in: journal)
                     guard saved.map({ Self.samePublicationCheckout($0, target) }) == true else { throw RequestWorkerOwnershipError() }
@@ -2858,6 +2904,12 @@ public actor ShaderRequestService {
                     try await finishWorkerOperation(attempt, journal: journal)
                 }
                 try checkExecution(operation)
+                if let limit = error as? RequestWorkerReplyLimitError {
+                    attempt.phase = .paused
+                    attempt.replyLimitMessage = limit.message
+                    try await saveOperation(attempt, in: journal)
+                    throw error
+                }
                 guard let fault = error as? RequestWorkerSupervisionError else {
                     if !Self.requiresCheckoutRecovery(error) && !(error is RequestPersistence.Fault) {
                         try await finishWorkerOperation(attempt, journal: journal)
@@ -3175,7 +3227,7 @@ public actor ShaderRequestService {
             let canInspect = candidateID.flatMap { records[$0] } != nil ||
                 (operation == "requestSubmit" && payload.request.flatMap { acceptedPerformanceID($0, deviceID: deviceID) } != nil)
             let unchanged: Bool
-            if canInspect {
+            if operation != "requestAnswer", canInspect {
                 let proposal = try controlProposal(operation: operation, payload: payload, deviceID: deviceID)
                 unchanged = proposal.files.isEmpty && proposal.configuration == nil && proposal.acknowledgements == nil && proposal.records.allSatisfy { records[$0.key] == $0.value }
             } else { unchanged = false }
@@ -3229,8 +3281,10 @@ public actor ShaderRequestService {
         } else if operation == "requestAnswer" {
             guard record.status.stage == .awaitingClarification, let answer = payload.answer,
                   !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, answer.utf8.count <= 16_384 else { throw ShaderRequestError.invalidRequest }
-            let response = ClarificationAnswer(answer: answer, clarification: record.status.clarification)
-            files.append(.init(url: folder(id).appendingPathComponent("answer.json"), value: response))
+            let url = folder(id).appendingPathComponent("answer.json")
+            var history = try ClarificationHistory.read(at: url)
+            history.clarifications.append(.init(answer: answer, clarification: record.status.clarification))
+            files.append(.init(url: url, value: history))
             record.status.clarification = nil
             Self.setStatus(&record, stage: .queued, message: "Ready to continue after clarification")
         } else if record.status.stage == .awaitingActivation {
@@ -3373,7 +3427,8 @@ public actor ShaderRequestService {
     }
     private static func requiresCheckoutRecovery(_ error: Error) -> Bool {
         if let reported = error as? ReportedRetirementFailure { return requiresCheckoutRecovery(reported.underlying) }
-        return error is RequestWorkerEvidenceError || error is RequestWorkerOwnershipError || error is RequestWorkerTeardownError || error is RequestWorkerSupervisionError
+        return error is RequestWorkerEvidenceError || error is RequestWorkerOwnershipError || error is RequestWorkerTeardownError ||
+            error is RequestWorkerSupervisionError || error is RequestWorkerReplyLimitError
     }
     private func cleanup(_ id: UUID, operation: UUID) async {
         guard let record = records[id] else { finishWorker(id); return }
