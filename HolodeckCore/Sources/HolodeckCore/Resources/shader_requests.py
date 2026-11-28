@@ -29,6 +29,7 @@ PATCH_DIFF_OPTIONS = ("--no-ext-diff", "--no-textconv", "--no-color", "--src-pre
 TRACKED_PATCH_CONFLICT = "(tracked patch)"
 DEFAULT_CONFLICT_MARKER_WIDTH = 7
 GIT_CONFLICT_LABELS = {b"<": b"ours", b"|": b"base", b">": b"theirs"}
+MALFORMED_REPLY_LIMIT = 3
 REVERIFIED_SUMMARY = "Verified again after activation repair; no further source changes were necessary."
 
 
@@ -37,6 +38,10 @@ class CandidateError(RuntimeError):
 
 
 class WorkspaceTypeError(CandidateError):
+    pass
+
+
+class MalformedImplementationReply(CandidateError):
     pass
 
 
@@ -58,6 +63,10 @@ globals().update({name: getattr(processes, name) for name in processes.__all__})
 
 
 class CleanupError(OperationalError):
+    pass
+
+
+class ImplementationReplyLimit(OperationalError):
     pass
 
 
@@ -537,7 +546,8 @@ class Worker:
         patch, untracked = self.read_candidate_checkpoint()
         conflicts = {}
         if patch:
-            result = self.git("apply", "--3way", "--whitespace=nowarn", "-", input=patch, raw=True, check=False)
+            result = self.git("apply", "--3way", "--whitespace=nowarn", "--no-ignore-whitespace", "-",
+                              input=patch, raw=True, check=False)
             if result.returncode:
                 message = "Reapplying checkpoint requires conflict resolution by Codex."
                 if result.stderr:
@@ -597,7 +607,7 @@ class Worker:
         path_list = b"".join(os.fsencode(name) + b"\0" for name in paths)
         attributes = self.git("check-attr", "-z", "--stdin", "conflict-marker-size", input=path_list, raw=True).split(b"\0")
         return {os.fsdecode(name): int(value) for name, value in zip(attributes[::3], attributes[2::3])
-                if value.isdigit() and len(value) < 10 and int(value) > 0}
+                if re.fullmatch(rb"\+?[0-9]{1,9}", value) and int(value) > 0}
 
     @staticmethod
     def saved_marker_widths(entry):
@@ -619,13 +629,22 @@ class Worker:
                 raise CandidateError("Restore a regular file before resolving the merge conflict: " + name) from error
             saved_widths = self.saved_marker_widths(conflicts[name])
             known_widths = saved_widths | {DEFAULT_CONFLICT_MARKER_WIDTH, widths.get(name, DEFAULT_CONFLICT_MARKER_WIDTH)}
+            blocks = {}
             for line in data.splitlines():
                 marker, _, label = line.partition(b" ")
-                git_label = GIT_CONFLICT_LABELS.get(marker[:1])
-                # A separator alone is ambiguous with an ordinary source banner.
-                if git_label is None or marker.count(marker[:1]) != len(marker):
+                kind, width = marker[:1], len(marker)
+                if kind not in (b"<", b"|", b"=", b">") or marker.count(kind) != width:
                     continue
-                if len(marker) in known_widths or (not saved_widths and label == git_label):
+                # Git apply's labeled delimiters also identify incomplete blocks.
+                if label == GIT_CONFLICT_LABELS.get(kind):
+                    raise CandidateError("Remove merge conflict markers from " + name)
+                if width < DEFAULT_CONFLICT_MARKER_WIDTH and width not in known_widths:
+                    continue
+                if kind == b"<":
+                    blocks[width] = False
+                elif kind == b"=" and line == marker and width in blocks:
+                    blocks[width] = True
+                elif kind == b">" and blocks.pop(width, False):
                     raise CandidateError("Remove merge conflict markers from " + name)
 
     def accept_restore_resolution(self, outcome, conflicts):
@@ -1131,13 +1150,50 @@ class Worker:
                     except ValueError:
                         emit("log", text=line[:32000])
                 code = child.command_returncode
-        if code or not output.exists():
+        if code or (label != "implementation" and not output.exists()):
             tail = (self.directory / f"{label}-stderr.log").read_text()[-4000:]
             raise OperationalError(f"Codex {label} failed ({code}): {tail}")
         try:
             return json.loads(output.read_text())
+        except FileNotFoundError as error:
+            if label == "implementation":
+                raise MalformedImplementationReply("The Codex implementation reply is missing") from error
+            raise
         except ValueError as error:
+            if label == "implementation":
+                raise MalformedImplementationReply("The Codex implementation reply is not valid JSON") from error
             raise OperationalError("Codex returned malformed structured output") from error
+
+    @staticmethod
+    def validate_implementation_reply(outcome, conflicts):
+        def strings(value):
+            return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+        if not isinstance(outcome, dict):
+            raise MalformedImplementationReply("The Codex implementation reply must be a JSON object")
+        status = outcome.get("status")
+        if status == "needsClarification":
+            question = outcome.get("question")
+            if not isinstance(question, str) or not question.strip():
+                raise MalformedImplementationReply("The Codex implementation reply needs a nonblank question")
+            if not strings(outcome.get("options")):
+                raise MalformedImplementationReply("The Codex implementation reply needs an array of string options")
+        elif status == "completed":
+            shader_id = outcome.get("shaderID")
+            fields = {
+                "shaderID": isinstance(shader_id, str) and len(shader_id) <= 100 and re.fullmatch(SHADER_ID_PATTERN, shader_id),
+                "outputKind": outcome.get("outputKind") in ("new", "edited"),
+                "changed": type(outcome.get("changed")) is bool,
+                "summary": isinstance(outcome.get("summary"), str),
+                "approximations": strings(outcome.get("approximations")),
+            }
+            if conflicts:
+                fields["resolvedRestoreConflicts"] = strings(outcome.get("resolvedRestoreConflicts"))
+            invalid = [name for name, valid in fields.items() if not valid]
+            if invalid:
+                raise MalformedImplementationReply("The Codex implementation reply has invalid or missing fields: " + ", ".join(invalid))
+        else:
+            raise MalformedImplementationReply("The Codex implementation reply must have status completed or needsClarification")
 
     def repair_prompt_context(self, repair):
         base = self.checkpoint["base"]
@@ -1175,11 +1231,15 @@ class Worker:
         context = dict(self.request["context"])
         context.pop("screenshot", None)
         answer_path = self.directory / "answer.json"
-        answer = json.loads(answer_path.read_text()) if answer_path.exists() else None
-        clarification = None
-        if isinstance(answer, dict):
-            clarification = answer.get("clarification")
-            answer = answer.get("answer")
+        saved_answer = json.loads(answer_path.read_text()) if answer_path.exists() else None
+        if isinstance(saved_answer, dict) and "clarifications" in saved_answer:
+            clarifications = saved_answer["clarifications"]
+        elif isinstance(saved_answer, dict):
+            clarifications = [{**(saved_answer.get("clarification") or {}), "answer": saved_answer["answer"]}]
+        else:
+            clarifications = [{"answer": saved_answer}] if isinstance(saved_answer, str) else []
+        latest = clarifications[-1] if clarifications else {}
+        clarification = {"question": latest["question"], "options": latest.get("options", [])} if latest.get("question") is not None else None
         repair_path = self.directory / "repair.json"
         repair = json.loads(repair_path.read_text()) if repair_path.exists() else None
         if conflicts:
@@ -1204,6 +1264,7 @@ Choose any ONE existing shader ID to EDIT, retaining its ID, or create ONE unuse
 The user is viewing the captured source below; the checkout is latest origin/main and may differ. Preserve intervening edits.
 If the context was deleted, recreate under a fresh ID.
 Ask a concise clarification only if intent is ambiguous. Unsupported audio/textures/multipass/app capabilities must be approximated using this runtime and disclosed.
+Use the ordered clarifications and answers to preserve the user's decisions from earlier rounds.
 New output: append to index.shaders and relevant EXISTING collections; preserve the default and existing ordering. Generate a name, metadata and discovery tags/moods/motion. If editing an unlisted existing shader, append its ID too so the TV can download it.
 In shader metadata, colors contains exactly two RGB triples for the preview gradient. Each component is a number between 0 and 1.
 Allowed changes: one primary shader body/metadata, index membership, canonical shared helpers, and DATA ONLY in sourceRequirements/upstreamRequirements of authoring.json. Preserve schemaVersion and regressionProfiles.
@@ -1212,10 +1273,11 @@ No tooling, test logic, other shader bodies, originals, previews, or app changes
 For PERFORMANCE purpose: optimize the context ID (unless deleted), preserve composition/colors/motion/detail for all affected shaders; report no changes if latest already addresses the old evidence. Timings refer to the observed old source, not necessarily latest.
 For activation repair: repair the failed OUTPUT ID from the diagnostic, preserving the creative intent. Recreate it if deleted. Classification belongs to the logical request: retain "new" for an output this request already created and published. The changed flag describes only this candidate diff; the host records earlier changes too.
 GPU access can be unavailable inside the implementation sandbox. Do not render or run GPU/Xcode tests yourself; the unsandboxed host performs all technical/GPU/image checks independently.
-Make one candidate and return the schema. A host independently verifies and reviews it. No attempt/time budget.
+Make one candidate and return the schema. A host independently verifies and reviews it. Shader verification repairs have no attempt or time budget.
 An unchanged existing shader may be successful if it already satisfies the prompt. Do not fabricate an empty change.
 """ + json.dumps({"request": {k: v for k, v in self.request.items() if k != "context"},
-                          "capturedContext": context, "answer": answer, "clarification": clarification, "activationRepair": repair,
+                          "capturedContext": context, "answer": latest.get("answer"), "clarification": clarification,
+                          "clarifications": clarifications, "activationRepair": repair,
                           "previousOutput": self.checkpoint.get("outcome"), "previousPublication": self.previous_publication(),
                           "verificationFeedback": feedback,
                           "scopeRecovery": self.checkpoint.get("scopeRecovery"),
@@ -1321,7 +1383,7 @@ An unchanged existing shader may be successful if it already satisfies the promp
         else:
             raise CleanupError("Invalid pending verification check")
 
-    def remember_verification_failure(self, error, outcome, phase):
+    def remember_verification_failure(self, error, outcome, phase, *, reply_failures=None):
         failure = error if isinstance(error, VerificationError) else None
         pending = bool(failure and (failure.command or failure.phase == "render"))
         repair = {
@@ -1336,10 +1398,13 @@ An unchanged existing shader may be successful if it already satisfies the promp
             "pending": pending,
         }
         try:
-            self.save(verificationRepair=repair, verifiedCandidate=None, durable=True)
+            updates = {"implementationReplyFailures": reply_failures} if reply_failures is not None else {}
+            self.save(verificationRepair=repair, verifiedCandidate=None, durable=True, **updates)
         except OSError as error:
             raise CleanupError(f"Cannot save the verification diagnostic. Live checkout edits were preserved: {error}") from error
         invalid = self.save_patch()
+        if reply_failures is not None and reply_failures["count"] >= MALFORMED_REPLY_LIMIT:
+            self.pause_for_implementation_reply_limit(error, checkpoint_saved=True)
         if pending or invalid:
             # Keep the exact candidate parked until classification can finish.
             self.park_checkpoint()
@@ -1348,6 +1413,27 @@ An unchanged existing shader may be successful if it already satisfies the promp
                 self.probe_candidate_failure(repair)
                 self.save(verificationRepair={**repair, "pending": False}, durable=True)
             self.restore_owned_patch()
+
+    def pause_for_implementation_reply_limit(self, diagnostic, *, checkpoint_saved=False):
+        try:
+            owner = self.recoverable_owner()
+            if owner is None:
+                (self.directory / "checkout-cleanup.json").unlink(missing_ok=True)
+            elif self.has_pending_cleanup(owner):
+                self.read_candidate_checkpoint()
+                self.clean()
+            elif checkpoint_saved:
+                self.park_checkpoint()
+            else:
+                self.park()
+        except (CleanupError, SupervisionError):
+            raise
+        except (OperationalError, OSError, subprocess.TimeoutExpired) as error:
+            raise CleanupError(f"Could not park the candidate after malformed Codex replies: {error}") from error
+        raise ImplementationReplyLimit(
+            f"Codex returned {MALFORMED_REPLY_LIMIT} consecutive malformed replies. "
+            f"Candidate edits were saved. Choose Retry Recovery on the Mac to resume. Latest error: {diagnostic}"
+        )
 
     def visual_sources(self, shader_id, outcome, before_ids):
         after = self.source(shader_id)
@@ -1552,6 +1638,11 @@ An unchanged existing shader may be successful if it already satisfies the promp
                     return
                 if self.owned_record() is not None and self.git("rev-parse", "HEAD").strip() == sha:
                     self.park_checkpoint()
+            reply_scope = {"operationID": self.config.get("workerOperationID"), "attemptID": self.checkpoint["attemptID"]}
+            reply_failures = self.checkpoint.get("implementationReplyFailures") or {}
+            malformed_count = reply_failures.get("count", 0) if all(reply_failures.get(k) == v for k, v in reply_scope.items()) else 0
+            if malformed_count >= MALFORMED_REPLY_LIMIT:
+                self.pause_for_implementation_reply_limit(reply_failures["diagnostic"])
             self.synchronize()
             published_id = (self.previous_publication() or {}).get("shaderID")
             schema = {"type": "object", "properties": {"status": {"type": "string", "enum": ["completed", "needsClarification"]},
@@ -1572,7 +1663,6 @@ An unchanged existing shader may be successful if it already satisfies the promp
                     verified.get("attemptID") == self.checkpoint["attemptID"] or unclassified_on_new_base)
                 if reverify:
                     outcome = self.checkpoint["outcome"]
-                    feedback = ""
                 else:
                     if conflicts or repair or self.checkpoint.get("scopeRecovery"):
                         self.stage("repairing", "Codex is reconciling the candidate" if conflicts else "Codex is repairing the candidate")
@@ -1584,22 +1674,28 @@ An unchanged existing shader may be successful if it already satisfies the promp
                             "resolvedRestoreConflicts": {"type": "array", "items": {"type": "string"}}},
                             "required": schema["required"] + ["resolvedRestoreConflicts"]}
                     active_repair = repair if repair and not repair.get("pending") else None
-                    outcome = self.codex(self.prompt(feedback, active_repair, conflicts), reply_schema,
-                                         "implementation", [screenshot], resume=True)
-                    feedback = ""
+                    try:
+                        outcome = self.codex(self.prompt(feedback, active_repair, conflicts), reply_schema,
+                                             "implementation", [screenshot], resume=True)
+                        self.validate_implementation_reply(outcome, conflicts)
+                    except MalformedImplementationReply as error:
+                        malformed_count += 1
+                        failure = {**reply_scope, "count": malformed_count, "diagnostic": str(error)}
+                        self.remember_verification_failure(error, None, "scope", reply_failures=failure)
+                        emit("log", text="Repairing shader defect: " + str(error))
+                        self.git("fetch", "origin", "main")
+                        if self.git("rev-parse", "origin/main").strip() != self.checkpoint["base"]:
+                            self.synchronize()
+                        feedback = ""
+                        continue
+                    if malformed_count:
+                        self.save(implementationReplyFailures=None, verifiedCandidate=None, durable=True)
+                        malformed_count = 0
+                feedback = ""
                 phase = "scope"
                 try:
-                    if not isinstance(outcome, dict):
-                        raise CandidateError("The Codex implementation reply must be a JSON object")
-                    status = outcome.get("status")
-                    if status not in ("completed", "needsClarification"):
-                        raise CandidateError("The Codex implementation reply must have status completed or needsClarification")
-                    if not reverify:
-                        if status == "completed":
-                            self.save(outcome=outcome, verifiedCandidate=None)
-                        else:
-                            self.save(verifiedCandidate=None)
-                    if status == "needsClarification":
+                    if outcome["status"] == "needsClarification":
+                        self.save(verifiedCandidate=None)
                         self.scope(allowed_unmerged=conflicts)
                         self.park()
                         emit("clarification", question=outcome["question"], options=outcome["options"])
@@ -1607,6 +1703,8 @@ An unchanged existing shader may be successful if it already satisfies the promp
                     if conflicts:
                         self.accept_restore_resolution(outcome, conflicts)
                     self.scope(outcome)
+                    if not reverify:
+                        self.save(outcome=outcome, verifiedCandidate=None, implementationReplyFailures=None, durable=True)
                     if conflicts:
                         self.save_patch()
                         (self.directory / "restore-conflicts.json").unlink()
@@ -1780,7 +1878,7 @@ def main():
             sys.exit(130)
         cleanup_failure = isinstance(error, CleanupError)
         message = str(error)
-        if worker and worker.request and not isinstance(error, (SupervisionError, CleanupError)):
+        if worker and worker.request and not isinstance(error, (SupervisionError, CleanupError, ImplementationReplyLimit)):
             try:
                 with (worker.gitdir / "holodeck-requests.lock").open("w") as lease:
                     fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1805,6 +1903,8 @@ def main():
                     message += "; checkout cleanup remains pending: " + str(cleanup_error)
                 emit("log", text="Cleanup remains pending: " + str(cleanup_error))
         failure_kind = "supervision" if isinstance(error, SupervisionError) else "operational"
+        if isinstance(error, ImplementationReplyLimit):
+            failure_kind = "malformedImplementationReply"
         if cleanup_failure:
             failure_kind = "checkoutCleanup"
         emit("failure", message=message, failureKind=failure_kind,

@@ -29,6 +29,7 @@ nonisolated struct RequestWorkerOperation: Codable, Sendable {
     var id = UUID()
     var mode: String
     var phase: Phase = .initial
+    var replyLimitMessage: String?
     var target: Target?
     var binding: Binding?
     static let filename = "worker-operation.json"
@@ -130,7 +131,8 @@ nonisolated struct RequestWorkerOperation: Codable, Sendable {
             }
             if saved.phase == .retryRunning { saved.phase = .paused; try saved.save(in: directory, writer: writer) }
             guard saved.phase != .paused else {
-                throw RequestWorkerEvidenceError(cause: "The automatic supervision retry was exhausted or interrupted. Retry recovery manually to resume preserved work.")
+                throw RequestWorkerEvidenceError(cause: saved.replyLimitMessage ??
+                    "The automatic supervision retry was exhausted or interrupted. Retry recovery manually to resume preserved work.")
             }
             // Legacy bound configurations can differ in JSON encoding, but not in content.
             let existing = try configurationBytes(in: directory)
