@@ -507,11 +507,12 @@ if check:
                 if count > 1:
                     context = json.loads('{' + prompt.split('\\n{', 1)[1])
                     assert context['previousOutput']['summary'] == ('Earlier candidate' if count < 4 else 'Implement request')
+                    assert (context['verificationRepair'] or {}).get('phase') == ('compile' if count >= 4 else None)
                     if count == 4:
-                        assert context['verificationRepair']['phase'] == 'compile'
+                        assert context['implementationReplyDiagnostic'] is None
                         assert Path('shaders/gamma/body.metal').read_bytes() == b'BAD\\n'
                     else:
-                        assert 'Codex implementation reply' in context['verificationRepair']['diagnostic']
+                        assert 'Codex implementation reply' in context['implementationReplyDiagnostic']
                         assert Path('shaders/gamma/body.metal').read_bytes() == b'NEW\\n'
                     assert json.loads(Path('shaders/gamma/metadata.json').read_text())['id'] == 'gamma'
                     assert 'gamma' in json.loads(Path('index.json').read_text())['shaders']
@@ -530,7 +531,51 @@ if check:
         self.assertEqual((self.job/'implementation-count').read_text(), '6')
         self.assertEqual(self.result(events)['shaderID'], 'gamma')
         self.assertEqual(self.git(self.root, 'show', 'origin/main:shaders/gamma/body.metal'), 'NEW\n')
-        self.assertEqual(sum('Repairing shader defect: The Codex implementation reply' in e.get('text', '') for e in events), 4)
+        self.assertEqual(sum('Repairing Codex reply: The Codex implementation reply' in e.get('text', '') for e in events), 4)
+
+    def test_reply_with_invalid_id_uses_scope_repair(self):
+        self.codex.write_text(CODEX.replace("    print(json.dumps({'type':'thread.started'",
+                                            "    assert count <= 2\n"
+                                            "    if count == 1: output['shaderID'] = 'INVALID_ID'\n"
+                                            "    print(json.dumps({'type':'thread.started'"))
+        code, events = self.run_worker()
+        self.assertEqual(code, 0, events)
+        self.assertEqual(self.repair_context()['phase'], 'scope')
+        self.assertIn('valid catalog ID', self.repair_context()['diagnostic'])
+        state = json.loads((self.job/worker_module.REPLY_STATE).read_text())
+        self.assertEqual(state['count'], 0)
+
+    def test_clarification_at_round_limit_keeps_full_history_and_parks_candidate(self):
+        history = [{"answer": f"Answer {i}", "question": f"Question {i}", "options": []}
+                   for i in range(worker_module.CLARIFICATION_ROUNDS)]
+        answer = self.job/'answer.json'
+        worker_module.write(answer, {"clarifications": history})
+        original = answer.read_bytes()
+        self.codex.write_text(CODEX.replace("    if status=='completed':",
+                                            "    status, question = 'needsClarification', 'Again?'\n    if status=='completed':"))
+
+        code, events = self.run_worker()
+        self.assertEqual(code, 1, events)
+        self.assertEqual(events[-1]['failureKind'], 'clarificationLimit')
+        self.assertFalse(any(event['event'] == 'clarification' for event in events))
+        self.assertEqual(answer.read_bytes(), original)
+        prompt = self.invocations()[0]['prompt']
+        self.assertIn('Complete the request from the existing answers', prompt)
+        self.assertEqual(json.loads('{' + prompt.split('\n{', 1)[1])['clarifications'], history)
+        self.assertIn(b'+EDIT', worker_module.Worker(self.config, self.job).read_candidate_checkpoint()[0])
+        self.assertEqual(self.git(self.root, 'status', '--porcelain').strip(), '')
+
+    def test_oversized_and_overbudget_legacy_history_stays_off_the_prompt(self):
+        answer = self.job/'answer.json'
+        for size in (worker_module.CLARIFICATION_TEXT_BYTES + 1, worker_module.CLARIFICATION_FILE_BYTES + 1):
+            with self.subTest(size=size):
+                worker_module.write(answer, "x" * size)
+                original = answer.read_bytes()
+                code, events = self.run_worker()
+                self.assertEqual(code, 1, events)
+                self.assertEqual(events[-1]['failureKind'], 'clarificationLimit')
+                self.assertFalse((self.job/'invocations.jsonl').exists())
+                self.assertEqual(answer.read_bytes(), original)
 
     def test_malformed_reply_limit_survives_interruption_and_explicit_retry(self):
         self.request['prompt'] = 'new'
@@ -546,22 +591,23 @@ else:
     Path(value('--output-last-message')).write_text(json.dumps(output))
 """))
         worker = worker_module.Worker(self.config, self.job)
-        remember = worker.remember_verification_failure
+        save_patch = worker.save_patch
+        reply_path = self.job / worker_module.REPLY_STATE
 
-        def interrupt_after_first(*args, **kwargs):
-            remember(*args, **kwargs)
+        def interrupt_after_first():
+            save_patch()
             raise worker_module.WorkerInterrupted(15)
 
-        with patch.object(worker, 'remember_verification_failure', side_effect=interrupt_after_first), \
+        with patch.object(worker, 'save_patch', side_effect=interrupt_after_first), \
                 contextlib.redirect_stdout(io.StringIO()), self.assertRaises(worker_module.WorkerInterrupted):
             worker.perform()
         restarted = worker_module.Worker(self.config, self.job)
-        self.assertEqual(restarted.checkpoint['implementationReplyFailures']['count'], 1)
+        self.assertEqual(json.loads(reply_path.read_text())['count'], 1)
         git = restarted.git
 
         def interrupt_exhausted_cleanup(*args, **kwargs):
             result = git(*args, **kwargs)
-            failures = restarted.checkpoint.get('implementationReplyFailures') or {}
+            failures = json.loads(reply_path.read_text())
             if args[:2] == ('reset', '--hard') and failures.get('count') == 3:
                 raise worker_module.WorkerInterrupted(15)
             return result
@@ -570,7 +616,7 @@ else:
                 contextlib.redirect_stdout(io.StringIO()), self.assertRaises(worker_module.WorkerInterrupted):
             restarted.perform()
         self.assertTrue(restarted.owner.exists())
-        self.assertEqual(restarted.checkpoint['implementationReplyFailures']['operationID'], operation)
+        self.assertEqual(json.loads(reply_path.read_text())['operationID'], operation)
         code, events = self.run_worker()
         self.assertEqual(code, 1, events)
         self.assertEqual(events[-1]['failureKind'], 'malformedImplementationReply')
@@ -596,6 +642,7 @@ else:
         worker = worker_module.Worker(self.config, self.job)
         name = 'shaders/gamma/body.metal'
         candidate = self.root/name
+        reply_path = self.job / worker_module.REPLY_STATE
 
         def malformed_reply(*_args, **_kwargs):
             candidate.parent.mkdir()
@@ -611,7 +658,7 @@ else:
 
             def run(*args, **kwargs):
                 if args == ('fetch', 'origin', 'main') and (
-                        not after_reply or target.checkpoint.get('implementationReplyFailures')):
+                        not after_reply or (reply_path.exists() and json.loads(reply_path.read_text())['count'])):
                     raise worker_module.OperationalError('Injected fetch failure')
                 return git(*args, **kwargs)
 
@@ -627,8 +674,9 @@ else:
         self.assertIn(b'gamma', checkpoint[0])
         self.assertEqual(checkpoint[1][name][0], b'NEW\n')
         self.assertEqual(checkpoint[2], ['gamma'])
-        self.assertEqual(worker.checkpoint['implementationReplyFailures']['count'], 1)
-        repair = worker.checkpoint['verificationRepair']
+        reply_state = reply_path.read_bytes()
+        self.assertEqual(json.loads(reply_state)['count'], 1)
+        self.assertIsNone(worker.checkpoint.get('verificationRepair'))
         self.assertEqual(candidate.read_bytes(), b'NEW\n')
 
         restarted = worker_module.Worker(self.config, self.job)
@@ -637,13 +685,85 @@ else:
         self.assertTrue(failure['recoveryRequired'])
         self.assertFalse(restarted.owner.exists())
         self.assertEqual(restarted.read_candidate_checkpoint(), checkpoint)
-        self.assertEqual(restarted.checkpoint['implementationReplyFailures']['count'], 1)
-        self.assertEqual(restarted.checkpoint['verificationRepair'], repair)
+        self.assertEqual(reply_path.read_bytes(), reply_state)
+        self.assertIsNone(restarted.checkpoint.get('verificationRepair'))
 
         code, events = self.run_worker()
         self.assertEqual(code, 0, events)
         self.assertEqual(self.result(events)['shaderID'], 'gamma')
         self.assertEqual(self.git(self.root, 'show', 'origin/main:' + name), 'NEW\n')
+
+    def test_codex_exit_preserves_candidate_for_recovery(self):
+        self.codex.write_text(CODEX.replace("if status=='completed':",
+                                            "raise SystemExit(23)\n    if status=='completed':", 1))
+        worker = worker_module.Worker(self.config, self.job)
+        failure = self.worker_failure(worker)
+        self.assertTrue(failure['recoveryRequired'])
+        self.assertIn('Codex implementation failed (23)', failure['message'])
+        self.assertIn(b'+EDIT', worker.read_candidate_checkpoint()[0])
+        self.assertEqual((self.root/'shaders/alpha/body.metal').read_bytes(), b'EDIT\n')
+        self.codex.write_text(CODEX)
+        code, events = self.run_worker()
+        self.assertEqual(code, 0, events)
+        self.assertEqual(self.git(self.root, 'show', 'origin/main:shaders/alpha/body.metal'), 'EDIT\n')
+
+    def test_malformed_upstream_metadata_preserves_checkpoint(self):
+        upstream = self.base/'upstream'
+        self.git(self.base, 'clone', '-b', 'main', self.remote, upstream)
+        self.git(upstream, 'config', 'user.name', 'Fixture')
+        self.git(upstream, 'config', 'user.email', 'fixture@example.invalid')
+        worker = worker_module.Worker(self.config, self.job)
+
+        def codex(*args, **kwargs):
+            (self.root/'shaders/alpha/body.metal').write_bytes(b'EDIT\n')
+            (upstream/'shaders/beta/metadata.json').write_text('{"id":"beta"}')
+            self.git(upstream, 'commit', '-am', 'Malformed upstream metadata')
+            self.git(upstream, 'push', 'origin', 'main')
+            return []
+
+        with patch.object(worker, 'codex', side_effect=codex):
+            failure = self.worker_failure(worker)
+        self.assertTrue(failure['recoveryRequired'])
+        self.assertIn('shaders/beta/metadata.json: invalid or missing shared', failure['message'])
+        self.assertIn(b'+EDIT', worker.read_candidate_checkpoint()[0])
+        self.git(upstream, 'revert', '--no-edit', 'HEAD')
+        self.git(upstream, 'push', 'origin', 'main')
+        code, events = self.run_worker()
+        self.assertEqual(code, 0, events)
+        self.assertEqual(self.git(self.root, 'show', 'origin/main:shaders/alpha/body.metal'), 'EDIT\n')
+
+    def test_confirmation_fetch_replays_a_successful_push(self):
+        self.assert_recovers_confirmation_failure(push_rejected=False)
+
+    def test_confirmation_fetch_preserves_a_rejected_push(self):
+        self.assert_recovers_confirmation_failure(push_rejected=True)
+
+    def assert_recovers_confirmation_failure(self, *, push_rejected):
+        worker = worker_module.Worker(self.config, self.job)
+        run_git = worker.git
+
+        def git(*args, **kwargs):
+            if args == ('fetch', 'origin', 'main') and worker.checkpoint.get('commitSHA'):
+                raise worker_module.OperationalError('Cannot contact origin')
+            if push_rejected and args == ('push', 'origin', 'HEAD:main'):
+                return subprocess.CompletedProcess(args, 1, stdout='', stderr='Push rejected')
+            return run_git(*args, **kwargs)
+
+        with patch.object(worker, 'git', side_effect=git), patch.object(worker, 'prepare_publication'):
+            failure = self.worker_failure(worker)
+        self.assertTrue(failure['recoveryRequired'])
+        sha = worker.checkpoint['commitSHA']
+        self.assertIn(sha, failure['message'])
+        self.assertIn(b'+EDIT', worker.read_candidate_checkpoint()[0])
+        self.assertTrue(worker.owner.exists())
+        self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD').strip(), sha)
+        self.assertEqual(self.git(self.remote, 'rev-parse', 'main').strip(), self.base_sha if push_rejected else sha)
+        code, events = self.run_worker()
+        self.assertEqual(code, 0, events)
+        self.assertEqual(self.git(self.root, 'rev-list', '--count', f'{self.base_sha}..origin/main').strip(), '1')
+        if not push_rejected:
+            self.assertEqual(self.result(events)['commitSHA'], sha)
+        self.assertEqual((self.job/'implementation-count').read_text(), '1')
 
     def test_partial_completion_preserves_restore_protection_for_upstream_id(self):
         previous = {'status': 'completed', 'outputKind': 'new', 'shaderID': 'gamma',
@@ -660,6 +780,36 @@ else:
 
     def test_parked_legacy_additions_recover_provenance_before_rebase(self):
         self.assert_new_candidate_collision_protected([], staged=True, legacy=True)
+
+    def test_advanced_legacy_base_recovers_additions_and_outcome_for_other_conflicts(self):
+        worker = self.ignored_worker()
+        shader = self.root/'shaders/gamma'
+        shader.mkdir()
+        (shader/'body.metal').write_bytes(b'GAMMA\n')
+        (shader/'metadata.json').write_text('{"id":"gamma"}')
+        self.git(self.root, 'add', 'shaders/gamma')
+        worker.save_patch()
+        snapshot = worker.candidate_checkpoint_record()
+        snapshot.pop('base')
+        snapshot.pop('newShaderIDs')
+        worker.write_candidate_checkpoint(snapshot)
+        self.git(self.root, 'commit', '-m', 'Upstream now owns gamma')
+        worker.save(base=self.git(self.root, 'rev-parse', 'HEAD').strip(),
+                    outcome={'status': 'completed', 'outputKind': 'new', 'shaderID': 'beta'})
+
+        worker.capture_legacy_candidate_ids()
+        saved, _, ids = worker.read_candidate_checkpoint()
+        self.assertEqual(ids, ['gamma'])
+        beta_path = 'shaders/beta/body.metal'
+        worker.record_restore_conflicts({beta_path: {'diagnostic': 'Existing upstream path'}}, saved, ids, legacy=True)
+        conflicts = worker.restore_conflicts(None)
+        self.assertEqual(conflicts[beta_path]['retainedShaderID'], 'beta')
+        self.assertEqual(conflicts['shaders/gamma/metadata.json']['retainedShaderID'], 'gamma')
+        outcome = {'outputKind': 'edited', 'shaderID': 'alpha', 'resolvedRestoreConflicts': list(conflicts)}
+        worker.accept_restore_resolution(outcome, conflicts)
+        (shader/'body.metal').write_bytes(b'CHANGED\n')
+        with self.assertRaisesRegex(worker_module.CandidateError, 'Preserve the upstream shader file'):
+            worker.accept_restore_resolution(outcome, conflicts)
 
     def assert_new_candidate_collision_protected(self, reply, *, previous=None, staged=False,
                                                 identical=False, interrupt=False, legacy=False):
@@ -710,20 +860,22 @@ else:
                 raise worker_module.WorkerInterrupted(15)
             return restore()
 
-        def park_legacy(*args, **kwargs):
-            remember(*args, **kwargs)
+        def park_legacy():
+            invalid = save_patch()
             worker.park_checkpoint()
             snapshot = worker.candidate_checkpoint_record()
             snapshot.pop('newShaderIDs')
+            snapshot.pop('base')
             worker.write_candidate_checkpoint(snapshot)
+            return invalid
 
         restore = worker.restore_owned_patch
-        remember = worker.remember_verification_failure
+        save_patch = worker.save_patch
         patches = contextlib.ExitStack()
         if interrupt:
             patches.enter_context(patch.object(worker, 'restore_owned_patch', side_effect=interrupt_restore))
         if legacy:
-            patches.enter_context(patch.object(worker, 'remember_verification_failure', side_effect=park_legacy))
+            patches.enter_context(patch.object(worker, 'save_patch', side_effect=park_legacy))
         with patches, patch.object(worker, 'codex', side_effect=codex), contextlib.redirect_stdout(io.StringIO()), \
                 self.assertRaises(worker_module.WorkerInterrupted):
             worker.perform()
@@ -1326,7 +1478,7 @@ Path(sys.argv[3]).write_bytes"""
         manifest=json.loads((self.job/'candidate-manifest.json').read_text())
         self.assertEqual(manifest['shaders/gamma/body.metal']['hash'],worker_module.digest(b'NEW\n'))
 
-    def test_failed_activation_repair_cleans_owned_changes_and_preserves_publication(self):
+    def test_failed_activation_repair_retains_owned_changes_and_preserves_publication(self):
         code,events=self.run_worker();self.assertEqual(code,0,events)
         previous=self.result(events)
         checkpoint=json.loads((self.job/'checkpoint.json').read_text());checkpoint.pop('attemptID')
@@ -1334,11 +1486,19 @@ Path(sys.argv[3]).write_bytes"""
         (self.job/'repair.json').write_text(json.dumps({'shaderID':'alpha','diagnostic':'Activation failure'}))
         self.codex.write_text('#!'+sys.executable+'\nfrom pathlib import Path\nPath("shaders/alpha/body.metal").write_text("UNPUBLISHED\\n")\nraise SystemExit(1)\n')
         code,failed=self.run_worker();self.assertNotEqual(code,0)
-        self.assertEqual(self.git(self.root,'status','--porcelain').strip(),'')
+        self.assertTrue(failed[-1]['recoveryRequired'])
+        self.assertEqual((self.root/'shaders/alpha/body.metal').read_bytes(), b'UNPUBLISHED\n')
+        self.assertIn(b'+UNPUBLISHED', worker_module.Worker(self.config, self.job).read_candidate_checkpoint()[0])
         self.assertEqual(self.git(self.root,'rev-parse','origin/main').strip(),previous['commitSHA'])
-        self.assertFalse((self.root/'.git/holodeck-request-owner.json').exists())
+        self.assertTrue((self.root/'.git/holodeck-request-owner.json').exists())
         previous_record = json.loads((self.job/'worker-result.json').read_text())
         self.assertEqual({key: value for key, value in previous_record.items() if key != 'attemptID'}, previous)
+        self.codex.write_text(CODEX.replace("if (directory/'repair.json').exists() and mode=='edit':mode='unchanged'",
+                                            "assert Path('shaders/alpha/body.metal').read_text() == 'UNPUBLISHED\\n'")
+                              .replace("write_text('EDIT\\n')", "write_text('REPAIRED\\n')"))
+        code, recovered = self.run_worker()
+        self.assertEqual(code, 0, recovered)
+        self.assertEqual(self.git(self.root, 'show', 'origin/main:shaders/alpha/body.metal'), 'REPAIRED\n')
         self.codex.write_text(CODEX)
         self.job=self.base/'next-request';self.job.mkdir()
         self.request['id']=str(uuid.uuid4());self.request['prompt']='named';self.save_request()
@@ -1854,9 +2014,8 @@ Path(sys.argv[3]).write_bytes"""
             with self.assertRaisesRegex(worker_module.CandidateError, 'Remove merge conflict markers'):
                 restarted.accept_restore_resolution(outcome, conflicts)
 
-        candidate.write_bytes(b'>>>>>>>>>>>>>>>> theirs\n')
-        with self.assertRaisesRegex(worker_module.CandidateError, 'Remove merge conflict markers'):
-            restarted.accept_restore_resolution(outcome, conflicts)
+        candidate.write_bytes(b'/*\n|| base\n>>>>>>>>>>>>>>>> theirs\n<<<<<<<<\n========\n>>>>>>>>\n*/\n')
+        restarted.accept_restore_resolution(outcome, conflicts)
         candidate.write_bytes(b'<<<<<<<<<<< older\nleft\n||||||||||| original\nbase\n===========\nright\n>>>>>>>>>>> newer\n')
         with self.assertRaisesRegex(worker_module.CandidateError, 'Remove merge conflict markers'):
             restarted.accept_restore_resolution(outcome, conflicts)
