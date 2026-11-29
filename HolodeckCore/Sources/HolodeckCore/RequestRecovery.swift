@@ -25,6 +25,16 @@ nonisolated struct RequestWorkerOperation: Codable, Sendable {
         var previous: Data?
         var replacement: Data
     }
+    private struct ReplyCheckpoint: Decodable {
+        struct Failures: Decodable {
+            let operationID: UUID?
+            let attemptID: String
+            let count: Int
+            let diagnostic: String
+        }
+        let attemptID: String?
+        let implementationReplyFailures: Failures?
+    }
     var formatVersion = 2
     var id = UUID()
     var mode: String
@@ -150,8 +160,26 @@ nonisolated struct RequestWorkerOperation: Codable, Sendable {
         }
         return try rotate(mode: mode, configuration: configuration, in: directory, writer: writer)
     }
+    func exhaustedReplyDiagnostic(in directory: URL) throws -> String? {
+        let file = "checkpoint.json"
+        guard mode == "run", phase != .complete,
+              RequestProcessIdentity.evidenceExists(directory.appendingPathComponent(file)) else { return nil }
+        do {
+            let bytes = try BoundedCatalogReader(root: directory).read(file, limit: CatalogLimits.manifestBytes).bytes
+            let checkpoint = try JSONDecoder().decode(ReplyCheckpoint.self, from: bytes)
+            // The worker stores its allowance before parking or reporting the native pause.
+            guard let failure = checkpoint.implementationReplyFailures, failure.operationID == id,
+                  failure.attemptID == checkpoint.attemptID, failure.count >= 3,
+                  try Self.expectedID(in: directory) == id else { return nil }
+            return "Codex returned three consecutive malformed replies. Choose Retry Recovery to resume. Latest error: " + failure.diagnostic
+        } catch {
+            throw RequestWorkerEvidenceError(cause: "Cannot read the request's saved reply allowance: " + error.localizedDescription)
+        }
+    }
+
     static func restartPaused(in directory: URL, configuration: ShaderRequestConfiguration? = nil,
-                              repairLegacyMismatch: Bool = false, writer: Writer = RequestJournalWriter.write) throws {
+                              repairLegacyMismatch: Bool = false, exhaustedReplyOperationID: UUID? = nil,
+                              writer: Writer = RequestJournalWriter.write) throws {
         guard var saved = try read(in: directory) else { return }
         if saved.binding != nil { try saved.finishBinding(in: directory, writer: writer) }
         let expected = try expectedID(in: directory)
@@ -166,7 +194,8 @@ nonisolated struct RequestWorkerOperation: Codable, Sendable {
             guard Target(original) == Target(configuration) else { throw RequestWorkerEvidenceError(cause: "Recovery configuration belongs to another checkout.") }
             configurationChanged = try !matches(bytes, configuration: configuration, id: saved.id)
         }
-        guard saved.phase == .paused || saved.phase == .retryRunning || mismatch || configurationChanged else { return }
+        let resetReplyAllowance = exhaustedReplyOperationID == saved.id && expected == saved.id && saved.mode == "run"
+        guard saved.phase == .paused || saved.phase == .retryRunning || mismatch || configurationChanged || resetReplyAllowance else { return }
         let replacement: ShaderRequestConfiguration
         if let configuration { replacement = configuration }
         else if let bytes { replacement = try JSONDecoder().decode(ShaderRequestConfiguration.self, from: bytes) }

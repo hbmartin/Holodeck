@@ -3385,6 +3385,35 @@ final class ShaderRequestTests: XCTestCase {
     }
 
     func testMalformedImplementationReplyLimitPausesUntilExplicitRetryRecovery() async throws {
+        try await assertExhaustedReplyAllowanceRequiresExplicitRetry(beforeNativePause: false)
+    }
+
+    func testInterruptedMalformedReplyLimitResetsOnFirstExplicitRetry() async throws {
+        try await assertExhaustedReplyAllowanceRequiresExplicitRetry(beforeNativePause: true)
+    }
+
+    func testExhaustedReplyAllowanceRequiresTheCurrentOperationAndAttempt() throws {
+        let (root, _) = try recoveryFixture()
+        let operation = try RequestWorkerOperation.begin(mode: "run", configuration: .init(repository: root.path), in: root)
+        let checkpoint = root.appendingPathComponent("checkpoint.json")
+        func writeFailures(operationID: UUID, attemptID: String, count: Int) throws {
+            let failures: [String: Any] = ["operationID": operationID.uuidString, "attemptID": attemptID,
+                                           "count": count, "diagnostic": "Invalid reply"]
+            try JSONSerialization.data(withJSONObject: ["attemptID": "initial", "implementationReplyFailures": failures])
+                .write(to: checkpoint, options: .atomic)
+        }
+        XCTAssertNil(try operation.exhaustedReplyDiagnostic(in: root))
+        try writeFailures(operationID: UUID(), attemptID: "initial", count: 3)
+        XCTAssertNil(try operation.exhaustedReplyDiagnostic(in: root))
+        try writeFailures(operationID: operation.id, attemptID: "older repair", count: 3)
+        XCTAssertNil(try operation.exhaustedReplyDiagnostic(in: root))
+        try writeFailures(operationID: operation.id, attemptID: "initial", count: 2)
+        XCTAssertNil(try operation.exhaustedReplyDiagnostic(in: root))
+        try writeFailures(operationID: operation.id, attemptID: "initial", count: 3)
+        XCTAssertTrue(try XCTUnwrap(operation.exhaustedReplyDiagnostic(in: root)).contains("Invalid reply"))
+    }
+
+    private func assertExhaustedReplyAllowanceRequiresExplicitRetry(beforeNativePause: Bool) async throws {
         let (root, script) = try recoveryFixture(), gitdir = try initializeRecoveryGit(root)
         var configuration = ShaderRequestConfiguration(repository: root.path, model: "fixture", enabled: true)
         let checkoutID = UUID().uuidString
@@ -3400,8 +3429,15 @@ final class ShaderRequestTests: XCTestCase {
         operation = config['workerOperationID']
         if not launches.exists():
             launches.write_text(operation)
-            print(json.dumps(dict(event='failure',failureKind='malformedImplementationReply',retryable=False,
-              recoveryRequired=False,message='Codex returned 3 consecutive malformed replies. Choose Retry Recovery.')),flush=True)
+            interrupted = \(beforeNativePause ? "True" : "False")
+            if interrupted:
+                # The worker checkpoint is durable while the native phase is still initial.
+                checkpoint = dict(attemptID='initial', implementationReplyFailures=dict(
+                    operationID=operation, attemptID='initial', count=3, diagnostic='Invalid reply'))
+                (job/'checkpoint.json').write_text(json.dumps(checkpoint))
+            kind = 'checkoutCleanup' if interrupted else 'malformedImplementationReply'
+            print(json.dumps(dict(event='failure',failureKind=kind,retryable=False,
+              recoveryRequired=interrupted,message='Codex returned 3 consecutive malformed replies. Choose Retry Recovery.')),flush=True)
             raise SystemExit(1)
         assert operation != launches.read_text(), 'Unexpected automatic retry of exhausted operation'
         launches.write_text(launches.read_text() + ' ' + operation)
@@ -3422,7 +3458,8 @@ final class ShaderRequestTests: XCTestCase {
         try bytes.write(to: patch)
         await service.resume()
         try await waitFor { await service.recoveryStatuses().contains { $0.message.contains("3 consecutive malformed replies") } }
-        XCTAssertEqual(try RequestWorkerOperation.read(in: job)?.phase, .paused)
+        let phase: RequestWorkerOperation.Phase = beforeNativePause ? .initial : .paused
+        XCTAssertEqual(try RequestWorkerOperation.read(in: job)?.phase, phase)
         let original = try String(contentsOf: launches, encoding: .utf8)
 
         await service.suspend()
@@ -3432,7 +3469,7 @@ final class ShaderRequestTests: XCTestCase {
         try await waitFor { await restarted.recoveryStatuses().contains { $0.requestID == request.id } }
         let automatic = try await restarted.trustedRecoveryOutcome()
         XCTAssertFalse(automatic.completed)
-        XCTAssertEqual(try RequestWorkerOperation.read(in: job)?.phase, .paused)
+        XCTAssertEqual(try RequestWorkerOperation.read(in: job)?.phase, phase)
         XCTAssertEqual(try String(contentsOf: launches, encoding: .utf8), original)
         XCTAssertEqual(try Data(contentsOf: patch), bytes)
 

@@ -24,6 +24,7 @@ TECHNICAL_PHASES = {"compile": "--compile", "gpu": "--gpu-only"}
 SAMPLE_TIMES = (0, 3, 10)
 CANDIDATE_CHECKPOINT = "candidate-checkpoint.json"
 PREVIOUS_CANDIDATE_CHECKPOINT = "candidate-checkpoint.previous.json"
+CANDIDATE_FILES = (CANDIDATE_CHECKPOINT, PREVIOUS_CANDIDATE_CHECKPOINT, "changes.patch", "untracked.json")
 FINGERPRINT_VERSION = 2
 PATCH_DIFF_OPTIONS = ("--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--unified=3")
 TRACKED_PATCH_CONFLICT = "(tracked patch)"
@@ -457,7 +458,11 @@ class Worker:
                     continue
                 data, mode = self.read_workspace_with_mode(name, limit=None)
                 files[name] = {"data": base64.b64encode(data).decode(), "mode": mode}
-            self.write_candidate_checkpoint({"patch": base64.b64encode(patch).decode(), "untracked": files})
+            tracked_additions = self.git("diff", "--name-only", "--diff-filter=A", "--no-renames", "-z",
+                                         self.checkpoint["base"], "--", *exclusions)
+            new_ids = self.new_candidate_ids(set(tracked_additions.split("\0")) | files.keys(), self.checkpoint["base"])
+            self.write_candidate_checkpoint({"patch": base64.b64encode(patch).decode(), "untracked": files,
+                                             "newShaderIDs": sorted(new_ids)})
             if invalid:
                 diagnostic = ("Quarantined invalid workspace entries: " + ", ".join(sorted(invalid)))[:12000]
                 emit("log", text=diagnostic)
@@ -467,6 +472,15 @@ class Worker:
         except (OSError, OperationalError, subprocess.TimeoutExpired) as error:
             raise CleanupError(f"Cannot save the candidate checkpoint. Live checkout edits were preserved: {error}") from error
         return bool(invalid)
+
+    def new_candidate_ids(self, paths, base):
+        candidates = {match[1] for name in paths
+                      if (match := re.fullmatch(rf"shaders/({SHADER_ID_PATTERN})/(?:body\.metal|metadata\.json)", name))
+                      and len(match[1]) <= 100}
+        if not candidates:
+            return candidates
+        reserved = {name.split("/")[1] for name in self.git_tree(base) if name.startswith("shaders/") and name.count("/") >= 2}
+        return candidates - reserved
 
     def write_candidate_checkpoint(self, snapshot):
         path = self.directory / CANDIDATE_CHECKPOINT
@@ -479,7 +493,7 @@ class Worker:
         write(path, snapshot, durable=True)
         previous.unlink(missing_ok=True)
 
-    def read_candidate_checkpoint(self):
+    def candidate_checkpoint_record(self):
         checkpoint = self.read_record(self.directory / CANDIDATE_CHECKPOINT)
         if checkpoint is None:
             checkpoint = self.read_record(self.directory / PREVIOUS_CANDIDATE_CHECKPOINT)
@@ -488,6 +502,10 @@ class Worker:
             patch = patch_path.read_bytes() if patch_path.exists() else b""
             checkpoint = {"patch": base64.b64encode(patch).decode(),
                           "untracked": self.read_record(self.directory / "untracked.json") or {}}
+        return checkpoint
+
+    def read_candidate_checkpoint(self):
+        checkpoint = self.candidate_checkpoint_record()
         try:
             files = checkpoint["untracked"]
             if not isinstance(files, dict) or any(not self.safe_path(name) for name in files):
@@ -501,7 +519,12 @@ class Worker:
                     if mode not in ("100644", "100755"):
                         raise ValueError("invalid Git mode for " + name)
                 additions[name] = base64.b64decode(data, validate=True), mode
-            return base64.b64decode(checkpoint["patch"], validate=True), additions
+            new_ids = checkpoint.get("newShaderIDs")
+            if "newShaderIDs" in checkpoint and (not isinstance(new_ids, list) or any(
+                    not isinstance(sid, str) or len(sid) > 100 or re.fullmatch(SHADER_ID_PATTERN, sid) is None
+                    for sid in new_ids)):
+                raise ValueError("invalid new shader IDs")
+            return base64.b64decode(checkpoint["patch"], validate=True), additions, new_ids
         except (KeyError, TypeError, ValueError) as error:
             raise CleanupError(f"Invalid candidate checkpoint: {error}") from error
 
@@ -513,25 +536,56 @@ class Worker:
                     entry.pop("retainedShaderID")
         return active
 
-    def record_restore_conflicts(self, conflicts, patch):
+    def capture_legacy_candidate_ids(self):
+        if not any((self.directory / name).exists() for name in CANDIDATE_FILES):
+            return
+        patch, untracked, new_ids = self.read_candidate_checkpoint()
+        base = self.checkpoint.get("base")
+        if new_ids is not None or not base:
+            return
+        paths = set(untracked)
+        if patch:
+            result = self.git("apply", "--numstat", "-z", "--unidiff-zero", "-", input=patch, raw=True, check=False)
+            if not result.returncode:
+                # Shader paths are unquoted in NUL-terminated numstat entries.
+                paths.update(os.fsdecode(entry.split(b"\t", 2)[2]) for entry in result.stdout.split(b"\0")
+                             if entry.count(b"\t") >= 2)
+        derived_ids = self.new_candidate_ids(paths, base)
+        if derived_ids:
+            snapshot = self.candidate_checkpoint_record()
+            self.write_candidate_checkpoint({**snapshot, "newShaderIDs": sorted(derived_ids)})
+
+    def record_restore_conflicts(self, conflicts, patch, new_ids):
+        published_id = (self.previous_publication() or {}).get("shaderID")
+        has_provenance = new_ids is not None
+        if new_ids is None:
+            output = self.checkpoint.get("outcome")
+            new_id = output.get("shaderID") if isinstance(output, dict) and output.get("outputKind") == "new" else None
+            new_ids = [new_id] if isinstance(new_id, str) else []
+        occupied_ids = set(new_ids).intersection(self.baseline_ids()) - {published_id} if new_ids else set()
+        # A legacy reply can help label a real conflict, but only Git additions
+        # establish a collision when applying the patch left no file conflict.
+        for sid in sorted(occupied_ids) if has_provenance else ():
+            prefix = f"shaders/{sid}/"
+            if not any(name.startswith(prefix) for name in conflicts):
+                conflicts[prefix + "metadata.json"] = {
+                    "diagnostic": f"Upstream now owns the candidate shader ID {sid}; preserve it and use a fresh ID."
+                }
         if not conflicts:
             return
         # Store evidence separately from the live checkpoint. Saving the next
         # candidate must never overwrite the only copy of a colliding addition.
         record = self.directory / "restore-conflicts.json"
-        published_id = (self.previous_publication() or {}).get("shaderID")
         active = self.restore_conflicts(published_id)
         payload = {"files": conflicts, "patch": base64.b64encode(patch).decode()}
         evidence = self.directory / "restore-evidence" / (digest(json.dumps(payload, sort_keys=True)) + ".json")
         write(evidence, payload, durable=True)
-        output = self.checkpoint.get("outcome") or {}
-        new_id = output.get("shaderID") if output.get("outputKind") == "new" else None
-        occupied_id = new_id if new_id and new_id != published_id and new_id in self.baseline_ids() else None
         for name, detail in conflicts.items():
             previous = active.get(name, {})
             entry = {"path": name, "diagnostic": detail["diagnostic"], "evidenceFile": str(evidence)}
-            if occupied_id and name.startswith(f"shaders/{occupied_id}/"):
-                entry["retainedShaderID"] = occupied_id
+            parts = name.split("/")
+            if len(parts) >= 3 and parts[0] == "shaders" and parts[1] in occupied_ids:
+                entry["retainedShaderID"] = parts[1]
             elif previous.get("retainedShaderID"):
                 entry["retainedShaderID"] = previous["retainedShaderID"]
             widths = self.saved_marker_widths(previous)
@@ -543,7 +597,7 @@ class Worker:
         write(record, active, durable=True)
 
     def restore_patch(self):
-        patch, untracked = self.read_candidate_checkpoint()
+        patch, untracked, new_ids = self.read_candidate_checkpoint()
         conflicts = {}
         if patch:
             result = self.git("apply", "--3way", "--whitespace=nowarn", "--no-ignore-whitespace", "-",
@@ -583,7 +637,7 @@ class Worker:
                 conflicts[name] = {"diagnostic": message, "candidate": base64.b64encode(data).decode()}
                 if self.file_mode and mode is not None:
                     conflicts[name]["candidateMode"] = mode
-        self.record_restore_conflicts(conflicts, patch)
+        self.record_restore_conflicts(conflicts, patch, new_ids)
         return bool(conflicts)
 
     def restore_owned_patch(self):
@@ -674,7 +728,23 @@ class Worker:
         write(self.directory / "baseline-directories.json",
               {"id": self.request["id"], "paths": sorted(self.shader_directories())}, durable=True)
 
-    def synchronize(self):
+    def synchronize(self, *, if_changed=False):
+        preserve = self.owned_record() is not None or any((self.directory / name).exists() for name in CANDIDATE_FILES)
+        try:
+            if if_changed:
+                self.git("fetch", "origin", "main")
+                if self.git("rev-parse", "origin/main").strip() == self.checkpoint["base"]:
+                    return False
+            self.synchronize_checkout()
+            return True
+        except (CleanupError, SupervisionError):
+            raise
+        except (CandidateError, OSError, OperationalError, subprocess.TimeoutExpired) as error:
+            if not preserve:
+                raise
+            raise CleanupError(f"Could not synchronize the saved shader candidate. Retry Recovery to resume: {error}") from error
+
+    def synchronize_checkout(self):
         self.git_tree("HEAD")
         owner = self.recoverable_owner()
         if owner is not None:
@@ -683,6 +753,7 @@ class Worker:
                 self.clean()
             else:
                 self.park()
+        self.capture_legacy_candidate_ids()
         if self.git("status", "--porcelain", "--untracked-files=all").strip():
             raise OperationalError("Managed checkout has external uncommitted changes; they have been preserved")
         self.git("fetch", "origin", "main")
@@ -1683,9 +1754,7 @@ An unchanged existing shader may be successful if it already satisfies the promp
                         failure = {**reply_scope, "count": malformed_count, "diagnostic": str(error)}
                         self.remember_verification_failure(error, None, "scope", reply_failures=failure)
                         emit("log", text="Repairing shader defect: " + str(error))
-                        self.git("fetch", "origin", "main")
-                        if self.git("rev-parse", "origin/main").strip() != self.checkpoint["base"]:
-                            self.synchronize()
+                        self.synchronize(if_changed=True)
                         feedback = ""
                         continue
                     if malformed_count:
@@ -1728,9 +1797,7 @@ An unchanged existing shader may be successful if it already satisfies the promp
                         "fingerprintVersion": FINGERPRINT_VERSION, "fingerprint": frozen,
                     }, durable=True)
                     # No writable agent runs after this point; all review inputs remain immutable.
-                    self.git("fetch", "origin", "main")
-                    if self.git("rev-parse", "origin/main").strip() != self.checkpoint["base"]:
-                        self.synchronize()
+                    if self.synchronize(if_changed=True):
                         feedback = "Remote main changed; reapply the intent, resolve conflicts, and repeat verification."
                         continue
                     self.prepare_publication(self.required_previews(outcome))
@@ -1767,9 +1834,7 @@ An unchanged existing shader may be successful if it already satisfies the promp
                 except (CandidateError, ValueError, SyntaxError, KeyError, TypeError, IndexError) as error:
                     self.remember_verification_failure(error, outcome, phase)
                     emit("log", text="Repairing shader defect: " + str(error)[-12000:])
-                    self.git("fetch", "origin", "main")
-                    if self.git("rev-parse", "origin/main").strip() != self.checkpoint["base"]:
-                        self.synchronize()
+                    self.synchronize(if_changed=True)
 
     def preflight(self):
         with (self.gitdir / "holodeck-requests.lock").open("w") as lease:
