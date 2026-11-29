@@ -2309,7 +2309,10 @@ public actor ShaderRequestService {
                 } else if entry.disposition == .retainResult {
                     try await journalChange("retire worker operation", in: journal) { try RequestWorkerOperation.retire(in: journal) }
                 } else if entry.disposition != .detach, let operation = try RequestWorkerOperation.read(in: journal) {
-                    if operation.phase == .paused, let message = operation.replyLimitMessage, localRecoveryAttempt == nil {
+                    let replyLimit: String? = if entry.disposition == .resume {
+                        try operation.replyLimitMessage ?? operation.exhaustedReplyDiagnostic(in: journal)
+                    } else { nil }
+                    if let message = replyLimit, localRecoveryAttempt == nil {
                         throw RequestWorkerReplyLimitError(message: message)
                     }
                     guard let target = entry.configuration else { throw RequestWorkerOwnershipError() }
@@ -2321,7 +2324,11 @@ public actor ShaderRequestService {
                         try await Task.detached { try Self.validateMaintenanceRecoveryCheckout(target) }.value
                     }
                     try checkMaintenance(lease)
-                    try await journalChange("restart recovered operation", in: journal) { try RequestWorkerOperation.restartPaused(in: journal, configuration: target, repairLegacyMismatch: true) }
+                    let exhaustedOperationID = replyLimit == nil ? nil : operation.id
+                    try await journalChange("restart recovered operation", in: journal) {
+                        try RequestWorkerOperation.restartPaused(in: journal, configuration: target,
+                            repairLegacyMismatch: true, exhaustedReplyOperationID: exhaustedOperationID)
+                    }
                 }
                 try await persist()
             } catch is CancellationError {
