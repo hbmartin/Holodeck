@@ -238,6 +238,31 @@ import XCTest
         XCTAssertEqual(after, phases); XCTAssertEqual(backend.reads, reads)
         XCTAssertEqual(observation.targets, 0); XCTAssertEqual(observation.recoverySubscriptions, 0)
     }
+
+    func testRetryDoesNotInvalidateAnAdmittedDepartureInspection() async throws {
+        let a = try await fixture(), gate = RecoveryGate()
+        let authority = TrustedApprovalsCoordinator(read: { nil }, write: { _ in },
+            beforeDepartureRetirementAdmission: { _ in try await gate.wait() })
+        _ = try await accept(authority.register(TrustedOwnerRecorder().owner(service: a.service)))
+        try await a.service.retryReconciliation()
+        let departure = try await authority.prepareDeparture(a.service, ticket: UUID())
+        try departure.activate {}; await authority.retainDepartureRecovery(serviceID: a.service.runtimeID, ticket: departure.id)
+        let retiring = Task { try await authority.recoverDeparture(serviceID: a.service.runtimeID, ticket: departure.id) }
+        addTeardownBlock { retiring.cancel(); await gate.release() }
+        try await wait { await gate.hasEntered }
+        let generation = await a.service.localRecoveryPhaseCount
+        let retry = Task { try await a.service.retryReconciliation(replayTrusted: false) }
+        addTeardownBlock { retry.cancel() }
+        try await wait { await a.service.explicitLocalRecoveryRequested }
+        retry.cancel()
+        do { try await retry.value; XCTFail("Cancelled retry succeeded") } catch is CancellationError {}
+        let stillCurrent = await a.service.localRecoveryPhaseCount
+        XCTAssertEqual(stillCurrent, generation)
+        await gate.release()
+        let retired = try await completed { try await retiring.value }
+        XCTAssertTrue(retired)
+    }
+
     func testCleanExceptionalDepartureRetiresDuringHealthyAdmittedWork() async throws {
         let a = try await fixture(); try await submit(a.service)
         let jobs = await a.service.allJobs(), job = a.root.appendingPathComponent(try XCTUnwrap(jobs.first?.id).uuidString)

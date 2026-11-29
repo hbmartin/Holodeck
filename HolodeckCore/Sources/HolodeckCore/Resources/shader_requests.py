@@ -84,6 +84,21 @@ class ClarificationLimit(OperationalError):
     pass
 
 
+class RetainedRequestFailure(OperationalError):
+    pass
+
+
+class InvalidReviewReply(OperationalError):
+    pass
+
+
+class CodexCommandFailure(OperationalError):
+    def __init__(self, message, *, missing_session=False, unsupported_model=False):
+        super().__init__(message)
+        self.missing_session = missing_session
+        self.unsupported_model = unsupported_model
+
+
 class VerificationError(CandidateError):
     def __init__(self, message, command=None, shader_id=None, time=None, *, phase):
         super().__init__(message)
@@ -186,6 +201,12 @@ class Worker:
     def save(self, *, durable=False, **values):
         self.checkpoint.update(values)
         write(self.checkpoint_path, self.checkpoint, durable=durable)
+
+    def save_recovery_state(self, **values):
+        try:
+            self.save(durable=True, **values)
+        except OSError as error:
+            raise CleanupError(f"Cannot save request recovery state: {error}") from error
 
     def stage(self, name, message):
         self.save(stage=name)
@@ -560,22 +581,25 @@ class Worker:
         snapshot = self.candidate_checkpoint_record()
         patch, untracked, new_ids = self.read_candidate_checkpoint(snapshot)
         base = snapshot.get("base", self.checkpoint.get("base"))
-        if not base or (new_ids is not None and "base" in snapshot):
+        if new_ids is not None and "base" in snapshot:
             return
         paths = set(untracked)
         explicit_additions = paths.copy()
+        unreadable = False
         if patch:
             result = self.git("apply", "--numstat", "-z", "--unidiff-zero", "-", input=patch, raw=True, check=False)
-            if result.returncode:
-                raise CleanupError("Cannot identify paths in the legacy candidate patch. The original patch was retained.")
-            # Git apply reports the destination for renames in NUL-terminated numstat entries.
-            paths.update(os.fsdecode(entry.split(b"\t", 2)[2]) for entry in result.stdout.split(b"\0")
-                         if entry.count(b"\t") >= 2)
-            for match in re.finditer(
-                rb"(?m)^diff --git a/(shaders/[a-z0-9-]+/(?:body\.metal|metadata\.json)) b/\1\nnew file mode ", patch
-            ):
-                explicit_additions.add(os.fsdecode(match[1]))
-        derived_ids = set(new_ids or ()) | self.new_candidate_ids(paths, base)
+            unreadable = result.returncode != 0
+            if not unreadable:
+                # Git apply reports the destination for renames in NUL-terminated numstat entries.
+                paths.update(os.fsdecode(entry.split(b"\t", 2)[2]) for entry in result.stdout.split(b"\0")
+                             if entry.count(b"\t") >= 2)
+                for match in re.finditer(
+                    rb"(?m)^diff --git a/(shaders/[a-z0-9-]+/(?:body\.metal|metadata\.json)) b/\1\nnew file mode ", patch
+                ):
+                    explicit_additions.add(os.fsdecode(match[1]))
+        derived_ids = set(new_ids or ())
+        if base:
+            derived_ids.update(self.new_candidate_ids(paths, base))
         if "base" not in snapshot:
             # An older sync may have advanced checkpoint.base before restoring this snapshot.
             for name in explicit_additions:
@@ -584,8 +608,8 @@ class Worker:
                 match = re.fullmatch(rf"shaders/({SHADER_ID_PATTERN})/metadata\.json", name)
                 if match and len(match[1]) <= 100 and f"shaders/{match[1]}/body.metal" in explicit_additions:
                     derived_ids.add(match[1])
-        if derived_ids and derived_ids != set(new_ids or ()):
-            self.write_candidate_checkpoint({**snapshot, "newShaderIDs": sorted(derived_ids)})
+        if derived_ids != set(new_ids or ()) or unreadable != snapshot.get("legacyPatchUnreadable", False):
+            self.write_candidate_checkpoint({**snapshot, "newShaderIDs": sorted(derived_ids), "legacyPatchUnreadable": unreadable})
 
     def record_restore_conflicts(self, conflicts, patch, new_ids, *, legacy):
         published_id = (self.previous_publication() or {}).get("shaderID")
@@ -616,6 +640,8 @@ class Worker:
         for name, detail in conflicts.items():
             previous = active.get(name, {})
             entry = {"path": name, "diagnostic": detail["diagnostic"], "evidenceFile": str(evidence)}
+            if detail.get("requiredShaderID"):
+                entry["requiredShaderID"] = detail["requiredShaderID"]
             parts = name.split("/")
             if len(parts) >= 3 and parts[0] == "shaders" and (parts[1] in occupied_ids or parts[1] == legacy_occupied):
                 entry["retainedShaderID"] = parts[1]
@@ -633,7 +659,25 @@ class Worker:
         snapshot = self.candidate_checkpoint_record()
         patch, untracked, new_ids = self.read_candidate_checkpoint(snapshot)
         conflicts = {}
-        if patch:
+        if snapshot.get("legacyPatchUnreadable"):
+            # Only request intent independent of this opaque patch can authorize a resolution.
+            previous = self.previous_publication()
+            target = None
+            if self.active_repair_attempt() and previous:
+                target = previous["shaderID"]
+            elif self.request.get("purpose") == "performance":
+                target = self.request.get("context", {}).get("shaderID")
+            if target not in self.baseline_ids():
+                target = None
+            conflicts[TRACKED_PATCH_CONFLICT] = {
+                "diagnostic": "Git could not read the legacy patch. Preserve its recorded bytes and use only the original request target.",
+                "requiredShaderID": target,
+            }
+            if target is None:
+                self.record_restore_conflicts(conflicts, patch, new_ids, legacy=True)
+                raise CleanupError("The legacy patch and its conflict evidence were retained. "
+                                   "Restore the saved candidate checkpoint or detach this request because its shader target cannot be verified.")
+        elif patch:
             result = self.git("apply", "--3way", "--whitespace=nowarn", "--no-ignore-whitespace", "-",
                               input=patch, raw=True, check=False)
             if result.returncode:
@@ -742,24 +786,40 @@ class Worker:
         retained = {entry["retainedShaderID"] for entry in conflicts.values() if "retainedShaderID" in entry}
         if outcome["shaderID"] in retained:
             raise CandidateError("Preserve the upstream shader and recreate the candidate under an unused ID")
+        required = conflicts.get(TRACKED_PATCH_CONFLICT, {}).get("requiredShaderID")
+        if required is not None and outcome["shaderID"] != required:
+            raise CandidateError("The legacy patch may only be resolved for the original shader: " + required)
         unmerged = self.unmerged_paths()
         paths = set(conflicts) - {TRACKED_PATCH_CONFLICT}
         if any(not self.safe_path(name) for name in paths):
             raise CleanupError("Invalid tracked restore conflict path")
         if unmerged - paths:
             raise CandidateError("Resolve all merge conflicts")
-        self.check_conflict_markers(sorted(paths), unmerged, conflicts)
+        retained_links = set()
         if retained:
             for name, entry in self.git_tree(self.checkpoint["base"]).items():
                 parts = name.split("/")
                 if len(parts) < 3 or parts[0] != "shaders" or parts[1] not in retained:
                     continue
                 try:
-                    data, mode = self.read_workspace_with_mode(name, limit=None)
+                    if entry["mode"] == "120000":
+                        record = self.workspace_record(name)
+                        mode = record["mode"]
+                        if mode != "120000":
+                            raise WorkspaceTypeError("Expected the original symbolic link")
+                        data = os.fsencode(record["link"])
+                        retained_links.add(name)
+                    else:
+                        data, mode = self.read_workspace_with_mode(name, limit=None)
                 except (FileNotFoundError, NotADirectoryError, WorkspaceTypeError) as error:
                     raise CandidateError("Preserve the upstream shader file: " + name) from error
-                if self.blob_oid(data) != entry["oid"] or (self.file_mode and mode != entry["mode"]):
+                except OSError as error:
+                    if error.errno == errno.ELOOP:
+                        raise CandidateError("Preserve the upstream shader file: " + name) from error
+                    raise CleanupError("Cannot read the retained upstream shader file: " + name) from error
+                if self.blob_oid(data) != entry["oid"] or ((self.file_mode or mode == "120000") and mode != entry["mode"]):
                     raise CandidateError("Preserve the upstream shader file: " + name)
+        self.check_conflict_markers(sorted(paths - retained_links), unmerged, conflicts)
         if unmerged:
             # Only the worker may change Git state. Reset the index entries to
             # the upstream versions and leave the reconciled worktree bytes for scope and verification.
@@ -813,7 +873,7 @@ class Worker:
         # A completed reset may have stopped just after releasing ownership.
         (self.directory / "checkout-cleanup.json").unlink(missing_ok=True)
         self.git("checkout", "-B", "main", "origin/main")
-        self.save(base=remote, commitSHA=None, publicationCommitPending=False)
+        self.save(base=remote, commitSHA=None, pushResult=None, publicationCommitPending=False)
         for name in ("baseline-workspace.json", "baseline-directories.json"):
             (self.directory / name).unlink(missing_ok=True)
         self.mark_checkout(parked=True)
@@ -847,7 +907,7 @@ class Worker:
         self.request = {"id": self.directory.name}
         with (self.gitdir / "holodeck-requests.lock").open("w") as lease:
             fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            sha = self.checkpoint.get("commitSHA")
+            sha = self.pending_publication_sha()
             published = False
             if sha and self.owner.exists():
                 self.git("fetch", "origin", "main")
@@ -1008,8 +1068,20 @@ class Worker:
             sha = self.checkpoint.get("commitSHA")
             # Upgrade a pending old-format commit without adopting the prior publication as this repair.
             legacy_pending = self.checkpoint.get("attemptID") is None and sha and (not previous or sha != previous["commitSHA"])
-            self.save(attemptID=attempt, commitSHA=sha if legacy_pending else None,
-                      verificationRepair=None, verifiedCandidate=None, scopeRecovery=None, publicationCommitPending=False)
+            self.save_recovery_state(attemptID=attempt, commitSHA=sha if legacy_pending else None,
+                                     verificationRepair=None, verifiedCandidate=None, reviewCandidate=None, scopeRecovery=None,
+                                     publicationCommitPending=False, pushResult=None)
+
+    def pending_publication_sha(self, saved=None):
+        sha = self.checkpoint.get("commitSHA")
+        if sha:
+            saved = self.previous_publication() if saved is None else saved
+            if not saved or saved["commitSHA"] != sha:
+                return sha
+            attempt = self.checkpoint.get("attemptID")
+            if attempt is not None and saved.get("attemptID") not in (None, attempt):
+                return sha
+        return None
 
     def publication_result(self, outcome, sha):
         response = {k: outcome[k] for k in ("outputKind", "shaderID", "changed", "summary", "approximations")}
@@ -1035,11 +1107,18 @@ class Worker:
 
     def emit_saved_publication(self, saved):
         try:
+            result_file = self.directory / "worker-result.json"
+            if not result_file.exists():
+                write(result_file, saved, durable=True)
             self.retire_published_candidate()
             repair_attempt = self.active_repair_attempt()
             if repair_attempt is not None and saved.get("attemptID") == repair_attempt:
                 (self.directory / "repair.json").unlink(missing_ok=True)
                 sync_directory(self.directory)
+            if not self.pending_publication_sha(saved):
+                if self.checkpoint.get("completedPublication") != saved or self.checkpoint.get("commitSHA"):
+                    self.save(completedPublication=saved, commitSHA=None, commitManifest=None, pushResult=None,
+                              publicationCommitPending=False, durable=True)
         except OSError as error:
             raise CleanupError(f"Cannot finalize the saved publication: {error}") from error
         emit("result", result={key: value for key, value in saved.items() if key != "attemptID"})
@@ -1075,10 +1154,13 @@ class Worker:
 
     def previous_publication(self):
         path = self.directory / "worker-result.json"
-        if not path.exists():
-            return None
         try:
-            previous = json.loads(path.read_text())
+            try:
+                previous = json.loads(path.read_text())
+            except FileNotFoundError:
+                previous = self.checkpoint.get("completedPublication")
+                if previous is None:
+                    return None
             if previous["outputKind"] not in ("new", "edited") or not previous["shaderID"]:
                 raise ValueError("invalid saved result")
             return previous
@@ -1261,51 +1343,93 @@ class Worker:
         args = [self.config["codex"], "--sandbox", "workspace-write" if label == "implementation" else "read-only",
                 "--ask-for-approval", "never", "--model", self.config["model"],
                 "--config", "model_reasoning_effort=" + json.dumps(self.config["reasoning"]), "exec"]
-        if resume and self.checkpoint.get("threadID"):
-            args.extend(["resume", self.checkpoint["threadID"]])
+        thread_id = self.checkpoint.get("threadID") if resume else None
+        if thread_id:
+            args.extend(["resume", thread_id])
         args.extend(["--ignore-user-config", "--json", "--output-schema", str(schema_path), "--output-last-message", str(output)])
         for image in images:
             args.extend(["--image", str(image)])
         args.extend(["--", "-"])
-        with (self.directory / f"{label}-stderr.log").open("a") as stderr:
+        stderr_path = self.directory / f"{label}-stderr.log"
+        error_codes = set()
+        error_message = ""
+        with stderr_path.open("ab") as stderr:
+            stderr_offset = stderr.tell()
             with ManagedChild(args, self.root, self.env, stdin=True, stderr=stderr, text=False) as child:
                 for line in child.lines(prompt):
                     try:
                         event = json.loads(line)
-                        if label == "implementation" and event.get("type") == "thread.started":
-                            self.save(threadID=event["thread_id"])
+                        if isinstance(event, dict):
+                            if label == "implementation" and event.get("type") == "thread.started":
+                                new_thread = event.get("thread_id")
+                                if isinstance(new_thread, str):
+                                    self.save(threadID=new_thread)
+                            if event.get("type") in ("error", "turn.failed"):
+                                detail = event.get("error", event)
+                                if isinstance(detail, dict):
+                                    reason = detail.get("code")
+                                    if isinstance(reason, str):
+                                        error_codes.add(reason)
+                                    if isinstance(detail.get("message"), str):
+                                        error_message = detail["message"][-4000:]
                         emit("codex", data=event)
-                    except ValueError:
+                    except (ValueError, RecursionError):
                         emit("log", text=line[:32000])
                 code = child.command_returncode
-        if code or (label != "implementation" and not output.exists()):
-            tail = (self.directory / f"{label}-stderr.log").read_text()[-4000:]
-            raise OperationalError(f"Codex {label} failed ({code}): {tail}")
+        if code:
+            with stderr_path.open("rb") as stderr:
+                size = os.fstat(stderr.fileno()).st_size
+                stderr.seek(max(stderr_offset, size - 4000))
+                tail = stderr.read(4000).decode("utf-8", errors="replace")
+            detail = (error_message + "\n" + tail).strip()
+            missing_session = bool(thread_id and (
+                error_codes.intersection({"session_not_found", "thread_not_found"})
+                or re.search(r"(?:no (?:session|rollout) found for|(?:session|thread) not found)\b", detail, re.I)))
+            unsupported_model = bool(error_codes.intersection({"model_not_found", "model_not_supported", "unsupported_model"})
+                                     or re.search(r"\bmodel\b[^\n]*(?:not supported|does not exist|has been retired)", detail, re.I))
+            raise CodexCommandFailure(f"Codex {label} failed ({code}): {detail}",
+                                      missing_session=missing_session, unsupported_model=unsupported_model)
         try:
             return json.loads(output.read_text())
         except FileNotFoundError as error:
             if label == "implementation":
                 raise MalformedImplementationReply("The Codex implementation reply is missing") from error
-            raise
-        except ValueError as error:
+            if label.startswith("review-"):
+                raise InvalidReviewReply("The independent visual reviewer returned no verdict") from error
+            raise OperationalError(f"Codex {label} returned no output") from error
+        except (ValueError, RecursionError) as error:
             if label == "implementation":
                 raise MalformedImplementationReply("The Codex implementation reply is not valid JSON") from error
+            if label.startswith("review-"):
+                raise InvalidReviewReply("The independent visual reviewer returned invalid JSON") from error
             raise OperationalError("Codex returned malformed structured output") from error
 
     def codex_candidate_turn(self, prompt, schema, label, images, *, resume=False):
+        thread_id = self.checkpoint.get("threadID") if resume else None
         try:
             return self.codex(prompt, schema, label, images, resume=resume)
-        except (CleanupError, SupervisionError):
+        except (CleanupError, SupervisionError, InvalidReviewReply):
             raise
+        except CodexCommandFailure as error:
+            if error.missing_session and thread_id is not None and thread_id == self.checkpoint.get("threadID"):
+                self.save_recovery_state(threadID=None)
+                emit("log", text="The saved Codex session is unavailable. Continuing once in a fresh session.")
+                return self.codex_candidate_turn(prompt, schema, label, images)
+            if error.unsupported_model:
+                self.fail_retaining_candidate("The selected Codex model is unavailable. Choose a supported model. " + str(error))
+            self.preserve_failed_codex_turn(error)
         except (OSError, OperationalError, subprocess.TimeoutExpired) as error:
-            try:
-                self.check_candidate_head()
-                self.save_patch()
-            except (SupervisionError, CleanupError):
-                raise
-            except (OSError, OperationalError, subprocess.TimeoutExpired) as checkpoint_error:
-                raise CleanupError(f"Codex failed and the checkout could not be saved. Live edits were retained: {checkpoint_error}") from error
-            raise CleanupError(f"Codex could not complete the turn. Candidate edits were saved: {error}") from error
+            self.preserve_failed_codex_turn(error)
+
+    def preserve_failed_codex_turn(self, error):
+        try:
+            self.check_candidate_head()
+            self.save_patch()
+        except (SupervisionError, CleanupError):
+            raise
+        except (OSError, OperationalError, subprocess.TimeoutExpired) as checkpoint_error:
+            raise CleanupError(f"Codex failed and the checkout could not be saved. Live edits were retained: {checkpoint_error}") from error
+        raise CleanupError(f"Codex could not complete the turn. Candidate edits were saved: {error}") from error
 
     @staticmethod
     def validate_implementation_reply(outcome, conflicts):
@@ -1342,6 +1466,8 @@ class Worker:
             invalid = [name for name, valid in fields.items() if not valid]
             if invalid:
                 raise MalformedImplementationReply("The Codex implementation reply has invalid or missing fields: " + ", ".join(invalid))
+            if len(shader_id) > 100 or re.fullmatch(SHADER_ID_PATTERN, shader_id) is None:
+                raise MalformedImplementationReply("Output ID must be a valid catalog ID")
         else:
             raise MalformedImplementationReply("The Codex implementation reply must have status completed or needsClarification")
 
@@ -1627,7 +1753,7 @@ An unchanged existing shader may be successful if it already satisfies the promp
             "pending": pending,
         }
         try:
-            self.save(verificationRepair=repair, verifiedCandidate=None, durable=True)
+            self.save(verificationRepair=repair, verifiedCandidate=None, reviewCandidate=None, durable=True)
         except OSError as error:
             raise CleanupError(f"Cannot save the verification diagnostic. Live checkout edits were preserved: {error}") from error
         invalid = self.save_patch()
@@ -1724,11 +1850,39 @@ An unchanged existing shader may be successful if it already satisfies the promp
                               "purpose": self.request["purpose"], "outcome": outcome, "capturedContext": {k: v for k, v in self.request["context"].items() if k != "screenshot"},
                               "sourceHashes": hashes, "evidenceDigest": stamp, "diff": diff})
         images.append(captured)
-        verdict = self.codex_candidate_turn(prompt, schema, "review-" + shader_id, images)
-        write(evidence_root / shader_id / "verdict.json", verdict)
-        if (not isinstance(verdict, dict) or verdict.get("evidenceDigest") != stamp
-                or type(verdict.get("passed")) is not bool or not isinstance(verdict.get("reason"), str)):
-            raise OperationalError("Independent visual reviewer returned an invalid verdict for " + shader_id)
+        retry_key = digest(self.checkpoint["attemptID"] + ":" + stamp)
+        review_state = self.directory / "evidence" / "review-retries" / (retry_key + ".json")
+        saved = self.read_record(review_state, limit=4096) or {}
+        failures = saved.get("count", 0)
+        diagnostic = saved.get("diagnostic")
+        if type(failures) is not int or not 0 <= failures <= 2 or (failures and not isinstance(diagnostic, str)):
+            raise CleanupError("Invalid saved independent review retry state")
+        while failures < 2:
+            try:
+                verdict = self.codex_candidate_turn(prompt, schema, "review-" + shader_id, images)
+                if (not isinstance(verdict, dict) or verdict.get("evidenceDigest") != stamp
+                        or type(verdict.get("passed")) is not bool or not isinstance(verdict.get("reason"), str)):
+                    raise InvalidReviewReply("Independent visual reviewer returned an invalid verdict for " + shader_id)
+            except InvalidReviewReply as error:
+                failures += 1
+                diagnostic = str(error)
+                fingerprint = self.fingerprint()
+                self.save_patch()
+                self.save_recovery_state(reviewCandidate={"attemptID": self.checkpoint["attemptID"], "base": self.checkpoint["base"],
+                                                          "fingerprintVersion": FINGERPRINT_VERSION, "fingerprint": fingerprint})
+                try:
+                    write(review_state, {"count": failures, "diagnostic": diagnostic}, durable=True)
+                except OSError as write_error:
+                    raise CleanupError(f"Cannot save independent review retry state: {write_error}") from write_error
+                emit("log", text=diagnostic)
+            else:
+                break
+        else:
+            self.fail_retaining_candidate(diagnostic)
+        try:
+            write(evidence_root / shader_id / "verdict.json", verdict)
+        except OSError as error:
+            raise CleanupError(f"Cannot save independent review evidence: {error}") from error
         if not verdict["passed"]:
             raise VerificationError("Independent visual review: " + verdict["reason"], shader_id=shader_id, phase="review")
 
@@ -1829,6 +1983,64 @@ An unchanged existing shader may be successful if it already satisfies the promp
         except (OSError, OperationalError, subprocess.TimeoutExpired) as error:
             raise CleanupError(f"Cannot confirm publication of {sha}. Retry Recovery to resume: {error}") from error
 
+    def push_verified_commit(self, sha):
+        result = self.git("push", "origin", "HEAD:main", check=False)
+        diagnostic = (result.stderr + "\n" + result.stdout).strip()[-4000:]
+        race = bool(result.returncode and re.search(r"\[rejected\].*\((?:non-fast-forward|fetch first)\)", diagnostic))
+        rejected = bool(result.returncode and re.search(
+            r"\[remote rejected\]|protected branch|denied|not authorized|authentication failed", diagnostic, re.I))
+        self.save_recovery_state(pushResult={"sha": sha, "diagnostic": diagnostic, "race": race, "rejected": rejected})
+        if self.confirm_publication(sha):
+            return True
+        if race and not rejected and self.git("rev-parse", "origin/main").strip() != self.checkpoint["base"]:
+            self.check_verified_checkout(sha)
+            emit("discardPublication")
+            self.park_checkpoint()
+            return False
+        self.fail_retaining_candidate("Git push did not publish the verified candidate. " + diagnostic, unpublished_sha=sha)
+
+    def check_verified_checkout(self, sha):
+        manifest = self.checkpoint.get("commitManifest")
+        if not manifest or self.git("rev-parse", "HEAD").strip() != sha:
+            raise CleanupError("Cannot park the verified commit after the checkout changed. Its files were retained.")
+        try:
+            self.verify_commit(sha, manifest)
+        except (CleanupError, SupervisionError):
+            raise
+        except (CandidateError, OSError, OperationalError, ValueError, RecursionError) as error:
+            raise CleanupError(f"Cannot park the verified commit after the checkout changed: {error}") from error
+
+    def finish_retained_failure(self, failure):
+        try:
+            owner = self.recoverable_owner()
+            if owner is not None:
+                if failure.get("unpublishedSHA") and not self.has_pending_cleanup(owner):
+                    self.check_verified_checkout(failure["unpublishedSHA"])
+                self.read_candidate_checkpoint()
+                self.park_checkpoint()
+            sha = self.checkpoint.get("commitSHA")
+            if sha and (sha == failure.get("unpublishedSHA") or not self.pending_publication_sha()):
+                self.save_recovery_state(commitSHA=None, pushResult=None, publicationCommitPending=False)
+        except (CleanupError, SupervisionError):
+            raise
+        except (OSError, OperationalError, subprocess.TimeoutExpired) as error:
+            raise CleanupError(f"Cannot park the retained candidate: {error}") from error
+        raise RetainedRequestFailure(failure["diagnostic"])
+
+    def fail_retaining_candidate(self, message, *, unpublished_sha=None):
+        failure = {"attemptID": self.active_attempt, "diagnostic": message, "unpublishedSHA": unpublished_sha}
+        try:
+            owner = self.recoverable_owner()
+            if owner is not None and not self.has_pending_cleanup(owner) and unpublished_sha is None:
+                self.check_candidate_head()
+                self.save_patch()
+            self.save_recovery_state(retainedFailure=failure)
+        except (CleanupError, SupervisionError):
+            raise
+        except (OSError, OperationalError, subprocess.TimeoutExpired) as error:
+            raise CleanupError(f"Cannot record a parked request failure: {error}") from error
+        self.finish_retained_failure(failure)
+
     def fail_clarification_limit(self):
         try:
             self.park()
@@ -1847,11 +2059,16 @@ An unchanged existing shader may be successful if it already satisfies the promp
             self.recoverable_owner()
             repair_attempt = self.active_repair_attempt()
             result = self.previous_publication()
-            if result is not None and (repair_attempt is None or result.get("attemptID") == repair_attempt):
+            replay = result is not None and (repair_attempt is None or result.get("attemptID") == repair_attempt)
+            self.active_attempt = (result.get("attemptID") or "initial") if replay else (repair_attempt or "initial")
+            retained_failure = self.checkpoint.get("retainedFailure") or {}
+            if retained_failure.get("attemptID") == self.active_attempt:
+                self.finish_retained_failure(retained_failure)
+            if replay:
                 if not self.confirm_publication(result["commitSHA"]):
-                    raise CleanupError("The previously pushed commit is no longer on main")
+                    self.fail_retaining_candidate("The previously pushed commit is no longer on main")
                 if self.git("status", "--porcelain").strip():
-                    raise CleanupError("Uncommitted work prevents publication recovery")
+                    raise CleanupError("Uncommitted work prevents publication recovery. Commit or stash those edits, then choose Retry Recovery.")
                 self.git("checkout", "-B", "main", "origin/main")
                 self.check_checkout_inputs()
                 self.verify_commit("origin/main", self.candidate_manifest())
@@ -1861,11 +2078,25 @@ An unchanged existing shader may be successful if it already satisfies the promp
             # Crash/lost-ack recovery: adopt an already-pushed request commit before reapplying any patch.
             self.begin_attempt(repair_attempt)
             self.recover_pending_commit()
-            if self.checkpoint.get("commitSHA"):
-                sha = self.checkpoint["commitSHA"]
-                if self.confirm_publication(sha):
+            if sha := self.pending_publication_sha(result):
+                published = self.confirm_publication(sha)
+                manifest = self.checkpoint.get("commitManifest")
+                if not published:
+                    push = self.checkpoint.get("pushResult") or {}
+                    if push.get("sha") == sha and push.get("rejected"):
+                        self.fail_retaining_candidate("Git push did not publish the verified candidate. " + push["diagnostic"],
+                                                      unpublished_sha=sha)
+                    if (manifest and self.owned_record() is not None
+                            and self.git("rev-parse", "HEAD").strip() == sha
+                            and self.git("rev-parse", "origin/main").strip() == self.checkpoint["base"]):
+                        self.verify_commit(sha, manifest)
+                        self.prepare_publication()
+                        self.verify_commit(sha, manifest)
+                        if self.push_verified_commit(sha):
+                            self.finish_publication(self.publication_result(self.checkpoint["outcome"], sha))
+                            return
+                if published:
                     outcome = self.checkpoint["outcome"]
-                    manifest = self.checkpoint.get("commitManifest")
                     if manifest:
                         self.verify_commit(sha, manifest, check_workspace=False)
                     response = self.publication_result(outcome, sha)
@@ -1905,7 +2136,7 @@ An unchanged existing shader may be successful if it already satisfies the promp
                 repair = self.checkpoint.get("verificationRepair")
                 if repair and repair["attemptID"] != self.checkpoint["attemptID"]:
                     repair = None
-                verified = self.checkpoint.get("verifiedCandidate") or {}
+                verified = self.checkpoint.get("verifiedCandidate") or self.checkpoint.get("reviewCandidate") or {}
                 conflicts = self.restore_conflicts(published_id)
                 unclassified_on_new_base = repair and repair.get("pending")
                 reverify = not conflicts and not self.checkpoint.get("scopeRecovery") and (
@@ -1978,7 +2209,7 @@ An unchanged existing shader may be successful if it already satisfies the promp
                     if self.fingerprint() != frozen:
                         raise CandidateError("Candidate changed while verification was running")
                     self.save_patch()
-                    self.save(verificationRepair=None, verifiedCandidate={
+                    self.save(verificationRepair=None, reviewCandidate=None, verifiedCandidate={
                         "attemptID": self.checkpoint["attemptID"], "base": self.checkpoint["base"],
                         "fingerprintVersion": FINGERPRINT_VERSION, "fingerprint": frozen,
                     }, durable=True)
@@ -2001,15 +2232,10 @@ An unchanged existing shader may be successful if it already satisfies the promp
                         sha = self.git("rev-parse", "HEAD").strip()
                         self.verify_commit(sha, manifest)
                         self.save(commitSHA=sha, publicationCommitPending=False, durable=True)
-                        result = self.git("push", "origin", "HEAD:main", check=False)
-                        if not self.confirm_publication(sha):
-                            if self.git("rev-parse", "origin/main").strip() != self.checkpoint["base"]:
-                                emit("discardPublication")
-                                self.park_checkpoint()
-                                self.synchronize()
-                                feedback = "Push raced with main; reapply checkpoint changes and reverify."
-                                continue
-                            raise CleanupError("Git push failed. The verified candidate was retained: " + result.stderr[-4000:])
+                        if not self.push_verified_commit(sha):
+                            self.synchronize()
+                            feedback = "Push raced with main; reapply checkpoint changes and reverify."
+                            continue
                     else:
                         sha = self.checkpoint["base"]
                         self.verify_commit(sha, manifest)
@@ -2127,11 +2353,12 @@ def main():
             sys.exit(130)
         cleanup_failure = isinstance(error, CleanupError)
         message = str(error)
-        if worker and worker.request and not isinstance(error, (SupervisionError, CleanupError, ImplementationReplyLimit, ClarificationLimit)):
+        if worker and worker.request and not isinstance(error, (SupervisionError, CleanupError, ImplementationReplyLimit,
+                                                                ClarificationLimit, RetainedRequestFailure)):
             try:
                 with (worker.gitdir / "holodeck-requests.lock").open("w") as lease:
                     fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    if worker.checkpoint.get("commitSHA"):
+                    if worker.checkpoint.get("commitSHA") and worker.pending_publication_sha():
                         cleanup_failure = True
                     elif worker.clean() and not (worker.directory / "restore-evidence").exists():
                         worker.clear_candidate_checkpoint()
@@ -2149,6 +2376,8 @@ def main():
             failure_kind = "malformedImplementationReply"
         if isinstance(error, ClarificationLimit):
             failure_kind = "clarificationLimit"
+        if isinstance(error, RetainedRequestFailure):
+            failure_kind = "requestFailedWithFilesRetained"
         if cleanup_failure:
             failure_kind = "checkoutCleanup"
         emit("failure", message=message, failureKind=failure_kind,

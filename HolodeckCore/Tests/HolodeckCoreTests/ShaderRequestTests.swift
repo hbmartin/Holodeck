@@ -3441,6 +3441,87 @@ final class ShaderRequestTests: XCTestCase {
         try await assertExhaustedReplyAllowanceRequiresExplicitRetry(beforeNativePause: true, overlap: true)
     }
 
+    func testExplicitReplyRecoveryWaitsForAHeldTrustedReceipt() async throws {
+        try await assertExhaustedReplyAllowanceRequiresExplicitRetry(beforeNativePause: true, held: true)
+    }
+
+    func testExplicitRecoveryKeepsACompatibleHeldReceipt() async throws {
+        let (root, script) = try recoveryFixture(), service = try await recoveryService(root, script: script)
+        let pass = UUID()
+        addTeardownBlock { await service.finishTrustedRecovery(pass: pass); await service.suspend() }
+        let held = try await service.trustedRecoveryOutcome(pass: pass)
+        XCTAssertTrue(held.completed)
+        let original = await service.localRecoveryPhaseCount
+        try await service.retryReconciliation(replayTrusted: false)
+        let generation = await service.localRecoveryPhaseCount
+        let outcome = await service.validateTrustedRecovery(held, pass: pass)
+        XCTAssertEqual(generation, original)
+        XCTAssertTrue(outcome.completed)
+    }
+
+    func testUnreadableReplyJournalRetainsOnlyTheFailedRecoveryEntry() async throws {
+        let (root, script) = try recoveryFixture()
+        let bad = root.appendingPathComponent("unreadable"), good = root.appendingPathComponent("settled")
+        for folder in [bad, good] { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
+        let config = ShaderRequestConfiguration(repository: root.path, enabled: true)
+        _ = try RequestWorkerOperation.begin(mode: "run", configuration: config, in: bad)
+        _ = try RequestWorkerOperation.begin(mode: "publication", configuration: config, in: good)
+        try Data("{".utf8).write(to: bad.appendingPathComponent(RequestWorkerOperation.replyStateFilename))
+        let badKey = RequestPaths.canonical(bad), goodKey = RequestPaths.canonical(good)
+        var recovery = RequestRecoveryStore()
+        recovery.entries[badKey] = .init(journal: badKey, configuration: config, disposition: .resume, message: "Inspect reply state")
+        recovery.entries[goodKey] = .init(journal: goodKey, configuration: config, disposition: .retainResult, message: "Retire result")
+        let saved = root.appendingPathComponent("recovery.json")
+        try JSONEncoder().encode(recovery).write(to: saved)
+        let service = try await recoveryService(root, script: script)
+        addTeardownBlock { await service.suspend() }
+        do {
+            try await service.retryReconciliation(replayTrusted: false)
+            XCTFail("Unreadable reply journal reported success")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains(badKey))
+            XCTAssertFalse(error.localizedDescription.contains(goodKey))
+        }
+        let recovered = try JSONDecoder().decode(RequestRecoveryStore.self, from: Data(contentsOf: saved))
+        XCTAssertEqual(Set(recovered.entries.keys), [badKey])
+        XCTAssertTrue(recovered.entries[badKey]?.message.contains("Cannot read the request's saved reply allowance") == true)
+        XCTAssertEqual(try RequestWorkerOperation.read(in: good)?.phase, .complete)
+        XCTAssertEqual(try RequestWorkerOperation.read(in: bad)?.phase, .initial)
+    }
+
+    func testParkedWorkerFailureKeepsCandidateAndAllowsNextRequest() async throws {
+        let (root, script) = try recoveryFixture()
+        try """
+        import json, sys
+        from pathlib import Path
+        mode, _, path = sys.argv[1:4]
+        job = Path(path)
+        if mode == 'discard':
+            (job/'candidate-checkpoint.json').unlink(missing_ok=True)
+            print(json.dumps(dict(event='discarded')), flush=True)
+        elif json.loads((job/'request.json').read_text())['prompt'] == 'Retain work':
+            (job/'candidate-checkpoint.json').write_text('parked edits')
+            print(json.dumps(dict(event='failure', failureKind='requestFailedWithFilesRetained',
+                recoveryRequired=False, message='Reviewer unavailable; candidate retained')), flush=True)
+            raise SystemExit(1)
+        else:
+            print(json.dumps(dict(event='clarification', question='Continue?', options=[])), flush=True)
+        """.write(to: script, atomically: true, encoding: .utf8)
+        let service = try await recoveryService(root, script: script)
+        addTeardownBlock { await service.suspend() }
+        let first = ShaderRequest(prompt: "Retain work", context: try context())
+        _ = try await service.control(operation: "requestSubmit", payload: .init(request: first), deviceID: "TV")
+        let job = root.appendingPathComponent(first.id.uuidString)
+        await service.resume()
+        try await waitFor { await service.allJobs().first?.stage == .failed }
+        let second = ShaderRequest(prompt: "Continue", context: try context())
+        _ = try await service.control(operation: "requestSubmit", payload: .init(request: second), deviceID: "TV")
+        try await waitFor { await service.allJobs().contains { $0.id == second.id && $0.stage == .awaitingClarification } }
+        let jobs = await service.allJobs()
+        XCTAssertEqual(jobs.first { $0.id == first.id }?.message, "Reviewer unavailable; candidate retained")
+        XCTAssertEqual(try String(contentsOf: job.appendingPathComponent("candidate-checkpoint.json"), encoding: .utf8), "parked edits")
+    }
+
     func testExhaustedReplyAllowanceRequiresTheCurrentOperationAndAttempt() throws {
         let (root, _) = try recoveryFixture()
         let operation = try RequestWorkerOperation.begin(mode: "run", configuration: .init(repository: root.path), in: root)
@@ -3487,7 +3568,7 @@ final class ShaderRequestTests: XCTestCase {
     }
 
     private func assertExhaustedReplyAllowanceRequiresExplicitRetry(beforeNativePause: Bool, oversizedLegacy: Bool = false,
-                                                                  overlap: Bool = false) async throws {
+                                                                  overlap: Bool = false, held: Bool = false) async throws {
         let (root, script) = try recoveryFixture(), gitdir = try initializeRecoveryGit(root)
         var configuration = ShaderRequestConfiguration(repository: root.path, model: "fixture", enabled: true)
         let checkoutID = UUID().uuidString
@@ -3575,6 +3656,24 @@ final class ShaderRequestTests: XCTestCase {
             try FileManager.default.removeItem(at: gateFile)
             await gate.release()
             automatic = try await automaticTask.value
+        } else if held {
+            let pass = UUID()
+            addTeardownBlock { await restarted.finishTrustedRecovery(pass: pass) }
+            automatic = try await restarted.trustedRecoveryOutcome(pass: pass)
+            let cancelled = Task { try await restarted.retryReconciliation() }
+            addTeardownBlock { cancelled.cancel() }
+            try await waitFor { await restarted.explicitLocalRecoveryRequested }
+            cancelled.cancel()
+            do { try await cancelled.value; XCTFail("Cancelled retry succeeded") } catch is CancellationError {}
+            let retry = Task { try await restarted.retryReconciliation() }
+            addTeardownBlock { retry.cancel() }
+            try await waitFor { await restarted.explicitLocalRecoveryRequested }
+            XCTAssertEqual(try RequestWorkerOperation.read(in: job)?.phase, phase)
+            XCTAssertEqual(try String(contentsOf: launches, encoding: .utf8), original)
+            let unchanged = await restarted.validateTrustedRecovery(automatic, pass: pass)
+            XCTAssertTrue(unchanged.completed)
+            await restarted.finishTrustedRecovery(pass: pass)
+            try await retry.value
         } else {
             automatic = try await restarted.trustedRecoveryOutcome()
         }
@@ -3583,7 +3682,7 @@ final class ShaderRequestTests: XCTestCase {
             try await explicit.value
             let saved = try JSONDecoder().decode(RequestRecoveryStore.self, from: Data(contentsOf: recoveryFile))
             XCTAssertNil(saved.entries[independent])
-        } else {
+        } else if !held {
             XCTAssertEqual(try RequestWorkerOperation.read(in: job)?.phase, phase)
             XCTAssertEqual(try String(contentsOf: launches, encoding: .utf8), original)
             let statuses = await restarted.recoveryStatuses()
@@ -3919,7 +4018,8 @@ final class ShaderRequestTests: XCTestCase {
         do { try await service.retryReconciliation(); XCTFail("Corruption disappeared") } catch {}
         XCTAssertEqual(try RequestWorkerOperation.read(in: good)?.id, repaired.id)
         let retained = try JSONDecoder().decode(RequestRecoveryStore.self, from: Data(contentsOf: root.appendingPathComponent("recovery.json")))
-        XCTAssertEqual(retained.entries.count, 2)
+        XCTAssertNil(retained.entries[RequestPaths.canonical(good)])
+        XCTAssertEqual(retained.entries.count, 1)
         XCTAssertTrue(retained.entries[RequestPaths.canonical(bad)]?.message.contains("Original supervision failure") == true)
     }
 
