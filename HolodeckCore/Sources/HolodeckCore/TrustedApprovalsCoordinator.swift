@@ -1617,6 +1617,19 @@ actor TrustedApprovalsCoordinator {
         guard let target else {
             throw Self.unavailable("Authority departure " + ticket.uuidString + " cannot access its original request service. Retain its exact journal and trusted evidence for manual repair; a replacement folder cannot establish ownership.")
         }
+        let hold = await target.holdDepartureRecovery()
+        do {
+            let retired = try await settleDepartureRecovery(departure, keys: keys, target: target, serviceID: serviceID, ticket: ticket)
+            await target.releaseDepartureRecovery(hold)
+            return retired
+        } catch {
+            await target.releaseDepartureRecovery(hold)
+            throw error
+        }
+    }
+
+    private func settleDepartureRecovery(_ departure: TrustedAuthorityDeparture, keys: Set<TargetKey>,
+                                         target: ShaderRequestService, serviceID: UUID, ticket: UUID) async throws -> Bool {
         // Clean, generation-bound ownership can retire while healthy admitted
         // work continues. A real metadata fault still requires original repair.
         if await target.departureRetirementAssessment(authority: id, ticket: ticket) == nil {

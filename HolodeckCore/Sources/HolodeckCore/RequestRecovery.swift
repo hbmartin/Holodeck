@@ -35,6 +35,16 @@ nonisolated struct RequestWorkerOperation: Codable, Sendable {
         let attemptID: String?
         let implementationReplyFailures: Failures?
     }
+    private struct ReplyState: Decodable {
+        let version: Int
+        let operationID: UUID?
+        let attemptID: String
+        let count: Int
+        let exhausted: Bool
+        let diagnostic: String
+    }
+    private struct RepairAttempt: Decodable { let attemptID: String? }
+    static let replyStateFilename = "implementation-reply-state.json"
     var formatVersion = 2
     var id = UUID()
     var mode: String
@@ -161,20 +171,48 @@ nonisolated struct RequestWorkerOperation: Codable, Sendable {
         return try rotate(mode: mode, configuration: configuration, in: directory, writer: writer)
     }
     func exhaustedReplyDiagnostic(in directory: URL) throws -> String? {
-        let file = "checkpoint.json"
-        guard mode == "run", phase != .complete,
-              RequestProcessIdentity.evidenceExists(directory.appendingPathComponent(file)) else { return nil }
+        guard mode == "run", phase != .complete else { return nil }
+        if phase == .paused, let replyLimitMessage { return replyLimitMessage }
+        let stateFile = Self.replyStateFilename
+        let legacyFile = "checkpoint.json"
+        let hasState = RequestProcessIdentity.evidenceExists(directory.appendingPathComponent(stateFile))
+        guard hasState || RequestProcessIdentity.evidenceExists(directory.appendingPathComponent(legacyFile)),
+              try Self.expectedID(in: directory) == id else { return nil }
         do {
-            let bytes = try BoundedCatalogReader(root: directory).read(file, limit: CatalogLimits.manifestBytes).bytes
+            let reader = try BoundedCatalogReader(root: directory)
+            if hasState {
+                let state = try JSONDecoder().decode(ReplyState.self, from: reader.read(stateFile, limit: 16 * 1024).bytes)
+                guard state.operationID == id else { return nil }
+                guard state.version == 1, state.count >= 0, !state.exhausted || (state.count > 0 && !state.diagnostic.isEmpty) else {
+                    throw RequestWorkerEvidenceError(cause: "Invalid implementation reply journal.")
+                }
+                guard state.exhausted, state.attemptID == (try Self.replyAttempt(in: directory, reader: reader)) else { return nil }
+                return state.diagnostic
+            }
+            let bytes: Data
+            do { bytes = try reader.read(legacyFile, limit: CatalogLimits.manifestBytes).bytes }
+            catch is CatalogFileSizeError {
+                // Only explicit recovery can rotate this verified legacy binding.
+                return "The legacy worker checkpoint is too large to check its reply allowance. Choose Retry Recovery to resume."
+            }
             let checkpoint = try JSONDecoder().decode(ReplyCheckpoint.self, from: bytes)
-            // The worker stores its allowance before parking or reporting the native pause.
             guard let failure = checkpoint.implementationReplyFailures, failure.operationID == id,
-                  failure.attemptID == checkpoint.attemptID, failure.count >= 3,
-                  try Self.expectedID(in: directory) == id else { return nil }
-            return "Codex returned three consecutive malformed replies. Choose Retry Recovery to resume. Latest error: " + failure.diagnostic
+                  failure.attemptID == checkpoint.attemptID,
+                  failure.attemptID == (try Self.replyAttempt(in: directory, reader: reader)),
+                  failure.count >= 3 else { return nil } // The legacy format used a fixed allowance of three.
+            return "The saved Codex reply allowance was exhausted. Choose Retry Recovery to resume. Latest error: " + failure.diagnostic
         } catch {
             throw RequestWorkerEvidenceError(cause: "Cannot read the request's saved reply allowance: " + error.localizedDescription)
         }
+    }
+
+    private static func replyAttempt(in directory: URL, reader: BoundedCatalogReader) throws -> String {
+        let file = "repair.json"
+        guard RequestProcessIdentity.evidenceExists(directory.appendingPathComponent(file)) else { return "initial" }
+        let bytes = try reader.read(file, limit: CatalogLimits.headBytes).bytes
+        let attempt = try JSONDecoder().decode(RepairAttempt.self, from: bytes).attemptID
+        if let attempt, !attempt.isEmpty { return attempt }
+        return "legacy-repair-" + CatalogHash.sha256(bytes)
     }
 
     static func restartPaused(in directory: URL, configuration: ShaderRequestConfiguration? = nil,
@@ -194,7 +232,8 @@ nonisolated struct RequestWorkerOperation: Codable, Sendable {
             guard Target(original) == Target(configuration) else { throw RequestWorkerEvidenceError(cause: "Recovery configuration belongs to another checkout.") }
             configurationChanged = try !matches(bytes, configuration: configuration, id: saved.id)
         }
-        let resetReplyAllowance = exhaustedReplyOperationID == saved.id && expected == saved.id && saved.mode == "run"
+        let resetReplyAllowance = saved.phase != .complete && exhaustedReplyOperationID == saved.id &&
+            expected == saved.id && saved.mode == "run"
         guard saved.phase == .paused || saved.phase == .retryRunning || mismatch || configurationChanged || resetReplyAllowance else { return }
         let replacement: ShaderRequestConfiguration
         if let configuration { replacement = configuration }
@@ -246,7 +285,7 @@ nonisolated struct RequestWorkerOperation: Codable, Sendable {
         guard var saved = try read(in: directory) else { return }
         try saved.finishBinding(in: directory, writer: RequestJournalWriter.write)
         guard try expectedID(in: directory) == saved.id else { throw RequestWorkerEvidenceError(cause: "Cannot retire an unverified operation binding.") }
-        saved.phase = .complete; try saved.save(in: directory)
+        saved.phase = .complete; saved.replyLimitMessage = nil; try saved.save(in: directory)
     }
     static func validateLaunch(id: UUID, configuration: ShaderRequestConfiguration, in directory: URL) throws {
         guard let saved = try read(in: directory), saved.id == id, saved.binding == nil,

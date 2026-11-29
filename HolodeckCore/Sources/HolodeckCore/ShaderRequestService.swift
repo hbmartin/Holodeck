@@ -72,6 +72,16 @@ nonisolated private struct RequestWorkerReplyLimitError: LocalizedError, Sendabl
     var errorDescription: String? { message }
 }
 
+nonisolated private struct RequestClarificationLimitError: LocalizedError, Sendable {
+    let message: String
+    var errorDescription: String? { message }
+}
+
+nonisolated private struct RequestWorkerRetainedFailure: LocalizedError, Sendable {
+    let message: String
+    var errorDescription: String? { message }
+}
+
 nonisolated struct RequestWorkerEvent: Decodable, Sendable {
     var event: String
     var recoveryRequired: Bool?
@@ -88,6 +98,10 @@ nonisolated struct RequestWorkerEvent: Decodable, Sendable {
         guard event == "failure" else { return nil }
         let detail = message ?? "Shader worker failed"
         if failureKind == "malformedImplementationReply" { return RequestWorkerReplyLimitError(message: detail) }
+        if failureKind == "clarificationLimit" { return RequestClarificationLimitError(message: detail) }
+        if failureKind == "requestFailedWithFilesRetained", recoveryRequired != true {
+            return RequestWorkerRetainedFailure(message: detail)
+        }
         if failureKind == "checkoutCleanup", recoveryRequired == true { return RequestWorkerEvidenceError(cause: detail) }
         if recoveryRequired == true { return RequestWorkerTeardownError(cause: detail) }
         if failureKind == "supervision" || failureKind == "interrupted" {
@@ -301,6 +315,14 @@ public actor ShaderRequestService {
     private var schedulingWakeupPending = false
     private var schedulingDeferred = false
     private struct ClarificationHistory: Codable, Sendable {
+        static let roundsLimit = 8
+        static let textLimit = 48 * 1024
+        static let questionLimit = 4 * 1024
+        static let answerLimit = 16 * 1024
+        static let optionsLimit = 8
+        static let fileLimit = 512 * 1024
+        static let limitMessage = "The clarification limit was reached. Submit a narrower shader request."
+
         struct Round: Codable, Sendable {
             let question: String?
             let options: [String]
@@ -310,6 +332,12 @@ public actor ShaderRequestService {
                 question = clarification?.question
                 options = clarification?.options ?? []
                 self.answer = answer
+            }
+
+            var questionBytes: Int { (question?.utf8.count ?? 0) + options.reduce(0) { $0 + $1.utf8.count } }
+            var fitsBudget: Bool {
+                options.count <= ClarificationHistory.optionsLimit && questionBytes <= ClarificationHistory.questionLimit &&
+                    answer.utf8.count <= ClarificationHistory.answerLimit
             }
         }
 
@@ -335,10 +363,22 @@ public actor ShaderRequestService {
         private init() {}
 
         static func read(at url: URL) throws -> Self {
-            let bytes: Data
-            do { bytes = try Data(contentsOf: url) }
-            catch let error as CocoaError where error.code == .fileReadNoSuchFile { return Self() }
-            return try JSONDecoder().decode(Self.self, from: bytes)
+            guard RequestProcessIdentity.evidenceExists(url) else { return Self() }
+            do {
+                let bytes = try BoundedCatalogReader(root: url.deletingLastPathComponent()).read(url.lastPathComponent, limit: fileLimit).bytes
+                return try JSONDecoder().decode(Self.self, from: bytes)
+            } catch is CatalogFileSizeError {
+                throw RequestClarificationLimitError(message: limitMessage)
+            }
+        }
+
+        mutating func append(_ round: Round) throws {
+            let existingBytes = clarifications.reduce(0) { $0 + $1.questionBytes + $1.answer.utf8.count }
+            guard clarifications.count < Self.roundsLimit, round.fitsBudget, clarifications.allSatisfy(\.fitsBudget),
+                  existingBytes + round.questionBytes + round.answer.utf8.count <= Self.textLimit else {
+                throw RequestClarificationLimitError(message: Self.limitMessage)
+            }
+            clarifications.append(round)
         }
     }
 
@@ -784,7 +824,10 @@ public actor ShaderRequestService {
     private var localPreparation: TrustedLocalPreparation?
     var localPreparationWaiters: Int { localPreparation?.waiterCount ?? 0 }
     var localRecoveryPhaseCount: UInt64 { localRecoveryGeneration }
+    var explicitLocalRecoveryRequested: Bool { localRecoveryAttempt != nil }
     private var trustedRecoveryHolds: Set<UUID> = []
+    private var departureRecoveryHolds: Set<UUID> = []
+    private var recoveryHoldRelease: RequestPersistence.CommitTicket<Void>?
     private struct FailedRegistrationRecovery {
         let identity: TrustedFailedRegistration
         let departure: TrustedAuthorityRecoveryEndpoint?
@@ -1664,7 +1707,8 @@ public actor ShaderRequestService {
     private static let startupStatusID = UUID(uuidString: "B61AC7DF-7CEB-44D2-869B-D0FE952F469B")!
     private static let revocationStatusID = UUID(uuidString: "E6DD4EA0-9EB5-4B79-A118-8CE5715BC2B3")!
 
-    private func reconcileWorkers() async throws {
+    private func reconcileWorkers(retaining paused: Set<String> = [], resumedReplyPauses: Set<String> = [],
+                                  journalFailures: [String: String] = [:]) async throws {
         try admitMetadataMutation()
         guard !reconciled else { return }
         let legacyDetachKeys = recovery.entries.filter { $0.value.disposition == .detach && $0.value.archiveID == nil }.map(\.key)
@@ -1739,7 +1783,8 @@ public actor ShaderRequestService {
             guard !detaching else { reconciliationTask = nil; throw CancellationError() }
             guard reconciliationEpoch == attempt.epoch else {
                 reconciliationTask = nil
-                try await reconcileWorkers(); return
+                try await reconcileWorkers(retaining: paused, resumedReplyPauses: resumedReplyPauses,
+                                           journalFailures: journalFailures); return
             }
             for acknowledgement in result.acknowledgements {
                 detachedOwners.removeAll { $0.requestID == acknowledgement.requestID }; detachedOwners.append(acknowledgement)
@@ -1751,8 +1796,28 @@ public actor ShaderRequestService {
                 }
             }
             // Finalization is idempotent; entries remain durable until record/ack writes finish.
-            for entry in recovery.entries.values where entry.disposition == .detach { try await finalizeDetachment(entry) }
-            for entry in recovery.entries.values {
+            var retainedPauses = paused
+            var unreadable = journalFailures
+            for entry in recovery.entries.values where entry.disposition == .resume
+                && unreadable[entry.journal] == nil && !retainedPauses.contains(entry.journal) && !resumedReplyPauses.contains(entry.journal) {
+                let journal = URL(fileURLWithPath: entry.journal)
+                do {
+                    if let operation = try RequestWorkerOperation.read(in: journal),
+                       try operation.exhaustedReplyDiagnostic(in: journal) != nil {
+                        retainedPauses.insert(entry.journal)
+                    }
+                } catch {
+                    try Task.checkCancellation()
+                    unreadable[entry.journal] = error.localizedDescription
+                }
+            }
+            for (key, message) in unreadable {
+                recovery.entries[key]?.appendDiagnostic(message)
+            }
+            let retainedJournals = retainedPauses.union(unreadable.keys)
+            let finalized = recovery.entries.values.filter { !retainedJournals.contains($0.journal) }
+            for entry in finalized where entry.disposition == .detach { try await finalizeDetachment(entry) }
+            for entry in finalized {
                 if let rollback = entry.preferencesRollback {
                     var applied = false
                     try await writeFile(to: directory.appendingPathComponent("preferences.json")) { service in
@@ -1773,14 +1838,23 @@ public actor ShaderRequestService {
                 case .retainResult, .detach: break
                 }
             }
-            if let owner = result.owner { _ = try await appliedRecord(owner, .ownedRecovery) }
+            if let owner = result.owner, !retainedJournals.contains(RequestPaths.canonical(folder(owner))) {
+                _ = try await appliedRecord(owner, .ownedRecovery)
+            }
             recovery.legacyMigrationComplete = true
             try await persist()
             guard reconciliationTask?.id == attempt.id, reconciliationEpoch == attempt.epoch, !detaching else { return }
-            recovery.entries.removeAll(); try await persist()
+            for entry in finalized where recovery.entries[entry.journal]?.id == entry.id {
+                recovery.entries[entry.journal] = nil
+            }
+            try await persist()
             guard reconciliationTask?.id == attempt.id, reconciliationEpoch == attempt.epoch, !detaching else { return }
             reconciled = true; reconciliationTask = nil; refreshReconciliationFailure()
             emitUpdates()
+            if !unreadable.isEmpty {
+                let details = unreadable.sorted { $0.key < $1.key }.map { $0.key + ": " + $0.value }
+                throw ShaderRequestError.unavailable(details.joined(separator: "\n"))
+            }
         } catch {
             if detaching, error is CancellationError { throw error }
             if reconciliationTask?.id == attempt.id {
@@ -1829,6 +1903,7 @@ public actor ShaderRequestService {
         let configuration: ShaderRequestConfiguration?
         let active: UUID?
         let operations: [UUID: RequestWorkerOperation]
+        let replyPauses: [UUID: String]
         let launchEvidence: Set<UUID>
         let validation: RequestPersistence.ValidationBlocker?
         let paths: [String: String]
@@ -1852,14 +1927,23 @@ public actor ShaderRequestService {
             let acknowledgements = try read("detached-checkouts.json", as: [DetachedCheckoutAcknowledgement].self) ?? []
             let configuration = try Self.readPreferences(at: root.appendingPathComponent("preferences.json"))
             var operations: [UUID: RequestWorkerOperation] = [:]
+            var replyPauses: [UUID: String] = [:]
             for row in rows where row.dispatch != nil {
                 let journal = root.appendingPathComponent(row.status.id.uuidString)
-                if let operation = try? RequestWorkerOperation.read(in: journal) { operations[row.status.id] = operation }
+                if let operation = try? RequestWorkerOperation.read(in: journal) {
+                    operations[row.status.id] = operation
+                    if operation.id == row.dispatch?.workerOperationID,
+                       let message = try? operation.exhaustedReplyDiagnostic(in: journal) {
+                        replyPauses[row.status.id] = message
+                    }
+                }
             }
             return AcceptedMetadata(records: rows, acknowledgements: acknowledgements,
                 recovery: store, configuration: configuration,
                 active: try read("active.json", as: UUID.self), operations: operations,
+                replyPauses: replyPauses,
                 launchEvidence: Set(rows.filter { row in
+                    if replyPauses[row.status.id] != nil { return true }
                     if Self.hasProcessEvidence(root.appendingPathComponent(row.status.id.uuidString)) { return true }
                     guard let operationID = row.dispatch?.workerOperationID else { return false }
                     return operations[row.status.id]?.id == operationID && operations[row.status.id]?.phase == .complete
@@ -1890,11 +1974,22 @@ public actor ShaderRequestService {
         }
         if validationBlocker == nil { validationBlocker = accepted.validation }
         if let validationBlocker { persistenceRevision = max(persistenceRevision, validationBlocker.revision) }
-        normalizeAcceptedMetadata(active: accepted.active, operations: accepted.operations, launchEvidence: accepted.launchEvidence, paths: accepted.paths, preserving: changed)
+        normalizeAcceptedMetadata(active: accepted.active, operations: accepted.operations, replyPauses: accepted.replyPauses,
+                                  launchEvidence: accepted.launchEvidence, paths: accepted.paths, preserving: changed)
+        for (id, message) in accepted.replyPauses where !changed.contains(id) {
+            guard let record = records[id], record.detached != true, !record.revoked, record.cleanupPending != true,
+                  !record.status.stage.terminal, record.deletionPending != true else { continue }
+            let journal = RequestPaths.canonical(folder(id))
+            if recovery.entries[journal] == nil {
+                recovery.entries[journal] = .init(journal: journal, requestID: id, configuration: record.configuration,
+                                                  disposition: .resume, message: message)
+            }
+        }
         acceptedMetadataAvailable = true; metadataAdmission.establishBaseline(blocked: metadataIssue != nil)
         reconciled = false; refreshReconciliationFailure()
     }
-    private func normalizeAcceptedMetadata(active: UUID?, operations: [UUID: RequestWorkerOperation], launchEvidence: Set<UUID>, paths: [String: String], preserving changed: Set<UUID> = []) {
+    private func normalizeAcceptedMetadata(active: UUID?, operations: [UUID: RequestWorkerOperation], replyPauses: [UUID: String],
+                                           launchEvidence: Set<UUID>, paths: [String: String], preserving changed: Set<UUID> = []) {
         if recoveryID.map({ !changed.contains($0) }) ?? true { recoveryID = nil }
         for id in records.keys where !changed.contains(id) {
             guard var record = records[id] else { continue }
@@ -1905,7 +2000,11 @@ public actor ShaderRequestService {
                 } else if dispatch.retirementPending || (operations[id]?.id == dispatch.workerOperationID && operations[id]?.phase == .complete) {
                     pendingRetirements[id] = dispatch.executionID
                     if !record.status.stage.terminal && ![.awaitingActivation, .awaitingClarification].contains(record.status.stage) {
-                        record.status.stage = .failed; record.status.message = "Worker settled before metadata recovery; inspect its retained log."
+                        if let pause = replyPauses[id] {
+                            record.status.stage = .repairing; record.status.message = pause
+                        } else {
+                            record.status.stage = .failed; record.status.message = "Worker settled before metadata recovery; inspect its retained log."
+                        }
                     }
                 } else if active == id, ![.awaitingActivation, .awaitingClarification].contains(record.status.stage),
                           !record.status.stage.terminal || record.cleanupPending == true {
@@ -2041,20 +2140,21 @@ public actor ShaderRequestService {
     public func retryReconciliation() async throws { try await retryReconciliation(replayTrusted: true) }
     func retryReconciliation(replayTrusted: Bool) async throws {
         try Task.checkCancellation()
-        guard activeID == nil, !maintenanceBusy, localRecoveryAttempt == nil,
-              localRecoveryPhase?.task.isCancelled != true else { throw TrustedRecoveryAdmissionError() }
-        // New requester ownership cannot adopt an outcome which had no owner
-        // before admission. Existing trusted-pass holds still permit sharing.
+        guard activeID == nil, localRecoveryAttempt == nil,
+              localRecoveryPhase?.task.isCancelled != true,
+              !maintenanceBusy || localRecoveryPhase != nil else { throw TrustedRecoveryAdmissionError() }
+        // Reserve the explicit request while an automatic phase settles so
+        // checkout scheduling cannot start work between the two phases.
         if localRecoveryPhase == nil, trustedRecoveryHolds.isEmpty { localRecoveryResult = nil }
         let attempt = UUID(); localRecoveryAttempt = attempt
         defer {
             if localRecoveryAttempt == attempt {
                 localRecoveryAttempt = nil
-                if trustedRecoveryHolds.isEmpty { localRecoveryResult = nil }
+                if trustedRecoveryHolds.isEmpty, departureRecoveryHolds.isEmpty { localRecoveryResult = nil }
                 emitUpdates(); scheduleWakeup()
             }
         }
-        var local = try await recoverLocalPhase(consumingAuthority: replayTrusted ? revocationCoordinatorID : nil)
+        var local = try await recoverExplicitLocalPhase(replayTrusted: replayTrusted)
         try Task.checkCancellation()
         let hasTrustedPhase = replayTrusted && revocationCoordinator != nil
         var failures: [String] = [], completed: Set<UUID> = !hasTrustedPhase && local.completed ? [runtimeID] : []
@@ -2157,24 +2257,67 @@ public actor ShaderRequestService {
     }
     private func cachedRecoveryOutcome(pass: UUID? = nil) -> TrustedLocalRecovery? {
         guard localRecoveryPhase == nil, let result = localRecoveryResult,
-              localRecoveryAttempt != nil || !trustedRecoveryHolds.isEmpty else { return nil }
+              localRecoveryAttempt != nil || !trustedRecoveryHolds.isEmpty || !departureRecoveryHolds.isEmpty else { return nil }
         return validateTrustedRecovery(result, pass: pass)
     }
-    private func recoverLocalPhase(pass: UUID? = nil, consumingAuthority: UUID? = nil) async throws -> TrustedLocalRecovery {
+    private func recoverExplicitLocalPhase(replayTrusted: Bool) async throws -> TrustedLocalRecovery {
+        while true {
+            try Task.checkCancellation()
+            if let phase = localRecoveryPhase {
+                guard !phase.task.isCancelled else { throw TrustedRecoveryAdmissionError() }
+                do { _ = try await phase.task.subscribe().value() }
+                catch { try Task.checkCancellation() }
+                continue
+            }
+            guard activeID == nil, !maintenanceBusy else { throw TrustedRecoveryAdmissionError() }
+            if trustedRecoveryHolds.isEmpty, departureRecoveryHolds.isEmpty {
+                return try await recoverLocalPhase(consumingAuthority: replayTrusted ? revocationCoordinatorID : nil, explicit: true)
+            }
+            if recovery.entries.isEmpty, persistenceFailure == nil, let cached = cachedRecoveryOutcome(), cached.completed {
+                return cached
+            }
+            let release = RequestPersistence.CommitTicket<Void>()
+            recoveryHoldRelease = release
+            defer { recoveryHoldRelease = nil }
+            try await release.value()
+        }
+    }
+
+    func holdDepartureRecovery() -> UUID {
+        let id = UUID()
+        departureRecoveryHolds.insert(id)
+        return id
+    }
+    func releaseDepartureRecovery(_ id: UUID) {
+        departureRecoveryHolds.remove(id)
+        resumeAfterRecoveryHolds()
+        if departureRecoveryHolds.isEmpty, trustedRecoveryHolds.isEmpty, localRecoveryAttempt == nil {
+            localRecoveryResult = nil
+        }
+    }
+    private func resumeAfterRecoveryHolds() {
+        if trustedRecoveryHolds.isEmpty, departureRecoveryHolds.isEmpty {
+            recoveryHoldRelease?.complete(.success(()))
+        }
+    }
+
+    private func recoverLocalPhase(pass: UUID? = nil, consumingAuthority: UUID? = nil, explicit: Bool = false) async throws -> TrustedLocalRecovery {
         if let phase = localRecoveryPhase {
             if let pass { trustedRecoveryHolds.insert(pass) }
             return try await phase.task.subscribe().value()
         }
-        if let cached = cachedRecoveryOutcome(pass: pass) { return cached }
+        if !explicit, let cached = cachedRecoveryOutcome(pass: pass) { return cached }
         if let pass { trustedRecoveryHolds.insert(pass) }
         invalidateDepartureRetirement()
         let attempt = UUID(); localRecoveryGeneration &+= 1
         let generation = localRecoveryGeneration
-        let task = TrustedRecoveryTask { try await self.performLocalRecovery(attempt: attempt, generation: generation, consumerAuthority: consumingAuthority) }
+        let task = TrustedRecoveryTask {
+            try await self.performLocalRecovery(attempt: attempt, generation: generation, consumerAuthority: consumingAuthority, explicit: explicit)
+        }
         localRecoveryPhase = (attempt, task)
         return try await task.subscribe().value()
     }
-    private func performLocalRecovery(attempt: UUID, generation: UInt64, consumerAuthority: UUID?) async throws -> TrustedLocalRecovery {
+    private func performLocalRecovery(attempt: UUID, generation: UInt64, consumerAuthority: UUID?, explicit: Bool) async throws -> TrustedLocalRecovery {
         let authority = trustedAuthority
         let preparation = TrustedLocalPreparation(serviceID: runtimeID, authority: revocationCoordinatorID,
             registration: revocationRegistration, attempt: attempt, generation: generation, consumerAuthority: consumerAuthority)
@@ -2200,7 +2343,7 @@ public actor ShaderRequestService {
             guard preparation.authority == revocationCoordinatorID, registration == revocationRegistration else {
                 throw TrustedRecoveryInterrupted()
             }
-            try await recoverLocalMetadata(); phase = .completed
+            try await recoverLocalMetadata(explicit: explicit); phase = .completed
         } catch {
             if Task.isCancelled {
                 if fenced { await authority?.endTargetRecovery(serviceID: runtimeID, registration: registration, attempt: attempt, outcome: nil) }
@@ -2278,10 +2421,11 @@ public actor ShaderRequestService {
             await phase.task.settle()
         }
         trustedRecoveryHolds.remove(pass)
-        if trustedRecoveryHolds.isEmpty, localRecoveryAttempt == nil { localRecoveryResult = nil }
+        resumeAfterRecoveryHolds()
+        if trustedRecoveryHolds.isEmpty, departureRecoveryHolds.isEmpty, localRecoveryAttempt == nil { localRecoveryResult = nil }
         emitUpdates(); scheduleWakeup()
     }
-    private func recoverLocalMetadata() async throws {
+    private func recoverLocalMetadata(explicit: Bool) async throws {
         guard activeID == nil, !maintenanceBusy else { throw TrustedRecoveryAdmissionError() }
         let lease = try beginMaintenance()
         defer { endMaintenance(lease) }
@@ -2289,7 +2433,8 @@ public actor ShaderRequestService {
         // its late result must not publish a new failure into the restored state.
         try await drainReconciliation(lease: lease); try await resetPersistenceFailure()
         for id in records.keys.sorted(by: { $0.uuidString < $1.uuidString }) where records[id]?.deletionPending == true { await finishDeletion(id) }
-        var failures: [String] = []
+        var failures: [String] = [], paused: Set<String> = [], resumed: Set<String> = []
+        var unreadable: [String: String] = [:]
         for key in recovery.entries.keys.sorted() {
             guard let entry = recovery.entries[key] else { continue }
             do {
@@ -2306,14 +2451,26 @@ public actor ShaderRequestService {
                     try await Task.detached { try Self.validateRecoveryCheckout(repair.corrected, id: id, job: journal) }.value
                     try checkMaintenance(lease)
                     try await completeConfigurationRepair(key, lease: lease)
-                } else if entry.disposition == .retainResult {
-                    try await journalChange("retire worker operation", in: journal) { try RequestWorkerOperation.retire(in: journal) }
-                } else if entry.disposition != .detach, let operation = try RequestWorkerOperation.read(in: journal) {
-                    let replyLimit: String? = if entry.disposition == .resume {
-                        try operation.replyLimitMessage ?? operation.exhaustedReplyDiagnostic(in: journal)
-                    } else { nil }
-                    if let message = replyLimit, localRecoveryAttempt == nil {
-                        throw RequestWorkerReplyLimitError(message: message)
+                } else if entry.disposition != .detach {
+                    let operation: RequestWorkerOperation
+                    let replyLimit: String?
+                    do {
+                        guard let saved = try RequestWorkerOperation.read(in: journal) else { continue }
+                        operation = saved
+                        replyLimit = entry.disposition == .resume ? try saved.exhaustedReplyDiagnostic(in: journal) : nil
+                    } catch {
+                        try Task.checkCancellation()
+                        unreadable[key] = error.localizedDescription
+                        continue
+                    }
+                    if entry.disposition == .retainResult {
+                        try await journalChange("retire worker operation", in: journal) { try RequestWorkerOperation.retire(in: journal) }
+                        try await persist()
+                        continue
+                    }
+                    if replyLimit != nil, !explicit {
+                        paused.insert(key)
+                        continue
                     }
                     guard let target = entry.configuration else { throw RequestWorkerOwnershipError() }
                     let saved = try Self.savedConfiguration(in: journal)
@@ -2329,6 +2486,7 @@ public actor ShaderRequestService {
                         try RequestWorkerOperation.restartPaused(in: journal, configuration: target,
                             repairLegacyMismatch: true, exhaustedReplyOperationID: exhaustedOperationID)
                     }
+                    if exhaustedOperationID != nil { resumed.insert(key) }
                 }
                 try await persist()
             } catch is CancellationError {
@@ -2341,7 +2499,8 @@ public actor ShaderRequestService {
             }
         }
         if !failures.isEmpty { throw ShaderRequestError.unavailable(failures.joined(separator: "\n")) }
-        try await reconcileWorkers(); try checkMaintenance(lease)
+        try await reconcileWorkers(retaining: paused, resumedReplyPauses: resumed, journalFailures: unreadable)
+        try checkMaintenance(lease)
         try await persist()
     }
 
@@ -2815,7 +2974,7 @@ public actor ShaderRequestService {
         let completion: RequestWorkerEvent
     }
     private func finishWorkerOperation(_ attempt: RequestWorkerOperation, journal: URL) async throws {
-        var finished = attempt; finished.phase = .complete
+        var finished = attempt; finished.phase = .complete; finished.replyLimitMessage = nil
         do { let snapshot = finished; try await journalChange("finish worker operation", in: journal) { try snapshot.save(in: journal) } }
         catch { await appendRecoveryFailure(journal: journal, configuration: activeProcess?.recoveryTarget?.configuration, error: error); throw error }
         let key = RequestPaths.canonical(journal), retained = recovery.entries[key]
@@ -2887,7 +3046,7 @@ public actor ShaderRequestService {
                 }
                 try await settleProcess(process)
                 if completion != nil, let persistenceFailure {
-                    var finished = attempt; finished.phase = .complete
+                    var finished = attempt; finished.phase = .complete; finished.replyLimitMessage = nil
                     let snapshot = finished
                     try await journalChange("retain settled worker completion", in: journal) { try snapshot.save(in: journal) }
                     throw MetadataUnavailable(message: persistenceFailure)
@@ -2899,10 +3058,17 @@ public actor ShaderRequestService {
             } catch {
                 let recorded = process.recordedFailure
                 let hostFault = recorded.map(Self.requiresCheckoutRecovery) ?? false
-                let error = error is CancellationError || (error is ShaderRequestError && hostFault) ? (recorded ?? error) : error
+                var error = error is CancellationError || (error is ShaderRequestError && hostFault) ? (recorded ?? error) : error
                 let settlementError = await stopAndDrain(process)
                 if let fault = error as? RequestWorkerSupervisionError {
                     await appendRecoveryFailure(journal: journal, configuration: configuration, error: fault)
+                }
+                if let limit = error as? RequestWorkerReplyLimitError {
+                    await holdForRecovery(journal: journal, configuration: configuration, error: limit)
+                } else if let message = try? attempt.exhaustedReplyDiagnostic(in: journal) {
+                    let limit = RequestWorkerReplyLimitError(message: message)
+                    await holdForRecovery(journal: journal, configuration: configuration, error: limit)
+                    if !Self.requiresCheckoutRecovery(error), !Self.isMetadataBlocker(error) { error = limit }
                 }
                 if let settlementError { throw settlementError }
                 if error is CancellationError, attempt.phase == .initial,
@@ -2915,6 +3081,11 @@ public actor ShaderRequestService {
                     attempt.phase = .paused
                     attempt.replyLimitMessage = limit.message
                     try await saveOperation(attempt, in: journal)
+                    throw error
+                }
+                if let terminal = error as? RequestWorkerRetainedFailure, mode == "run", let id = activeID {
+                    try await update(id, stage: .failed, message: terminal.message)
+                    try await finishWorkerOperation(attempt, journal: journal)
                     throw error
                 }
                 guard let fault = error as? RequestWorkerSupervisionError else {
@@ -3233,6 +3404,12 @@ public actor ShaderRequestService {
             let candidateID = payload.request?.id ?? payload.requestID
             let canInspect = candidateID.flatMap { records[$0] } != nil ||
                 (operation == "requestSubmit" && payload.request.flatMap { acceptedPerformanceID($0, deviceID: deviceID) } != nil)
+            if operation == "requestAnswer" {
+                if let blocker = revocationBlocker(for: deviceID) { throw ShaderRequestError.unavailable(blocker) }
+                guard let id = payload.requestID, let record = records[id], record.deletionPending != true,
+                      record.status.deviceID == deviceID, !record.revoked else { throw ShaderRequestError.notFound }
+                _ = try Self.clarificationAnswer(payload.answer, for: record)
+            }
             let unchanged: Bool
             if operation != "requestAnswer", canInspect {
                 let proposal = try controlProposal(operation: operation, payload: payload, deviceID: deviceID)
@@ -3256,6 +3433,13 @@ public actor ShaderRequestService {
         record.status.stage = stage; record.status.message = message
         record.status.updatedAt = Date(); record.status.sequence &+= 1
     }
+    private static func clarificationAnswer(_ candidate: String?, for record: Record) throws -> String {
+        guard record.status.stage == .awaitingClarification, let answer = candidate,
+              !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              answer.utf8.count <= ClarificationHistory.answerLimit else { throw ShaderRequestError.invalidRequest }
+        return answer
+    }
+
     private func controlProposal(operation: String, payload: ShaderRequestControl, deviceID: String) throws -> StorageProposal {
         if let blocker = revocationBlocker(for: deviceID) { throw ShaderRequestError.unavailable(blocker) }
         if operation == "requestSubmit" {
@@ -3286,14 +3470,18 @@ public actor ShaderRequestService {
                 Self.setStatus(&record, stage: .queued, message: "Refreshing latest committed result for this TV")
             }
         } else if operation == "requestAnswer" {
-            guard record.status.stage == .awaitingClarification, let answer = payload.answer,
-                  !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, answer.utf8.count <= 16_384 else { throw ShaderRequestError.invalidRequest }
+            let answer = try Self.clarificationAnswer(payload.answer, for: record)
             let url = folder(id).appendingPathComponent("answer.json")
-            var history = try ClarificationHistory.read(at: url)
-            history.clarifications.append(.init(answer: answer, clarification: record.status.clarification))
-            files.append(.init(url: url, value: history))
+            do {
+                var history = try ClarificationHistory.read(at: url)
+                try history.append(.init(answer: answer, clarification: record.status.clarification))
+                files.append(.init(url: url, value: history))
+                Self.setStatus(&record, stage: .queued, message: "Ready to continue after clarification")
+            } catch let limit as RequestClarificationLimitError {
+                // A request awaiting clarification already has a parked checkout.
+                Self.setStatus(&record, stage: .failed, message: limit.message)
+            }
             record.status.clarification = nil
-            Self.setStatus(&record, stage: .queued, message: "Ready to continue after clarification")
         } else if record.status.stage == .awaitingActivation {
             if let diagnostic = payload.diagnostic {
                 guard diagnostic.utf8.count <= 16_384 else { throw ShaderRequestError.invalidRequest }
@@ -3563,7 +3751,10 @@ public actor ShaderRequestService {
                 case "discardPublication":
                     if let preparedID { await catalog.discard(preparedID); self.preparedID = nil }
                 case "clarification":
-                    _ = try await appliedRecord(id, .clarification(ShaderClarification(question: event.question ?? "Please clarify the request", options: event.options ?? [])), execution: operation)
+                    let clarification = ShaderClarification(question: event.question ?? "Please clarify the request", options: event.options ?? [])
+                    let round = ClarificationHistory.Round(answer: "", clarification: clarification)
+                    guard round.fitsBudget else { throw ShaderRequestError.invalidRequest }
+                    _ = try await appliedRecord(id, .clarification(clarification), execution: operation)
                     try await persist()
                 case "result":
                     if let result = event.result, let commit = result.commitSHA, deliveredCommits.contains(commit),
@@ -3606,8 +3797,12 @@ public actor ShaderRequestService {
             } else if Self.requiresCheckoutRecovery(error) || error is RequestPersistence.Fault {
                 await holdForRecovery(journal: folder(id), configuration: record.configuration, error: error)
             } else if execution?.interrupted == false, records[id]?.detached != true {
-                transitionRecord(id, .cleanupPending(error.localizedDescription), execution: operation)
-                try? await update(id, stage: .failed, message: error.localizedDescription)
+                if !(error is RequestClarificationLimitError || error is RequestWorkerRetainedFailure) {
+                    transitionRecord(id, .cleanupPending(error.localizedDescription), execution: operation)
+                }
+                if !(error is RequestWorkerRetainedFailure) || records[id]?.status.stage != .failed {
+                    try? await update(id, stage: .failed, message: error.localizedDescription)
+                }
             }
         }
         if records[id]?.revoked == true, records[id]?.status.stage.terminal == false, records[id]?.detached != true {
