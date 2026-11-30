@@ -9,6 +9,25 @@ nonisolated struct RequestWorkerSupervisionError: LocalizedError, Sendable {
     var errorDescription: String? { message }
 }
 
+nonisolated struct RequestActivationRepair: Encodable, Sendable {
+    static let filename = "repair.json"
+    static let diagnosticByteLimit = 16 * 1024
+    // JSON escaping can expand each diagnostic byte to six bytes.
+    static let serializedByteLimit = 128 * 1024
+
+    let attemptID = UUID().uuidString
+    let shaderID: String
+    let diagnostic: String
+
+    func encoded() throws -> Data {
+        let bytes = try JSONEncoder().encode(self)
+        guard bytes.count <= Self.serializedByteLimit else {
+            throw RequestWorkerEvidenceError(cause: "The activation repair journal exceeds its size limit.")
+        }
+        return bytes
+    }
+}
+
 /// Separate from process evidence: successful settlement does not replenish a retry.
 nonisolated struct RequestWorkerOperation: Codable, Sendable {
     enum Phase: String, Codable { case initial, retryPending, retryRunning, paused, complete }
@@ -207,9 +226,9 @@ nonisolated struct RequestWorkerOperation: Codable, Sendable {
     }
 
     private static func replyAttempt(in directory: URL, reader: BoundedCatalogReader) throws -> String {
-        let file = "repair.json"
+        let file = RequestActivationRepair.filename
         guard RequestProcessIdentity.evidenceExists(directory.appendingPathComponent(file)) else { return "initial" }
-        let bytes = try reader.read(file, limit: CatalogLimits.headBytes).bytes
+        let bytes = try reader.read(file, limit: RequestActivationRepair.serializedByteLimit).bytes
         let attempt = try JSONDecoder().decode(RepairAttempt.self, from: bytes).attemptID
         if let attempt, !attempt.isEmpty { return attempt }
         return "legacy-repair-" + CatalogHash.sha256(bytes)
@@ -382,6 +401,7 @@ nonisolated struct RequestRecoveryStore: Codable, Sendable {
         var maintenanceRepair: MaintenanceRepair?
         var primaryDiagnostic: String?
         var secondaryDiagnostics: [String]?
+        var cleanupAfterRevocation: Bool?
         static func bounded(_ text: String, bytes: Int) -> String {
             BoundedDiagnostics.bounded(text, bytes: bytes)
         }

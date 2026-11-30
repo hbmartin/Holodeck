@@ -216,9 +216,15 @@ final class TVRequestsController {
                 guard let self else { return }
                 defer { self.answering.remove(job.id) }
                 do {
-                    let reply = try await self.operations.requestControl(operation: "requestAnswer", payload: .init(requestID: job.id, answer: text))
-                    if let updated = reply.jobs.first(where: { $0.id == job.id }), let index = self.jobs.firstIndex(where: { $0.id == job.id }) { self.jobs[index] = updated }
-                } catch { self.showBanner(error.localizedDescription) }
+                    let reply = try await self.operations.requestControl(operation: "requestAnswer",
+                        payload: .init(requestID: job.id, answer: text, clarificationSequence: job.sequence))
+                    self.applyAnswerStatus(reply, id: job.id)
+                } catch {
+                    self.showBanner(error.localizedDescription)
+                    if let reply = try? await self.operations.requestControl(operation: "requestStatus", payload: .init(requestID: job.id)) {
+                        self.applyAnswerStatus(reply, id: job.id)
+                    }
+                }
             }
         }
         for option in question.options.prefix(6) {
@@ -232,6 +238,12 @@ final class TVRequestsController {
         })
         clarificationAlert = alert
         presenter.present(alert, animated: true)
+    }
+
+    private func applyAnswerStatus(_ reply: ShaderRequestControlReply, id: UUID) {
+        guard let updated = reply.jobs.first(where: { $0.id == id }), let index = jobs.firstIndex(where: { $0.id == id }),
+              updated.sequence >= jobs[index].sequence else { return }
+        jobs[index] = updated
     }
     func deliver(_ job: ShaderRequestStatus) async {
         guard let result = job.result else { return }
