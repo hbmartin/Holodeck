@@ -230,12 +230,14 @@ class Worker:
         finally:
             os.close(fd)
 
-    def workspace_record(self, name):
+    def workspace_record(self, name, *, git_blob=False):
+        hash_key = "oid" if git_blob else "hash"
         with self.workspace_parent(name) as (parent, leaf):
             info = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
             if stat.S_ISLNK(info.st_mode):
                 link = os.readlink(leaf, dir_fd=parent)
-                return {"mode": "120000", "hash": digest(os.fsencode(link)), "link": link}
+                link_bytes = os.fsencode(link)
+                return {"mode": "120000", hash_key: self.blob_oid(link_bytes) if git_blob else digest(link_bytes), "link": link}
             if not stat.S_ISREG(info.st_mode):
                 raise WorkspaceTypeError("Workspace path must be a regular file: " + name)
             fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
@@ -243,10 +245,12 @@ class Worker:
                 info = os.fstat(source.fileno())
                 if not stat.S_ISREG(info.st_mode):
                     raise WorkspaceTypeError("Workspace path must be a regular file: " + name)
-                hasher = hashlib.sha256()
+                hasher = hashlib.new(self.object_format) if git_blob else hashlib.sha256()
+                if git_blob:
+                    hasher.update(b"blob " + str(info.st_size).encode() + b"\0")
                 for chunk in iter(lambda: source.read(65536), b""):
                     hasher.update(chunk)
-                return {"mode": git_file_mode(info.st_mode), "hash": hasher.hexdigest()}
+                return {"mode": git_file_mode(info.st_mode), hash_key: hasher.hexdigest()}
 
     def read_workspace(self, name, limit=2097152):
         data, _ = self.read_workspace_with_mode(name, limit)
@@ -2059,21 +2063,48 @@ An unchanged existing shader may be successful if it already satisfies the promp
         except (CandidateError, OSError, OperationalError, ValueError, RecursionError) as error:
             raise CleanupError(f"Cannot park the verified commit after the checkout changed: {error}") from error
 
-    def finish_retained_failure(self, failure):
+    def release_published_checkout_without_manifest(self, sha):
+        if self.git("rev-parse", "HEAD").strip() != sha:
+            raise CleanupError("Cannot release the checkout without its verified manifest: HEAD differs from the published commit. Files were retained.")
+        if self.git("status", "--porcelain", "--untracked-files=all").strip():
+            raise CleanupError("Cannot release the checkout without its verified manifest: checkout has staged, modified, or untracked files. Files were retained.")
+        # Git status can overlook edits hidden by filters or index flags.
+        for name, committed in self.git_tree(sha).items():
+            try:
+                current = self.workspace_record(name, git_blob=True)
+            except (OSError, WorkspaceTypeError) as error:
+                raise CleanupError(f"Cannot confirm the checkout matches the published commit at {name}: {error}") from error
+            same_mode = current["mode"] == committed["mode"] or (
+                not self.file_mode and {current["mode"], committed["mode"]} <= {"100644", "100755"})
+            if not same_mode or current["oid"] != committed["oid"]:
+                raise CleanupError(f"Cannot release the checkout without its verified manifest: {name} differs from the published commit. Files were retained.")
+        # The checkout is already at a confirmed upstream commit. Leave it there.
+        self.owner.unlink()
+        sync_directory(self.gitdir)
+
+    def finish_retained_failure(self, failure, *, published_without_manifest=False):
+        unpublished_sha = failure.get("unpublishedSHA")
         try:
             owner = self.recoverable_owner()
             if owner is not None:
-                if failure.get("unpublishedSHA") and not self.has_pending_cleanup(owner):
-                    self.check_verified_checkout(failure["unpublishedSHA"])
+                pending_cleanup = self.has_pending_cleanup(owner)
+                if not published_without_manifest and unpublished_sha and not pending_cleanup:
+                    self.check_verified_checkout(unpublished_sha)
                 self.read_candidate_checkpoint()
-                self.park_checkpoint()
+                if published_without_manifest and not pending_cleanup:
+                    self.release_published_checkout_without_manifest(unpublished_sha)
+                else:
+                    self.park_checkpoint()
             sha = self.checkpoint.get("commitSHA")
-            if sha and (sha == failure.get("unpublishedSHA") or not self.pending_publication_sha()):
+            if sha and (sha == unpublished_sha or not self.pending_publication_sha()):
                 self.save_recovery_state(commitSHA=None, pushResult=None, publicationCommitPending=False)
         except (CleanupError, SupervisionError):
             raise
         except (OSError, OperationalError, subprocess.TimeoutExpired) as error:
             raise CleanupError(f"Cannot park the retained candidate: {error}") from error
+        if published_without_manifest:
+            raise RetainedRequestFailure(f"Commit {unpublished_sha} reached main, but its verified manifest is missing. "
+                                         "Automatic publication recovery could not be verified; candidate files were retained.")
         raise RetainedRequestFailure(failure["diagnostic"])
 
     def fail_retaining_candidate(self, message, *, unpublished_sha=None):
@@ -2116,7 +2147,7 @@ An unchanged existing shader may be successful if it already satisfies the promp
                 if not (failed_sha and replay and result["commitSHA"] == failed_sha):
                     if failed_sha and self.confirm_publication(failed_sha):
                         if not self.checkpoint.get("commitManifest"):
-                            raise CleanupError("Cannot recover the published commit without its verified manifest")
+                            self.finish_retained_failure(retained_failure, published_without_manifest=True)
                         owner = self.recoverable_owner()
                         if owner is not None and not self.has_pending_cleanup(owner):
                             self.check_verified_checkout(failed_sha)

@@ -923,7 +923,7 @@ else:
     def test_late_publication_is_adopted_after_parking_and_result_write(self):
         self.assert_late_publication_adopted(parked=True)
 
-    def assert_late_publication_adopted(self, *, parked):
+    def seed_late_publication(self, *, parked):
         worker = self.ignored_worker()
         (self.root/'shaders/alpha/body.metal').write_bytes(b'VERIFIED\n')
         worker.save_patch()
@@ -938,7 +938,10 @@ else:
                 worker.finish_retained_failure(worker.checkpoint['retainedFailure'])
             self.assertIsNone(worker.checkpoint['commitSHA'])
         self.git(self.root, 'push', 'origin', sha + ':main')
+        return worker, sha
 
+    def assert_late_publication_adopted(self, *, parked):
+        _, sha = self.seed_late_publication(parked=parked)
         restarted = worker_module.Worker(self.config, self.job)
         if parked:
             # The result can become durable before the failure intent is cleared.
@@ -961,6 +964,59 @@ else:
         self.assertIsNone(json.loads((self.job/'checkpoint.json').read_bytes())['retainedFailure'])
         self.assertFalse(restarted.owner.exists())
         self.assertEqual(self.git(self.root, 'show', 'origin/main:shaders/alpha/body.metal'), 'VERIFIED\n')
+
+    def test_late_publication_without_manifest_finishes_parked_failure(self):
+        self.assert_manifestless_late_publication_retained(parked=True)
+
+    def test_late_publication_without_manifest_releases_unchanged_owner(self):
+        self.assert_manifestless_late_publication_retained(parked=False)
+
+    def test_late_publication_without_manifest_retains_dirty_owner_and_edits(self):
+        self.assert_manifestless_late_publication_retained(parked=False, dirty=True)
+
+    def test_late_publication_without_manifest_resumes_durable_parking(self):
+        self.assert_manifestless_late_publication_retained(parked=False, parking=True)
+
+    def assert_manifestless_late_publication_retained(self, *, parked, dirty=False, parking=False):
+        worker, sha = self.seed_late_publication(parked=parked)
+        worker.save(commitManifest=None)
+        file = self.root/'shaders/alpha/body.metal'
+        if dirty:
+            self.git(self.root, 'update-index', '--assume-unchanged', 'shaders/alpha/body.metal')
+            file.write_bytes(b'Temporary edits\n')
+            self.assertEqual(self.git(self.root, 'status', '--porcelain'), '')
+        if parking:
+            worker.mark_checkout(parked=True)
+        candidate = (self.job/'candidate-checkpoint.json').read_bytes()
+        head = self.git(self.root, 'rev-parse', 'HEAD')
+        for _ in range(2):
+            worker = worker_module.Worker(self.config, self.job)
+            git = worker.git
+
+            def checked_git(*args, **kwargs):
+                self.assertNotIn(args[0], ('push', 'checkout'))
+                if not parking:
+                    self.assertNotEqual(args[0], 'reset')
+                return git(*args, **kwargs)
+
+            with patch.object(worker, 'git', side_effect=checked_git), \
+                    patch.object(worker, 'codex', side_effect=AssertionError('Unexpected Codex call')), \
+                    patch.object(worker, 'prepare_publication', side_effect=AssertionError('Unexpected adoption')):
+                failure = self.worker_failure(worker)
+            self.assertEqual(failure['recoveryRequired'], dirty)
+            self.assertEqual(worker.owner.exists(), dirty)
+            if dirty:
+                self.assertIn('body.metal differs', failure['message'])
+                self.assertEqual(file.read_bytes(), b'Temporary edits\n')
+            else:
+                self.assertEqual(failure['failureKind'], 'requestFailedWithFilesRetained')
+                self.assertIn(f'Commit {sha} reached main', failure['message'])
+                self.assertIsNone(worker.checkpoint['commitSHA'])
+            if not parking:
+                self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD'), head)
+            self.assertEqual((self.job/'candidate-checkpoint.json').read_bytes(), candidate)
+            self.assertFalse((self.job/'worker-result.json').exists())
+            self.assertEqual(self.git(self.root, 'rev-parse', 'origin/main').strip(), sha)
 
     def test_completed_publication_sha_does_not_force_recovery_on_redelivery(self):
         code, events = self.run_worker()
