@@ -977,14 +977,62 @@ else:
     def test_late_publication_without_manifest_resumes_durable_parking(self):
         self.assert_manifestless_late_publication_retained(parked=False, parking=True)
 
-    def assert_manifestless_late_publication_retained(self, *, parked, dirty=False, parking=False):
+    def test_late_publication_without_manifest_releases_converted_nonpublication_files(self):
+        self.configure_manifestless_filters()
+        self.assert_manifestless_late_publication_retained(parked=False)
+        self.assertEqual((self.root/'notes.txt').read_bytes(), b'notes\r\n')
+        self.assertEqual((self.root/'filtered.txt').read_bytes(), b'expanded\n')
+
+    def test_late_publication_without_manifest_preserves_edits_hidden_by_clean_filter(self):
+        self.configure_manifestless_filters()
+        self.assert_manifestless_late_publication_retained(
+            parked=False, blocked_path='filtered.txt', local_edit=b'expanded  \n')
+
+    def test_late_publication_without_manifest_preserves_converted_shader_source(self):
+        self.configure_manifestless_filters(converted_source=True)
+        self.assert_manifestless_late_publication_retained(parked=False, blocked_path='shaders/beta/body.metal')
+
+    def configure_manifestless_filters(self, *, converted_source=False):
+        clean = self.base/'clean-filter'
+        clean.write_text('#!' + sys.executable + '\nimport sys\n'
+                         'print(sys.stdin.read().strip().replace("expanded", "pointer"))\n')
+        smudge = self.base/'smudge-filter'
+        smudge.write_text('#!' + sys.executable + '\nimport sys\n'
+                           'sys.stdout.write(sys.stdin.read().replace("pointer", "expanded"))\n')
+        for script in (clean, smudge):
+            script.chmod(0o755)
+        self.git(self.root, 'config', 'filter.fixture.clean', clean)
+        self.git(self.root, 'config', 'filter.fixture.smudge', smudge)
+        attrs = 'notes.txt text eol=crlf\nfiltered.txt filter=fixture\n'
+        names = ['notes.txt', 'filtered.txt']
+        if converted_source:
+            names.append('shaders/beta/body.metal')
+            attrs += 'shaders/beta/body.metal text eol=crlf\n'
+        (self.root/'.gitattributes').write_text(attrs)
+        (self.root/'notes.txt').write_bytes(b'notes\n')
+        (self.root/'filtered.txt').write_bytes(b'pointer\n')
+        self.git(self.root, 'add', '.gitattributes', *names)
+        self.git(self.root, 'commit', '-m', 'Configure checkout conversion')
+        for name in names:
+            (self.root/name).unlink()
+        self.git(self.root, 'checkout', '--', *names)
+        self.assertEqual(self.git(self.root, 'status', '--porcelain'), '')
+
+    def assert_manifestless_late_publication_retained(self, *, parked, dirty=False, parking=False,
+                                                     blocked_path=None, local_edit=None):
         worker, sha = self.seed_late_publication(parked=parked)
         worker.save(commitManifest=None)
-        file = self.root/'shaders/alpha/body.metal'
         if dirty:
-            self.git(self.root, 'update-index', '--assume-unchanged', 'shaders/alpha/body.metal')
-            file.write_bytes(b'Temporary edits\n')
-            self.assertEqual(self.git(self.root, 'status', '--porcelain'), '')
+            blocked_path = 'shaders/alpha/body.metal'
+            local_edit = b'Temporary edits\n'
+        if local_edit is not None:
+            self.git(self.root, 'update-index', '--assume-unchanged', blocked_path)
+            (self.root/blocked_path).write_bytes(local_edit)
+            if not dirty:
+                self.assertEqual(self.git(self.root, 'hash-object', '--path=' + blocked_path, blocked_path),
+                                 self.git(self.root, 'rev-parse', 'HEAD:' + blocked_path))
+        self.assertEqual(self.git(self.root, 'status', '--porcelain'), '')
+        blocked_bytes = (self.root/blocked_path).read_bytes() if blocked_path else None
         if parking:
             worker.mark_checkout(parked=True)
         candidate = (self.job/'candidate-checkpoint.json').read_bytes()
@@ -1003,11 +1051,11 @@ else:
                     patch.object(worker, 'codex', side_effect=AssertionError('Unexpected Codex call')), \
                     patch.object(worker, 'prepare_publication', side_effect=AssertionError('Unexpected adoption')):
                 failure = self.worker_failure(worker)
-            self.assertEqual(failure['recoveryRequired'], dirty)
-            self.assertEqual(worker.owner.exists(), dirty)
-            if dirty:
-                self.assertIn('body.metal differs', failure['message'])
-                self.assertEqual(file.read_bytes(), b'Temporary edits\n')
+            self.assertEqual(failure['recoveryRequired'], blocked_path is not None)
+            self.assertEqual(worker.owner.exists(), blocked_path is not None)
+            if blocked_path:
+                self.assertIn(blocked_path + ' differs', failure['message'])
+                self.assertEqual((self.root/blocked_path).read_bytes(), blocked_bytes)
             else:
                 self.assertEqual(failure['failureKind'], 'requestFailedWithFilesRetained')
                 self.assertIn(f'Commit {sha} reached main', failure['message'])

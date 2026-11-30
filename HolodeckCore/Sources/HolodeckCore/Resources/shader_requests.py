@@ -971,11 +971,17 @@ class Worker:
         if missing:
             raise CandidateError("Publication input must be included in the verified commit: " + sorted(missing)[0])
 
+    @staticmethod
+    def requires_exact_checkout_bytes(name):
+        return (name in ("index.json", "authoring.json")
+                or (name.startswith("shared/") and name.endswith(".metal"))
+                or (name.startswith("shaders/") and name.endswith(("/body.metal", "/metadata.json"))))
+
     def check_checkout_inputs(self):
         tree = self.git_tree("HEAD")
         self.require_publication_inputs(tree)
         for name, entry in tree.items():
-            if name in ("index.json", "authoring.json") or (name.startswith("shared/") and name.endswith(".metal")) or (name.startswith("shaders/") and name.endswith(("/body.metal", "/metadata.json"))):
+            if self.requires_exact_checkout_bytes(name):
                 with self.workspace_parent(name) as (parent, leaf):
                     fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
                     with os.fdopen(fd, "rb") as file:
@@ -2063,6 +2069,21 @@ An unchanged existing shader may be successful if it already satisfies the promp
         except (CandidateError, OSError, OperationalError, ValueError, RecursionError) as error:
             raise CleanupError(f"Cannot park the verified commit after the checkout changed: {error}") from error
 
+    def matches_filtered_checkout(self, name, oid):
+        # Compare the materialized bytes. Cleaning the live file can hide edits.
+        args = [*self.git_arguments, "cat-file", "--filters", "--path=" + name, oid]
+        expected = hashlib.sha256()
+        stderr = b""
+        with ManagedChild(args, self.root, self.env, stdin=False, text=False) as child:
+            for stream, chunk in child.output_chunks(None, timeout=60):
+                if stream == "stdout":
+                    expected.update(chunk)
+                else:
+                    stderr = (stderr + chunk)[-4000:]
+            if child.command_returncode:
+                raise OperationalError("Git: " + stderr.decode("utf-8", errors="replace"))
+        return self.workspace_record(name)["hash"] == expected.hexdigest()
+
     def release_published_checkout_without_manifest(self, sha):
         if self.git("rev-parse", "HEAD").strip() != sha:
             raise CleanupError("Cannot release the checkout without its verified manifest: HEAD differs from the published commit. Files were retained.")
@@ -2072,11 +2093,16 @@ An unchanged existing shader may be successful if it already satisfies the promp
         for name, committed in self.git_tree(sha).items():
             try:
                 current = self.workspace_record(name, git_blob=True)
-            except (OSError, WorkspaceTypeError) as error:
+                regular = {current["mode"], committed["mode"]} <= {"100644", "100755"}
+                same_mode = current["mode"] == committed["mode"] or (not self.file_mode and regular)
+                same_bytes = current["oid"] == committed["oid"]
+                if same_mode and not same_bytes and regular and not self.requires_exact_checkout_bytes(name):
+                    same_bytes = self.matches_filtered_checkout(name, committed["oid"])
+            except SupervisionError:
+                raise
+            except (OSError, WorkspaceTypeError, OperationalError, subprocess.TimeoutExpired) as error:
                 raise CleanupError(f"Cannot confirm the checkout matches the published commit at {name}: {error}") from error
-            same_mode = current["mode"] == committed["mode"] or (
-                not self.file_mode and {current["mode"], committed["mode"]} <= {"100644", "100755"})
-            if not same_mode or current["oid"] != committed["oid"]:
+            if not same_mode or not same_bytes:
                 raise CleanupError(f"Cannot release the checkout without its verified manifest: {name} differs from the published commit. Files were retained.")
         # The checkout is already at a confirmed upstream commit. Leave it there.
         self.owner.unlink()

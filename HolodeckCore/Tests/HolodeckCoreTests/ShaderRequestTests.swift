@@ -1361,15 +1361,22 @@ final class ShaderRequestTests: XCTestCase {
             _ = try await service.control(operation: "requestAnswer", payload: payload, deviceID: "another-TV")
             XCTFail("Another TV ended the pending request")
         } catch ShaderRequestError.notFound {}
-        let message: String
-        do {
-            _ = try await service.control(operation: "requestAnswer", payload: payload, deviceID: "TV")
-            XCTFail("The legacy client did not receive an upgrade message")
-            return
-        } catch ShaderRequestError.unavailable(let diagnostic) {
-            XCTAssertTrue(diagnostic.contains("Update Holodeck"))
-            message = diagnostic
+        @Sendable func upgradeMessage(from host: ShaderRequestService) async throws -> String {
+            do {
+                _ = try await host.control(operation: "requestAnswer", payload: payload, deviceID: "TV")
+                XCTFail("The legacy client did not receive an upgrade message")
+                return ""
+            } catch ShaderRequestError.unavailable(let diagnostic) {
+                return diagnostic
+            }
         }
+        let awaiting = await service.allJobs().first
+        let sequence = try XCTUnwrap(awaiting?.sequence)
+        async let first = upgradeMessage(from: service)
+        async let second = upgradeMessage(from: service)
+        let (message, concurrentRetry) = try await (first, second)
+        XCTAssertTrue(message.contains("Update Holodeck"))
+        XCTAssertEqual(concurrentRetry, message)
         let restarted = try await recoveryService(root, script: script)
         addTeardownBlock { await restarted.suspend() }
         for host in [service, restarted] {
@@ -1380,6 +1387,13 @@ final class ShaderRequestTests: XCTestCase {
             XCTAssertFalse(status.jobs.first?.blocksBrowsing ?? true)
             XCTAssertNil(status.jobs.first?.clarification)
             XCTAssertEqual(status.jobs.first?.message, message)
+            XCTAssertEqual(status.jobs.first?.sequence, sequence + 1)
+            let replayed = try await upgradeMessage(from: host)
+            XCTAssertEqual(replayed, message)
+            do {
+                _ = try await host.control(operation: "requestAnswer", payload: payload, deviceID: "another-TV")
+                XCTFail("Another TV replayed the upgrade response")
+            } catch ShaderRequestError.notFound {}
         }
         XCTAssertEqual(try Data(contentsOf: candidate), patchBytes)
         XCTAssertEqual(try Data(contentsOf: history), historyBytes)
@@ -1855,6 +1869,29 @@ final class ShaderRequestTests: XCTestCase {
         try await service.retryReconciliation()
         let status = await service.recoveryStatuses()
         XCTAssertTrue(status.isEmpty)
+    }
+
+    func testSetupJoiningScheduledReconciliationReceivesTheCurrentFailure() async throws {
+        let (root, script) = try recoveryFixture(), gate = ReconciliationRetryGate()
+        let launched = root.appendingPathComponent("unexpected-worker")
+        try "from pathlib import Path; Path(\(String(reflecting: launched.path))).touch()"
+            .write(to: script, atomically: true, encoding: .utf8)
+        let config = ShaderRequestConfiguration(repository: root.path)
+        let service = ShaderRequestService(catalog: DirectoryCatalog(directory: root.appendingPathComponent("catalog")),
+            directory: root, workerScript: script, reconcileWorker: { try await gate.reconcile($0) })
+        addTeardownBlock { await gate.release(); await service.suspend() }
+        try await service.start(configuration: config)
+        try await waitFor { await gate.entered }
+        let verification = Task { try await service.verify(configuration: config) }
+        defer { Task { await gate.release() }; verification.cancel() }
+        try await waitFor { await !service.canDisableRequests() }
+        await gate.release()
+        do { try await verification.value; XCTFail("Setup verification proceeded after failed reconciliation") }
+        catch { XCTAssertTrue(error.localizedDescription.contains("Old failed reconciliation")) }
+        let status = await service.recoveryStatuses()
+        XCTAssertEqual(status.filter { $0.kind == .reconciliation }.count, 1)
+        XCTAssertTrue(status.contains { $0.message.contains("Old failed reconciliation") })
+        XCTAssertFalse(RequestProcessIdentity.evidenceExists(launched))
     }
 
     func testOldReconciliationFailureCannotPoisonNewSuccessfulAttempt() async throws {
@@ -3260,15 +3297,20 @@ final class ShaderRequestTests: XCTestCase {
     }
 
     func testDetachCancelsVerificationBeforeWorkerLaunchAndWaitsForLease() async throws {
-        for _ in 0..<10 {
+        for iteration in 0..<10 {
             let (root, script) = try recoveryFixture(), gate = RequestPreparationGate()
             let sentinel = root.appendingPathComponent("unexpected-worker")
             try "from pathlib import Path; Path(\(String(reflecting: sentinel.path))).touch()".write(to: script, atomically: true, encoding: .utf8)
             let service = ShaderRequestService(catalog: DirectoryCatalog(directory: root.appendingPathComponent("catalog")), directory: root,
                 workerScript: script, reconcileWorker: { _ in await gate.hold() })
             try await service.initialize(configuration: .init(repository: root.path))
+            if iteration.isMultiple(of: 2) {
+                await service.resume()
+                try await waitFor { await gate.entered }
+            }
             let verify = Task { try await service.verify(configuration: .init(repository: root.path)) }
             try await waitFor { await gate.entered }
+            try await waitFor { await !service.canDisableRequests() }
             let detach = Task { try await service.detachCheckout(.selectedCheckout) }
             try await waitFor { await service.recoveryStatuses().contains { $0.disposition == .detach } }
             do { _ = try await service.selectRepository(root.appendingPathComponent("other")); XCTFail("Selection stole the reserved detach lease") } catch {}
@@ -3601,6 +3643,89 @@ final class ShaderRequestTests: XCTestCase {
             XCTAssertFalse(RequestProcessIdentity.evidenceExists(job.appendingPathComponent("cleanup-started")))
             XCTAssertFalse(RequestProcessIdentity.evidenceExists(job.appendingPathComponent("worker-started")))
         }
+    }
+
+    private func recordInterruptedOwner(_ job: URL, in root: URL, checkout: URL) throws -> UUID {
+        let id = try XCTUnwrap(UUID(uuidString: job.lastPathComponent))
+        let marker = try initializeRecoveryGit(checkout).appendingPathComponent("holodeck-request-owner.json")
+        let journal = root.appendingPathComponent("journal.json")
+        var records = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: journal)) as? [[String: Any]])
+        let index = try XCTUnwrap(records.firstIndex { ($0["status"] as? [String: Any])?["id"] as? String == id.uuidString })
+        if RequestPaths.canonical(checkout) != RequestPaths.canonical(root) {
+            var configuration = try XCTUnwrap(records[index]["configuration"] as? [String: Any])
+            configuration["repository"] = checkout.path
+            configuration.removeValue(forKey: "checkoutID")
+            records[index]["configuration"] = configuration
+            try JSONSerialization.data(withJSONObject: records).write(to: journal, options: .atomic)
+        }
+        let key = RequestPaths.canonical(job), recoveryFile = root.appendingPathComponent("recovery.json")
+        var store = try JSONDecoder().decode(RequestRecoveryStore.self, from: Data(contentsOf: recoveryFile))
+        store.entries[key] = nil
+        try JSONEncoder().encode(store).write(to: recoveryFile, options: .atomic)
+        try JSONSerialization.data(withJSONObject: ["id": id.uuidString, "directory": key]).write(to: marker, options: .atomic)
+        return id
+    }
+
+    func testRevokedCleanupDoesNotHoldAnInterruptedOwnerInAnotherCheckout() async throws {
+        let f = try await revokedCleanupFixture(includeUnrelatedRequest: true), unrelated = try XCTUnwrap(f.unrelated)
+        let owner = try recordInterruptedOwner(unrelated, in: f.root, checkout: f.root.appendingPathComponent("other-checkout"))
+        let service = try await recoveryService(f.root, script: f.script)
+        addTeardownBlock { await service.suspend() }
+        await service.resume()
+        try await waitFor { RequestProcessIdentity.evidenceExists(unrelated.appendingPathComponent("worker-started")) }
+        let status = await service.allJobs().first { $0.id == owner }
+        XCTAssertEqual(status?.stage, .implementing)
+        let retained = try JSONDecoder().decode(RequestRecoveryStore.self,
+            from: Data(contentsOf: f.root.appendingPathComponent("recovery.json")))
+        XCTAssertTrue(retained.entries.isEmpty)
+    }
+
+    func testRevokedCleanupReportsSameCheckoutConflictOnTheRevokedRequest() async throws {
+        let f = try await revokedCleanupFixture(includeUnrelatedRequest: true), unrelated = try XCTUnwrap(f.unrelated)
+        let owner = try recordInterruptedOwner(unrelated, in: f.root, checkout: f.root)
+        let revoked = try XCTUnwrap(UUID(uuidString: f.revoked.lastPathComponent))
+        let service = try await recoveryService(f.root, script: f.script)
+        addTeardownBlock { await service.suspend() }
+        await service.resume()
+        try await waitFor { await service.recoveryStatuses().contains {
+            $0.requestID == revoked && !$0.isRunning && $0.message.contains("does not belong to this request")
+        } }
+        let retained = try JSONDecoder().decode(RequestRecoveryStore.self,
+            from: Data(contentsOf: f.root.appendingPathComponent("recovery.json")))
+        XCTAssertEqual(Set(retained.entries.values.compactMap(\.requestID)), [revoked])
+        let jobs = await service.allJobs()
+        XCTAssertEqual(jobs.first { $0.id == owner }?.stage, .repairing)
+        XCTAssertFalse(RequestProcessIdentity.evidenceExists(f.revoked.appendingPathComponent("cleanup-started")))
+    }
+
+    func testDetachingAnotherCheckoutRestoresAnInterruptedRevokedCleanupAdmission() async throws {
+        let f = try await revokedCleanupFixture(includeUnrelatedRequest: true), unrelated = try XCTUnwrap(f.unrelated)
+        let owner = try recordInterruptedOwner(unrelated, in: f.root, checkout: f.root.appendingPathComponent("other-checkout"))
+        let gate = RequestPreparationGate(), visits = JournalVisitRecorder()
+        let target = RequestPaths.canonical(f.revoked)
+        let service = ShaderRequestService(catalog: DirectoryCatalog(directory: f.root.appendingPathComponent("catalog")),
+            directory: f.root, workerScript: f.script, reconcileWorker: { journal in
+                if RequestPaths.canonical(journal) == target {
+                    await visits.record(journal)
+                    await gate.hold()
+                }
+                try RequestWorkerProcess.reconcileOrphan(in: journal)
+            })
+        addTeardownBlock { await gate.release(); await service.suspend() }
+        try await service.start(configuration: f.configuration)
+        try await waitFor { await gate.entered }
+        let detachment = Task { try await service.detachCheckout(.request(owner)) }
+        defer { Task { await gate.release() }; detachment.cancel() }
+        try await waitFor { await service.recoveryStatuses().contains { $0.disposition == .detach && $0.requestID == owner } }
+        await gate.release()
+        try await detachment.value
+        try await waitFor { await !service.hasPendingCleanup() }
+        let reconciliations = await visits.count(f.revoked)
+        XCTAssertGreaterThan(reconciliations, 1)
+        XCTAssertTrue(RequestProcessIdentity.evidenceExists(f.revoked.appendingPathComponent("cleanup-started")))
+        let retained = try JSONDecoder().decode(RequestRecoveryStore.self,
+            from: Data(contentsOf: f.root.appendingPathComponent("recovery.json")))
+        XCTAssertTrue(retained.entries.isEmpty)
     }
 
     func testRevokedCleanupAllowsAbsentOperationButDoesNotLoopOnCorruptEvidence() async throws {

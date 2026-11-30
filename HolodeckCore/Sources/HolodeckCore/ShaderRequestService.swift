@@ -238,6 +238,12 @@ public actor ShaderRequestService {
     private var recoveryRevision: UInt64 = 0
     private var recovery = RequestRecoveryStore() { didSet {
         recoveryRevision &+= 1
+        if !revokedCleanupAdmissions.isEmpty {
+            revokedCleanupAdmissions = revokedCleanupAdmissions.filter { key, id in
+                let entry = recovery.entries[key]
+                return entry?.id == id && entry?.disposition == .cleanup && entry?.cleanupAfterRevocation == true
+            }
+        }
         if !recovery.entries.isEmpty { invalidateDepartureRetirement() }
     } }
     private struct ProposalInput: Equatable, Sendable {
@@ -567,11 +573,20 @@ public actor ShaderRequestService {
     private var maintenanceWaiters: [CheckedContinuation<Void, Never>] = []
     private var maintenanceBusy: Bool { maintenanceLease != nil || detaching }
     private struct ReconciliationResult: Sendable { var owner: UUID?; var acknowledgements: [DetachedCheckoutAcknowledgement] }
+    private struct FullReconciliation: Equatable {
+        var paused: Set<String> = []
+        var resumedReplyPauses: Set<String> = []
+        var journalFailures: [String: String] = [:]
+    }
+    private enum ReconciliationScope: Equatable {
+        case full(FullReconciliation)
+        case revokedCleanup([String: UUID])
+    }
+    private enum ReconciliationOutcome { case completed(UInt64), superseded }
     private struct ReconciliationAttempt {
-        let id = UUID()
-        let epoch: UInt64
-        let scheduledEntries: [String: UUID]?
-        let task: Task<ReconciliationResult, Error>
+        let id: UUID
+        let scope: ReconciliationScope
+        let task: Task<ReconciliationOutcome, Error>
     }
     private var reconciliationTask: ReconciliationAttempt?
     private var fullReconciliationRequired = true
@@ -1620,7 +1635,8 @@ public actor ShaderRequestService {
         return true
     }
     private func restoreRevokedCleanupAdmissions(_ entries: [String: UUID]) {
-        for (key, id) in entries where recovery.entries[key]?.id == id && recovery.entries[key]?.cleanupAfterRevocation == true {
+        for (key, id) in entries where recovery.entries[key]?.id == id && recovery.entries[key]?.disposition == .cleanup
+            && recovery.entries[key]?.cleanupAfterRevocation == true {
             revokedCleanupAdmissions[key] = id
         }
     }
@@ -1754,213 +1770,294 @@ public actor ShaderRequestService {
     private static let revocationStatusID = UUID(uuidString: "E6DD4EA0-9EB5-4B79-A118-8CE5715BC2B3")!
 
     private func reconcileWorkers(retaining paused: Set<String> = [], resumedReplyPauses: Set<String> = [],
-                                  journalFailures: [String: String] = [:], scheduledEntries: [String: UUID]? = nil) async throws {
-        try admitMetadataMutation()
-        guard !reconciled else { return }
-        if let scheduledEntries, !scheduledReconciliationMatches(scheduledEntries) {
-            restoreRevokedCleanupAdmissions(scheduledEntries)
-            return
+                                  journalFailures: [String: String] = [:], lease: UUID? = nil) async throws {
+        let scope = ReconciliationScope.full(.init(paused: paused, resumedReplyPauses: resumedReplyPauses, journalFailures: journalFailures))
+        while true {
+            try Task.checkCancellation()
+            try admitMetadataMutation()
+            try checkReconciliationAdmission(lease: lease)
+            guard !reconciled else { return }
+            let attempt = reconciliationTask ?? startReconciliation(scope)
+            let outcome = try await attempt.task.value
+            try Task.checkCancellation()
+            try checkReconciliationAdmission(lease: lease)
+            if case .completed(let epoch) = outcome, reconciled, reconciliationEpoch == epoch {
+                if attempt.scope == scope { return }
+                // Another full pass used a different journal policy. Recheck with ours.
+                reconciled = false
+            }
         }
+    }
+
+    private func checkReconciliationAdmission(lease: UUID?) throws {
+        if let lease { try checkMaintenance(lease) }
+        else if detaching { throw CancellationError() }
+        else if maintenanceBusy { throw ShaderRequestError.unavailable("Wait for active checkout maintenance to finish.") }
+    }
+
+    private func startReconciliation(_ scope: ReconciliationScope) -> ReconciliationAttempt {
+        let id = UUID(), epoch = reconciliationEpoch
+        let task = Task { try await performReconciliation(scope, id: id, epoch: epoch) }
+        let attempt = ReconciliationAttempt(id: id, scope: scope, task: task)
+        reconciliationTask = attempt
+        if case .revokedCleanup(let entries) = scope {
+            for key in entries.keys { revokedCleanupAdmissions[key] = nil }
+        }
+        return attempt
+    }
+
+    private func retireReconciliation(restoreAdmissions: Bool) -> ReconciliationAttempt? {
+        guard let attempt = reconciliationTask else { return nil }
+        reconciliationTask = nil
+        if restoreAdmissions, case .revokedCleanup(let entries) = attempt.scope {
+            restoreRevokedCleanupAdmissions(entries)
+        }
+        return attempt
+    }
+
+    private func isCurrentReconciliation(_ id: UUID, epoch: UInt64) -> Bool {
+        reconciliationTask?.id == id && reconciliationEpoch == epoch && !detaching
+    }
+
+    private func performReconciliation(_ scope: ReconciliationScope, id: UUID, epoch: UInt64) async throws -> ReconciliationOutcome {
+        var superseded = true
+        defer {
+            if reconciliationTask?.id == id {
+                _ = retireReconciliation(restoreAdmissions: superseded)
+                emitUpdates()
+                if reconciliationKickID == nil, pendingPublication != nil || !revokedCleanupAdmissions.isEmpty {
+                    scheduleWakeup()
+                }
+            }
+        }
+        let unreadable: [String: String]
+        do {
+            guard isCurrentReconciliation(id, epoch: epoch) else { return .superseded }
+            switch scope {
+            case .full(let policy):
+                guard let result = try await reconcileFull(policy, id: id, epoch: epoch) else { return .superseded }
+                unreadable = result
+            case .revokedCleanup(let entries):
+                guard try await reconcileRevokedCleanup(entries, id: id, epoch: epoch) else { return .superseded }
+                unreadable = [:]
+            }
+            guard isCurrentReconciliation(id, epoch: epoch) else { return .superseded }
+        } catch {
+            guard isCurrentReconciliation(id, epoch: epoch) else { return .superseded }
+            superseded = false
+            if let detail = error as? ReconciliationError {
+                await holdForRecovery(journal: detail.journal, configuration: detail.configuration, error: detail.underlying)
+            } else {
+                await holdForRecovery(journal: reconciliationJournal ?? directory.appendingPathComponent("setup"),
+                    configuration: reconciliationConfiguration, error: error)
+            }
+            failPendingPublicationForRecovery(reconciliationFailure ?? error.localizedDescription)
+            throw error
+        }
+        superseded = false
+        if case .full = scope { reconciled = true }
+        refreshReconciliationFailure()
+        if !unreadable.isEmpty {
+            let details = unreadable.sorted { $0.key < $1.key }.map { $0.key + ": " + $0.value }
+            throw ShaderRequestError.unavailable(details.joined(separator: "\n"))
+        }
+        return .completed(reconciliationEpoch)
+    }
+
+    private typealias ReconciliationRecord = (UUID, ShaderRequestConfiguration, URL, Bool)
+
+    nonisolated private static func validateRevokedCleanup(_ entry: RequestRecoveryStore.Entry, known: [ReconciliationRecord]) throws {
+        let job = URL(fileURLWithPath: entry.journal)
+        do {
+            guard let id = entry.requestID, let target = entry.configuration,
+                  let record = known.first(where: { $0.0 == id && RequestPaths.canonical($0.2) == entry.journal }),
+                  Self.samePublicationCheckout(record.1, target) else { throw RequestWorkerOwnershipError() }
+            if let configuration = try Self.savedConfiguration(in: job),
+               !Self.samePublicationCheckout(configuration, target) { throw RequestWorkerOwnershipError() }
+            try RequestWorkerOperation.validateDiscardBinding(in: job, configuration: target)
+            try Self.validateRecoveryCheckout(target, id: id, job: job)
+        } catch {
+            throw ReconciliationError(journal: job, configuration: entry.configuration, underlying: error)
+        }
+    }
+
+    private func reconcileRevokedCleanup(_ entries: [String: UUID], id: UUID, epoch: UInt64) async throws -> Bool {
+        guard scheduledReconciliationMatches(entries) else { return false }
+        let targets = entries.keys.sorted().compactMap { recovery.entries[$0] }
+        let known = targets.compactMap { entry -> ReconciliationRecord? in
+            guard let id = entry.requestID, let record = records[id], record.detached != true,
+                  record.revoked, record.cleanupPending == true else { return nil }
+            return (id, record.configuration, folder(id), false)
+        }
+        let reconcile = reconcileWorker
+        try await Task.detached {
+            for entry in targets {
+                let job = URL(fileURLWithPath: entry.journal)
+                do { try await reconcile(job) }
+                catch { throw ReconciliationError(journal: job, configuration: entry.configuration, underlying: error) }
+                try Self.validateRevokedCleanup(entry, known: known)
+            }
+        }.value
+        try await waitForStorageChange(cancellable: false)
+        guard isCurrentReconciliation(id, epoch: epoch), scheduledReconciliationMatches(entries) else { return false }
+        for entry in targets {
+            if let request = entry.requestID { transitionRecord(request, .cleanupFailure(nil)) }
+        }
+        try await persist()
+        guard isCurrentReconciliation(id, epoch: epoch), scheduledReconciliationMatches(entries) else { return false }
+        for entry in targets { recovery.entries[entry.journal] = nil }
+        do { try await persist() }
+        catch {
+            for entry in targets where recovery.entries[entry.journal] == nil { recovery.entries[entry.journal] = entry }
+            throw error
+        }
+        return isCurrentReconciliation(id, epoch: epoch)
+    }
+
+    private func reconcileFull(_ policy: FullReconciliation, id: UUID, epoch: UInt64) async throws -> [String: String]? {
         let legacyDetachKeys = recovery.entries.filter { $0.value.disposition == .detach && $0.value.archiveID == nil }.map(\.key)
         for key in legacyDetachKeys { recovery.entries[key]?.archiveID = UUID() }
         // A prior failed write may have left a new archive ID only in memory.
         if recovery.entries.values.contains(where: { $0.disposition == .detach }) { try await persistRecovery() }
+        guard isCurrentReconciliation(id, epoch: epoch) else { return nil }
         if let entry = recovery.entries.values.first(where: { $0.configurationRepair != nil || $0.maintenanceRepair != nil }) {
-            throw RequestWorkerEvidenceError(cause: "A saved cleanup configuration repair must be completed with Retry Recovery: " + entry.journal)
+            throw ReconciliationError(journal: URL(fileURLWithPath: entry.journal), configuration: entry.configuration,
+                underlying: RequestWorkerEvidenceError(cause: "A saved cleanup configuration repair must be completed with Retry Recovery: " + entry.journal))
         }
-        if reconciliationTask == nil {
-            let all = records.values.map { ($0.status.id, $0.configuration, folder($0.status.id), $0.detached == true) }
-            let known = all.filter { !$0.3 }
-            let retained = recovery.entries
-            let legacyRecords = recovery.legacyMigrationComplete ? [] : all.filter { item in
-                item.3 && !detachedOwners.contains { $0.requestID == item.0 }
-            }
-            var folders = Set(known.map { $0.2 })
-            folders.formUnion([directory.appendingPathComponent("setup"), directory.appendingPathComponent("publication")])
-            folders.formUnion(retained.keys.map { URL(fileURLWithPath: $0) })
-            if let children = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
-                for child in children where UUID(uuidString: child.lastPathComponent) != nil {
-                    if Self.hasProcessEvidence(child) { folders.insert(child) }
-                }
-            }
-            let reconcile = reconcileWorker
-            reconciliationTask = ReconciliationAttempt(epoch: reconciliationEpoch, scheduledEntries: scheduledEntries, task: Task.detached {
-                for folder in folders.sorted(by: { $0.path < $1.path }) {
-                    do { try await reconcile(folder) }
-                    catch {
-                        let key = RequestPaths.canonical(folder)
-                        if retained[key]?.disposition == .detach, !(error is RequestWorkerTeardownError), !(error is RequestWorkerOwnershipError), !(error is CancellationError) { continue }
-                        let target = all.first { RequestPaths.canonical($0.2) == key }?.1 ?? retained[key]?.configuration
-                            ?? (try? Self.savedConfiguration(in: folder))
-                        throw ReconciliationError(journal: folder, configuration: target, underlying: error)
-                    }
-                }
-                for entry in retained.values where entry.cleanupAfterRevocation == true && entry.disposition == .cleanup {
-                    let job = URL(fileURLWithPath: entry.journal)
-                    do {
-                        guard let id = entry.requestID, let target = entry.configuration,
-                              let record = known.first(where: { $0.0 == id && RequestPaths.canonical($0.2) == entry.journal }),
-                              Self.samePublicationCheckout(record.1, target) else { throw RequestWorkerOwnershipError() }
-                        if let configuration = try Self.savedConfiguration(in: job),
-                           !Self.samePublicationCheckout(configuration, target) { throw RequestWorkerOwnershipError() }
-                        try RequestWorkerOperation.validateDiscardBinding(in: job, configuration: target)
-                        try Self.validateRecoveryCheckout(target, id: id, job: job)
-                    } catch {
-                        throw ReconciliationError(journal: job, configuration: entry.configuration, underlying: error)
-                    }
-                }
-                var result = ReconciliationResult(owner: nil, acknowledgements: [])
-                // Migration is retryable and never marks completion after an unreadable proof.
-                for (id, configuration, job, _) in legacyRecords {
-                    do {
-                        if let owner = try Self.ownerMarker(configuration), owner.id == id, owner.directory == RequestPaths.canonical(job) {
-                            result.acknowledgements.append(Self.acknowledgement(id: id, job: job, configuration: configuration))
-                        }
-                    } catch { throw ReconciliationError(journal: job, configuration: configuration, underlying: error) }
-                }
-                var inspected: Set<String> = []
-                let paths = Self.canonicalRepositories(known.map { $0.1.repository })
-                for (_, configuration, job, _) in known {
-                    let key = RequestPaths.canonical(URL(fileURLWithPath: configuration.repository)) + "\0" + configuration.git
-                    guard inspected.insert(key).inserted, let gitdir = try? Self.gitDirectory(configuration) else { continue }
-                    let owner: OwnerMarker?
-                    do { owner = try Self.readOwner(in: gitdir) }
-                    catch { throw ReconciliationError(journal: job, configuration: configuration, underlying: error) }
-                    guard let owner else { continue }
-                    if let match = known.first(where: {
-                        $0.0 == owner.id && owner.directory == RequestPaths.canonical($0.2) &&
-                        Self.samePublicationCheckout($0.1, configuration, paths: paths)
-                    }) {
-                        if let scheduledEntries, !scheduledEntries.isEmpty, scheduledEntries[owner.directory] == nil {
-                            throw ReconciliationError(journal: match.2, configuration: match.1, underlying:
-                                ShaderRequestError.unavailable("Another request owns a checkout. Choose Retry Recovery before cleaning revoked requests."))
-                        }
-                        result.owner = result.owner ?? match.0
-                    }
-                    else if !result.acknowledgements.contains(where: { $0.requestID == owner.id }) {
-                        throw ReconciliationError(journal: job, configuration: configuration, underlying:
-                            ShaderRequestError.unavailable("Checkout ownership does not match its original path. Restore the original checkout or detach it and select a fresh clean checkout."))
-                    }
-                }
-                return result
-            })
+        let all = records.values.map { ($0.status.id, $0.configuration, folder($0.status.id), $0.detached == true) }
+        let known = all.filter { !$0.3 }
+        let retained = recovery.entries
+        let legacyRecords = recovery.legacyMigrationComplete ? [] : all.filter { item in
+            item.3 && !detachedOwners.contains { $0.requestID == item.0 }
         }
-        guard let attempt = reconciliationTask else { return }
-        defer {
-            if reconciliationTask?.id == attempt.id, reconciliationEpoch != attempt.epoch {
-                reconciliationTask = nil
-                if let entries = attempt.scheduledEntries { restoreRevokedCleanupAdmissions(entries) }
-                if attempt.scheduledEntries != nil || !revokedCleanupAdmissions.isEmpty { scheduleWakeup() }
+        var folders = Set(known.map { $0.2 })
+        folders.formUnion([directory.appendingPathComponent("setup"), directory.appendingPathComponent("publication")])
+        folders.formUnion(retained.keys.map { URL(fileURLWithPath: $0) })
+        if let children = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
+            for child in children where UUID(uuidString: child.lastPathComponent) != nil {
+                if Self.hasProcessEvidence(child) { folders.insert(child) }
             }
         }
-        do {
-            let result = try await attempt.task.value
-            try await waitForStorageChange(cancellable: false)
-            guard reconciliationTask?.id == attempt.id else { return }
-            guard !detaching else { reconciliationTask = nil; throw CancellationError() }
-            guard reconciliationEpoch == attempt.epoch else {
-                if attempt.scheduledEntries != nil { return }
-                reconciliationTask = nil
-                try await reconcileWorkers(retaining: paused, resumedReplyPauses: resumedReplyPauses,
-                                           journalFailures: journalFailures); return
-            }
-            if let entries = attempt.scheduledEntries, !scheduledReconciliationMatches(entries) {
-                reconciliationTask = nil
-                restoreRevokedCleanupAdmissions(entries)
-                return
-            }
-            for acknowledgement in result.acknowledgements {
-                detachedOwners.removeAll { $0.requestID == acknowledgement.requestID }; detachedOwners.append(acknowledgement)
-                if Self.matchesDetachedCheckout(configuration, acknowledgement: acknowledgement) {
-                    try await writeFile(to: directory.appendingPathComponent("preferences.json")) { service in
-                        if Self.matchesDetachedCheckout(service.configuration, acknowledgement: acknowledgement) { service.configuration.enabled = false }
-                        return try JSONEncoder().encode(service.configuration)
-                    }
+        let reconcile = reconcileWorker
+        let observation = Task.detached {
+            for folder in folders.sorted(by: { $0.path < $1.path }) {
+                do { try await reconcile(folder) }
+                catch {
+                    let key = RequestPaths.canonical(folder)
+                    if retained[key]?.disposition == .detach, !(error is RequestWorkerTeardownError), !(error is RequestWorkerOwnershipError), !(error is CancellationError) { continue }
+                    let target = all.first { RequestPaths.canonical($0.2) == key }?.1 ?? retained[key]?.configuration
+                        ?? (try? Self.savedConfiguration(in: folder))
+                    throw ReconciliationError(journal: folder, configuration: target, underlying: error)
                 }
             }
-            // Finalization is idempotent; entries remain durable until record/ack writes finish.
-            if attempt.scheduledEntries != nil {
-                guard reconciliationTask?.id == attempt.id, reconciliationEpoch == attempt.epoch, !detaching else { return }
+            for entry in retained.values where entry.cleanupAfterRevocation == true && entry.disposition == .cleanup {
+                try Self.validateRevokedCleanup(entry, known: known)
             }
-            let observedEntries = recovery.entries.values.filter {
-                attempt.scheduledEntries == nil || attempt.scheduledEntries?[$0.journal] == $0.id
-            }
-            var retainedPauses = paused.filter { recovery.entries[$0]?.disposition == .resume }
-            var unreadable = journalFailures
-            for entry in observedEntries where entry.disposition == .resume
-                && unreadable[entry.journal] == nil && !retainedPauses.contains(entry.journal) && !resumedReplyPauses.contains(entry.journal) {
-                let journal = URL(fileURLWithPath: entry.journal)
+            var result = ReconciliationResult(owner: nil, acknowledgements: [])
+            // Migration is retryable and never marks completion after an unreadable proof.
+            for (id, configuration, job, _) in legacyRecords {
                 do {
-                    if let operation = try RequestWorkerOperation.read(in: journal),
-                       try operation.exhaustedReplyDiagnostic(in: journal) != nil {
-                        retainedPauses.insert(entry.journal)
+                    if let owner = try Self.ownerMarker(configuration), owner.id == id, owner.directory == RequestPaths.canonical(job) {
+                        result.acknowledgements.append(Self.acknowledgement(id: id, job: job, configuration: configuration))
                     }
-                } catch {
-                    try Task.checkCancellation()
-                    unreadable[entry.journal] = error.localizedDescription
+                } catch { throw ReconciliationError(journal: job, configuration: configuration, underlying: error) }
+            }
+            var inspected: Set<String> = []
+            let paths = Self.canonicalRepositories(known.map { $0.1.repository })
+            for (_, configuration, job, _) in known {
+                let key = RequestPaths.canonical(URL(fileURLWithPath: configuration.repository)) + "\0" + configuration.git
+                guard inspected.insert(key).inserted, let gitdir = try? Self.gitDirectory(configuration) else { continue }
+                let owner: OwnerMarker?
+                do { owner = try Self.readOwner(in: gitdir) }
+                catch { throw ReconciliationError(journal: job, configuration: configuration, underlying: error) }
+                guard let owner else { continue }
+                if let match = known.first(where: {
+                    $0.0 == owner.id && owner.directory == RequestPaths.canonical($0.2) &&
+                    Self.samePublicationCheckout($0.1, configuration, paths: paths)
+                }) {
+                    result.owner = result.owner ?? match.0
+                }
+                else if !result.acknowledgements.contains(where: { $0.requestID == owner.id }) {
+                    throw ReconciliationError(journal: job, configuration: configuration, underlying:
+                        ShaderRequestError.unavailable("Checkout ownership does not match its original path. Restore the original checkout or detach it and select a fresh clean checkout."))
                 }
             }
-            for (key, message) in unreadable {
-                recovery.entries[key]?.appendDiagnostic(message)
-            }
-            let retainedJournals = retainedPauses.union(unreadable.keys)
-            let finalized = observedEntries.filter { !retainedJournals.contains($0.journal) }
-            for entry in finalized where entry.disposition == .detach { try await finalizeDetachment(entry) }
-            for entry in finalized {
-                if let rollback = entry.preferencesRollback {
-                    var applied = false
-                    try await writeFile(to: directory.appendingPathComponent("preferences.json")) { service in
-                        guard service.recovery.entries[entry.journal]?.preferencesRollback == rollback else { return try JSONEncoder().encode(service.configuration) }
-                        applied = true
-                        return try JSONEncoder().encode(rollback)
-                    }
-                    if applied { configuration = rollback; if detaching { configuration.enabled = false } }
-                }
-                guard let id = entry.requestID, records[id]?.detached != true else { continue }
-                switch entry.disposition {
-                case .resume:
-                    if records[id]?.cleanupPending != true, records[id]?.status.stage != .awaitingClarification,
-                       records[id]?.status.stage != .awaitingActivation, records[id]?.status.stage.terminal == false {
-                        recoveryID = id; try await update(id, stage: .repairing, message: "Resuming preserved work after process recovery")
-                    }
-                case .cleanup: transitionRecord(id, .cleanupFailure(nil))
-                case .retainResult, .detach: break
-                }
-            }
-            if let owner = result.owner, !retainedJournals.contains(RequestPaths.canonical(folder(owner))) {
-                _ = try await appliedRecord(owner, .ownedRecovery)
-            }
-            recovery.legacyMigrationComplete = true
-            try await persist()
-            guard reconciliationTask?.id == attempt.id, reconciliationEpoch == attempt.epoch, !detaching else { return }
-            for entry in finalized where recovery.entries[entry.journal]?.id == entry.id {
-                recovery.entries[entry.journal] = nil
-                revokedCleanupAdmissions[entry.journal] = nil
-            }
-            try await persist()
-            guard reconciliationTask?.id == attempt.id, reconciliationEpoch == attempt.epoch, !detaching else { return }
-            reconciled = true; reconciliationTask = nil; refreshReconciliationFailure()
-            emitUpdates()
-            if !unreadable.isEmpty {
-                let details = unreadable.sorted { $0.key < $1.key }.map { $0.key + ": " + $0.value }
-                throw ShaderRequestError.unavailable(details.joined(separator: "\n"))
-            }
-        } catch {
-            if detaching, error is CancellationError { throw error }
-            if attempt.scheduledEntries != nil, reconciliationEpoch != attempt.epoch { return }
-            if reconciliationTask?.id == attempt.id {
-                let detail = error as? ReconciliationError
-                reconciliationTask = nil
-                if let detail {
-                    await holdForRecovery(journal: detail.journal, configuration: detail.configuration, error: detail.underlying)
-                } else {
-                    await holdForRecovery(journal: reconciliationJournal ?? directory.appendingPathComponent("setup"),
-                        configuration: reconciliationConfiguration, error: error)
-                }
-                failPendingPublicationForRecovery(reconciliationFailure ?? error.localizedDescription)
-            }
-            throw error
+            return result
         }
+        let result = try await observation.value
+        try await waitForStorageChange(cancellable: false)
+        guard isCurrentReconciliation(id, epoch: epoch) else { return nil }
+        for acknowledgement in result.acknowledgements {
+            guard isCurrentReconciliation(id, epoch: epoch) else { return nil }
+            detachedOwners.removeAll { $0.requestID == acknowledgement.requestID }; detachedOwners.append(acknowledgement)
+            if Self.matchesDetachedCheckout(configuration, acknowledgement: acknowledgement) {
+                try await writeFile(to: directory.appendingPathComponent("preferences.json")) { service in
+                    if Self.matchesDetachedCheckout(service.configuration, acknowledgement: acknowledgement) { service.configuration.enabled = false }
+                    return try JSONEncoder().encode(service.configuration)
+                }
+            }
+        }
+        // Finalization is idempotent; entries remain durable until record/ack writes finish.
+        guard isCurrentReconciliation(id, epoch: epoch) else { return nil }
+        var retainedPauses = policy.paused.filter { recovery.entries[$0]?.disposition == .resume }
+        var unreadable = policy.journalFailures
+        for entry in recovery.entries.values where entry.disposition == .resume
+            && unreadable[entry.journal] == nil && !retainedPauses.contains(entry.journal) && !policy.resumedReplyPauses.contains(entry.journal) {
+            let journal = URL(fileURLWithPath: entry.journal)
+            do {
+                if let operation = try RequestWorkerOperation.read(in: journal),
+                   try operation.exhaustedReplyDiagnostic(in: journal) != nil {
+                    retainedPauses.insert(entry.journal)
+                }
+            } catch {
+                try Task.checkCancellation()
+                unreadable[entry.journal] = error.localizedDescription
+            }
+        }
+        for (key, message) in unreadable {
+            recovery.entries[key]?.appendDiagnostic(message)
+        }
+        let retainedJournals = retainedPauses.union(unreadable.keys)
+        let finalized = recovery.entries.values.filter { !retainedJournals.contains($0.journal) }
+        for entry in finalized where entry.disposition == .detach {
+            guard isCurrentReconciliation(id, epoch: epoch) else { return nil }
+            try await finalizeDetachment(entry)
+        }
+        for entry in finalized {
+            guard isCurrentReconciliation(id, epoch: epoch) else { return nil }
+            if let rollback = entry.preferencesRollback {
+                var applied = false
+                try await writeFile(to: directory.appendingPathComponent("preferences.json")) { service in
+                    guard service.recovery.entries[entry.journal]?.preferencesRollback == rollback else { return try JSONEncoder().encode(service.configuration) }
+                    applied = true
+                    return try JSONEncoder().encode(rollback)
+                }
+                if applied { configuration = rollback; if detaching { configuration.enabled = false } }
+            }
+            guard let id = entry.requestID, records[id]?.detached != true else { continue }
+            switch entry.disposition {
+            case .resume:
+                if records[id]?.cleanupPending != true, records[id]?.status.stage != .awaitingClarification,
+                   records[id]?.status.stage != .awaitingActivation, records[id]?.status.stage.terminal == false {
+                    recoveryID = id; try await update(id, stage: .repairing, message: "Resuming preserved work after process recovery")
+                }
+            case .cleanup: transitionRecord(id, .cleanupFailure(nil))
+            case .retainResult, .detach: break
+            }
+        }
+        guard isCurrentReconciliation(id, epoch: epoch) else { return nil }
+        if let owner = result.owner, !retainedJournals.contains(RequestPaths.canonical(folder(owner))) {
+            _ = try await appliedRecord(owner, .ownedRecovery)
+        }
+        recovery.legacyMigrationComplete = true
+        try await persist()
+        guard isCurrentReconciliation(id, epoch: epoch) else { return nil }
+        for entry in finalized where recovery.entries[entry.journal]?.id == entry.id {
+            recovery.entries[entry.journal] = nil
+        }
+        try await persist()
+        guard isCurrentReconciliation(id, epoch: epoch) else { return nil }
+        return unreadable
     }
 
     nonisolated private static func hasProcessEvidence(_ journal: URL) -> Bool {
@@ -2226,10 +2323,10 @@ public actor ShaderRequestService {
     }
 
     private func drainReconciliation(lease: UUID) async throws {
-        let previous = reconciliationTask
         // Invalidate its actor callback before awaiting the detached observer. The
         // maintenance lease prevents a replacement worker or observer from starting.
-        reconciliationTask = nil; reconciliationKickID = nil; reconciled = false
+        let previous = retireReconciliation(restoreAdmissions: true)
+        reconciliationKickID = nil; reconciled = false
         if let previous { _ = try? await previous.task.value }
         try checkMaintenance(lease)
     }
@@ -2600,7 +2697,7 @@ public actor ShaderRequestService {
             }
         }
         if !failures.isEmpty { throw ShaderRequestError.unavailable(failures.joined(separator: "\n")) }
-        try await reconcileWorkers(retaining: paused, resumedReplyPauses: resumed, journalFailures: unreadable)
+        try await reconcileWorkers(retaining: paused, resumedReplyPauses: resumed, journalFailures: unreadable, lease: lease)
         try checkMaintenance(lease)
         try await persist()
     }
@@ -2755,7 +2852,7 @@ public actor ShaderRequestService {
         }
         try checkMaintenance(lease)
         try await completeMaintenanceRepair(entry.journal, repair: repair, lease: lease)
-        try await reconcileWorkers(); try checkMaintenance(lease)
+        try await reconcileWorkers(lease: lease)
     }
     private func commitRepairIntent(key: String, previous: RequestRecoveryStore.Entry?) async throws {
         let root = directory
@@ -2826,8 +2923,8 @@ public actor ShaderRequestService {
         try checkMaintenance(lease)
         do { try await completeConfigurationRepair(key, lease: lease) }
         catch { await appendRecoveryFailure(journal: job, configuration: record.configuration, error: error); throw error }
-        reconciled = false; reconciliationTask = nil; reconciliationKickID = nil
-        try await reconcileWorkers(); try checkMaintenance(lease)
+        reconciled = false
+        try await reconcileWorkers(lease: lease)
     }
 
     private typealias DetachmentTarget = (journal: URL, requestID: UUID?, checkout: ShaderRequestConfiguration)
@@ -2914,11 +3011,8 @@ public actor ShaderRequestService {
         let lease = try beginMaintenance(forDetachment: true)
         defer { endMaintenance(lease) }
         // Reconciliation may have been running before the reservation. It must finish before handoff.
-        if let attempt = reconciliationTask {
-            _ = try? await attempt.task.value
-            if reconciliationTask?.id == attempt.id { reconciliationTask = nil }
-        }
         reconciliationKickID = nil
+        if let attempt = retireReconciliation(restoreAdmissions: true) { _ = try? await attempt.task.value }
         // Work can discover an additional recovery journal while it is draining.
         targets.merge(detachmentTargets(for: selected)) { _, current in current }
         markPendingDetachment(targets)
@@ -2941,7 +3035,7 @@ public actor ShaderRequestService {
         }
         try await persist()
         for key in targets.keys { recovery.entries[key] = nil }
-        reconciled = false; reconciliationTask = nil; reconciliationKickID = nil
+        reconciled = false
         refreshReconciliationFailure()
         resolvePublicationFailure()
         setupMessage = "Requests disabled. Select a checkout and verify setup before enabling requests again."
@@ -3078,11 +3172,14 @@ public actor ShaderRequestService {
         var finished = attempt; finished.phase = .complete; finished.replyLimitMessage = nil
         do { let snapshot = finished; try await journalChange("finish worker operation", in: journal) { try snapshot.save(in: journal) } }
         catch { await appendRecoveryFailure(journal: journal, configuration: activeProcess?.recoveryTarget?.configuration, error: error); throw error }
-        let key = RequestPaths.canonical(journal), retained = recovery.entries[key]
+        let key = RequestPaths.canonical(journal), retained = recovery.entries[key], admission = revokedCleanupAdmissions[key]
         if retained?.disposition != .detach, retained?.configurationRepair == nil, retained?.maintenanceRepair == nil { recovery.entries[key] = nil }
         do { try await persist() }
         catch {
-            if recovery.entries[key] == nil { recovery.entries[key] = retained }
+            if recovery.entries[key] == nil {
+                recovery.entries[key] = retained
+                if let admission { restoreRevokedCleanupAdmissions([key: admission]) }
+            }
             let failure = RequestWorkerEvidenceError(cause: "Cannot finalize worker recovery: " + error.localizedDescription)
             await appendRecoveryFailure(journal: journal, configuration: retained?.configuration, error: failure)
             throw failure
@@ -3343,7 +3440,7 @@ public actor ShaderRequestService {
             if execution?.id == operation.id { activeProcess = nil; execution = nil }
             endMaintenance(lease)
         }
-        try await reconcileWorkers()
+        try await reconcileWorkers(lease: lease)
         try checkExecution(operation.id)
         guard recovery.entries.isEmpty else { throw ShaderRequestError.unavailable("Retry checkout recovery before changing setup.") }
         let acknowledgements = detachedOwners
@@ -3545,9 +3642,13 @@ public actor ShaderRequestService {
     private static let legacyClarificationMessage = "Update Holodeck on this TV to answer clarifications, then submit the request again."
     private static func clarificationAnswer(_ payload: ShaderRequestControl, for record: Record,
                                             legacySequence: UInt64? = nil) throws -> String? {
-        guard record.status.stage == .awaitingClarification, let answer = payload.answer,
+        guard let answer = payload.answer,
               !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               answer.utf8.count <= ClarificationHistory.answerLimit else { throw ShaderRequestError.invalidRequest }
+        if payload.clarificationSequence == nil, record.status.stage == .failed, record.status.message == legacyClarificationMessage {
+            throw ShaderRequestError.unavailable(legacyClarificationMessage)
+        }
+        guard record.status.stage == .awaitingClarification else { throw ShaderRequestError.invalidRequest }
         if let sequence = payload.clarificationSequence ?? legacySequence, sequence != record.status.sequence {
             throw ShaderRequestError.unavailable("This clarification has changed. Answer the latest question on this TV.")
         }
@@ -3657,12 +3758,15 @@ public actor ShaderRequestService {
         if storageCommit != nil || pendingCommits != 0 || !pendingRetirements.isEmpty || retirementTask != nil { schedulingDeferred = true; return }
         if !reconciled {
             guard let scheduledEntries, reconciliationTask == nil else { return }
-            for key in scheduledEntries.keys { revokedCleanupAdmissions[key] = nil }
+            do { try admitMetadataMutation() }
+            catch { failPendingPublicationForRecovery(error.localizedDescription); return }
+            let scope: ReconciliationScope = scheduledEntries.isEmpty ? .full(.init()) : .revokedCleanup(scheduledEntries)
+            let attempt = startReconciliation(scope)
             let id = UUID(); reconciliationKickID = id
             Task {
                 do {
                     guard reconciliationKickID == id else { return }
-                    try await reconcileWorkers(scheduledEntries: scheduledEntries)
+                    _ = try await attempt.task.value
                     guard reconciliationKickID == id else { return }
                     reconciliationKickID = nil; kick()
                 } catch {
