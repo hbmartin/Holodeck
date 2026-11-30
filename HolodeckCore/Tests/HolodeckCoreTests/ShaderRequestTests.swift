@@ -1894,6 +1894,119 @@ final class ShaderRequestTests: XCTestCase {
         XCTAssertFalse(RequestProcessIdentity.evidenceExists(launched))
     }
 
+    func testVerifySetupLeavesSavedRecoveryRepairUntouched() async throws {
+        let (root, script) = try recoveryFixture(); _ = try initializeRecoveryGit(root)
+        let configuration = ShaderRequestConfiguration(repository: root.path)
+        let setup = root.appendingPathComponent("setup"), key = RequestPaths.canonical(setup)
+        let original = try RequestWorkerOperation.begin(mode: "preflight", configuration: configuration, in: setup)
+        let repair = RequestRecoveryStore.MaintenanceRepair(operation: original, configuration: configuration)
+        var entry = RequestRecoveryStore.Entry(journal: key, configuration: configuration, disposition: .resume, message: "Saved repair")
+        entry.maintenanceRepair = repair
+        var store = RequestRecoveryStore(); store.entries[key] = entry
+        let recoveryFile = root.appendingPathComponent("recovery.json")
+        try JSONEncoder().encode(store).write(to: recoveryFile)
+        let service = try await recoveryService(root, script: script, enabled: false)
+        addTeardownBlock { await service.suspend() }
+        let before = try Data(contentsOf: recoveryFile), statistics = await service.persistenceStatistics()
+
+        for _ in 0..<2 {
+            do { try await service.verify(configuration: configuration); XCTFail("Verify Setup bypassed the saved repair") }
+            catch { XCTAssertTrue(error.localizedDescription.contains("must be completed with Retry Recovery")) }
+        }
+
+        let after = await service.persistenceStatistics()
+        XCTAssertEqual(after["metadataEncodings"], statistics["metadataEncodings"])
+        XCTAssertEqual(try Data(contentsOf: recoveryFile), before)
+        XCTAssertEqual(try RequestWorkerOperation.read(in: setup)?.id, original.id)
+        XCTAssertFalse(RequestProcessIdentity.evidenceExists(setup.appendingPathComponent("recovery-diagnostic.log")))
+        try await service.retryReconciliation(replayTrusted: false)
+        let remaining = await service.recoveryStatuses()
+        XCTAssertTrue(remaining.isEmpty)
+        XCTAssertEqual(try RequestWorkerOperation.read(in: setup)?.id, repair.replacementID)
+    }
+
+    func testFullReconciliationRetainsBothEntriesWhenRemovalWriteFails() async throws {
+        for failAfterReplacement in [false, true] {
+            let (root, script) = try recoveryFixture()
+            let configuration = ShaderRequestConfiguration(repository: root.path)
+            var store = RequestRecoveryStore()
+            for name in ["setup", "publication"] {
+                let journal = RequestPaths.canonical(root.appendingPathComponent(name))
+                store.entries[journal] = .init(journal: journal, configuration: configuration, disposition: .retainResult, message: "Retain \(name)")
+            }
+            let ids = Set(store.entries.values.map(\.id))
+            let recoveryFile = root.appendingPathComponent("recovery.json"), fault = root.appendingPathComponent("fail-removal")
+            try JSONEncoder().encode(store).write(to: recoveryFile)
+            let service = ShaderRequestService(catalog: DirectoryCatalog(directory: root.appendingPathComponent("catalog")),
+                directory: root, workerScript: script, recoveryWriter: { bytes, file in
+                    let proposed = try JSONDecoder().decode(RequestRecoveryStore.self, from: bytes)
+                    if proposed.entries.isEmpty, RequestProcessIdentity.evidenceExists(fault) {
+                        try FileManager.default.removeItem(at: fault)
+                        if failAfterReplacement { try RequestJournalWriter.write(bytes, to: file) }
+                        throw POSIXError(.ENOSPC)
+                    }
+                    try RequestJournalWriter.write(bytes, to: file)
+                })
+            addTeardownBlock { await service.suspend() }
+            await service.suspend()
+            try await service.initialize(configuration: configuration)
+            try Data().write(to: fault)
+
+            do { try await service.retryReconciliation(replayTrusted: false); XCTFail("Recovery accepted a failed removal write") }
+            catch { XCTAssertTrue(error.localizedDescription.contains("Storage recovery required")) }
+
+            XCTAssertFalse(RequestProcessIdentity.evidenceExists(fault))
+            let live = await service.recoveryStatuses()
+            XCTAssertEqual(Set(live.filter { $0.kind == .reconciliation }.map(\.id)), ids)
+            let saved = try JSONDecoder().decode(RequestRecoveryStore.self, from: Data(contentsOf: recoveryFile))
+            XCTAssertEqual(Set(saved.entries.values.map(\.id)), ids)
+            try await service.retryReconciliation(replayTrusted: false)
+            let remaining = await service.recoveryStatuses()
+            XCTAssertTrue(remaining.isEmpty)
+            let finished = try JSONDecoder().decode(RequestRecoveryStore.self, from: Data(contentsOf: recoveryFile))
+            XCTAssertTrue(finished.entries.isEmpty)
+        }
+    }
+
+    func testCancelledSetupWaiterDoesNotCancelScheduledReconciliation() async throws {
+        let gate = RequestPreparationGate(), recorder = JournalVisitRecorder()
+        let f = try await publicationRecoveryFixture(reconcile: { journal in
+            await recorder.record(journal)
+            if journal.lastPathComponent == "setup" { await gate.hold() }
+        })
+        addTeardownBlock { await gate.release(); await f.service.suspend() }
+        let publication = Task { try await f.service.ensurePublication(force: true) }
+        defer { Task { await gate.release() }; publication.cancel() }
+        await f.service.resume()
+        try await waitFor { await gate.entered }
+        let configuration = await f.service.configurationValue()
+        let verification = Task { try await f.service.verify(configuration: configuration) }
+        defer { verification.cancel() }
+        try await waitFor { await !f.service.canDisableRequests() }
+        verification.cancel()
+        await gate.release()
+
+        do { try await verification.value; XCTFail("Cancelled Setup verification succeeded") }
+        catch is CancellationError {}
+        try await publication.value
+        let setup = f.root.appendingPathComponent("setup")
+        let visits = await recorder.count(setup)
+        XCTAssertEqual(visits, 1)
+        XCTAssertNil(try RequestWorkerOperation.read(in: setup))
+        let published = await f.service.publicationStatus()
+        XCTAssertNotNil(published)
+    }
+
+    func testReconciliationAdmissionKeepsMetadataAndCurrentCheckoutDiagnostics() {
+        let metadata = "Request metadata write authority changed. Choose Retry Recovery."
+        let checkout = "Reserved checkout cleanup must settle."
+        XCTAssertEqual(ShaderRequestService.reconciliationAdmissionFailure(metadata, checkoutFailure: nil), metadata)
+        XCTAssertEqual(ShaderRequestService.reconciliationAdmissionFailure(metadata, checkoutFailure: metadata), metadata)
+        let combined = ShaderRequestService.reconciliationAdmissionFailure(metadata, checkoutFailure: checkout)
+        XCTAssertTrue(combined.hasPrefix(metadata))
+        XCTAssertTrue(combined.hasSuffix(checkout))
+    }
+
     func testOldReconciliationFailureCannotPoisonNewSuccessfulAttempt() async throws {
         let (root, script) = try recoveryFixture(), gate = ReconciliationRetryGate()
         let service = ShaderRequestService(catalog: DirectoryCatalog(directory: root.appendingPathComponent("catalog")), directory: root,

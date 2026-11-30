@@ -15,6 +15,7 @@ import socket
 from unittest.mock import patch
 from pathlib import Path
 import select
+import shlex
 import signal
 import shutil
 import struct
@@ -993,16 +994,14 @@ else:
         self.assert_manifestless_late_publication_retained(parked=False, blocked_path='shaders/beta/body.metal')
 
     def configure_manifestless_filters(self, *, converted_source=False):
-        clean = self.base/'clean-filter'
-        clean.write_text('#!' + sys.executable + '\nimport sys\n'
-                         'print(sys.stdin.read().strip().replace("expanded", "pointer"))\n')
-        smudge = self.base/'smudge-filter'
-        smudge.write_text('#!' + sys.executable + '\nimport sys\n'
-                           'sys.stdout.write(sys.stdin.read().replace("pointer", "expanded"))\n')
-        for script in (clean, smudge):
-            script.chmod(0o755)
-        self.git(self.root, 'config', 'filter.fixture.clean', clean)
-        self.git(self.root, 'config', 'filter.fixture.smudge', smudge)
+        clean = self.base/'clean filter.py'
+        clean.write_text('import sys\nprint(sys.stdin.read().strip().replace("expanded", "pointer"))\n')
+        smudge = self.base/'smudge filter.py'
+        smudge.write_text('import sys\nsys.stdout.write(sys.stdin.read().replace("pointer", "expanded"))\n')
+        for direction, script in (('clean', clean), ('smudge', smudge)):
+            command = shlex.join([sys.executable, str(script)])
+            self.git(self.root, 'config', f'filter.fixture.{direction}', command)
+        self.git(self.root, 'config', 'filter.fixture.required', 'true')
         attrs = 'notes.txt text eol=crlf\nfiltered.txt filter=fixture\n'
         names = ['notes.txt', 'filtered.txt']
         if converted_source:
