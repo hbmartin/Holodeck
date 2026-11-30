@@ -130,6 +130,20 @@ nonisolated struct RequestWorkerOperation: Codable, Sendable {
         do { return try configurationBytes(in: directory).map { operationID(try configurationObject($0)) } ?? nil }
         catch { throw RequestWorkerEvidenceError(cause: "Worker operation identity is unreadable: " + error.localizedDescription) }
     }
+    static func validateDiscardBinding(in directory: URL, configuration: ShaderRequestConfiguration) throws {
+        let bytes = try configurationBytes(in: directory)
+        let expected = try bytes.map { operationID(try configurationObject($0)) } ?? nil
+        guard let saved = try read(in: directory) else {
+            guard expected == nil else { throw RequestWorkerOwnershipError() }
+            return
+        }
+        guard saved.target == nil || saved.target == Target(configuration) else { throw RequestWorkerOwnershipError() }
+        if let binding = saved.binding {
+            guard bytes == binding.previous || bytes == binding.replacement else { throw RequestWorkerOwnershipError() }
+        } else if expected != saved.id && (expected != nil || saved.formatVersion != 1) {
+            throw RequestWorkerOwnershipError()
+        }
+    }
     /// Call only after process reconciliation, while holding checkout execution ownership.
     private mutating func finishBinding(in directory: URL, writer: Writer) throws {
         guard let binding else { return }
