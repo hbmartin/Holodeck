@@ -41,12 +41,16 @@ nonisolated public struct UITestConfiguration: Sendable {
     }
     public func makeCatalogService() -> CatalogService {
         if contains("--ui-test-cleanup-storage-suite") { return .offline() }
-        #if DEBUG
+        if contains("--ui-test-shader-requests"), !contains("--ui-test-empty-cache"), let catalog {
+            let fixture = CatalogDownloadFixture(snapshot: catalog.snapshot, failFirst: false)
+            return CatalogService(initialCatalog: catalog,
+                                  source: CatalogSource(kind: .standard) { url, _ in try await fixture.get(url) },
+                                  storage: .disabled, usesLocalNetwork: true)
+        }
         if contains("--ui-test-shader-requests") || contains("--ui-test-pending-pairing") {
             return CatalogService(initialCatalog: contains("--ui-test-empty-cache") ? nil : catalog,
                                   storage: .disabled, enabled: false, usesLocalNetwork: true)
         }
-        #endif
         if contains("--ui-test-local-network"), let directory = fixtureCacheDirectory {
             return CatalogService(source: LocalCatalogClient.shared.source, storage: .disk(at: directory), usesLocalNetwork: true)
         }
@@ -159,11 +163,20 @@ private actor ShaderRequestUITestBackend {
                 var job = ShaderRequestStatus(request: request, deviceID: "fixture-TV")
                 job.stage = requiresClarification ? .awaitingClarification : .implementing
                 job.message = requiresClarification ? "Waiting for an answer" : "Implementing your request"
-                if requiresClarification { job.clarification = .init(question: "Edit this shader or create a new shader?", options: ["Edit this shader", "Create a new shader"]) }
+                if requiresClarification {
+                    job.clarification = .init(question: "Edit this shader or create a new shader?", options: ["Edit this shader", "Create a new shader"])
+                    job.sequence += 1
+                }
                 jobs[job.id] = job
             }
             if packet.message.operation == "requestAnswer", let id = control.requestID {
+                guard let job = jobs[id], job.stage == .awaitingClarification,
+                      control.clarificationSequence == job.sequence else {
+                    message.error = "requestError"; message.requestMessage = "This clarification has changed."
+                    return LocalPacket(message: message)
+                }
                 jobs[id]?.stage = .awaitingActivation; jobs[id]?.clarification = nil; jobs[id]?.sequence += 1
+                jobs[id]?.message = "Waiting for the TV to play the result"
             }
             for id in jobs.keys {
                 if jobs[id]?.stage == .implementing, Date().timeIntervalSince(jobs[id]!.createdAt) > 10 { jobs[id]?.stage = .awaitingActivation; jobs[id]?.sequence += 1 }

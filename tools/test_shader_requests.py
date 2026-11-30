@@ -556,13 +556,14 @@ if check:
         previous = '00000000-0000-0000-0000-000000000011'
         worker_module.write(self.job/'checkpoint.json', {'threadID': previous})
         self.codex.write_text(CODEX.replace("schema_path=Path", """if 'resume' in args and args[args.index('resume') + 1].endswith('011'):
-    Path(value('--output-schema')).with_name('missing-session').write_text('found once')
+    with Path(value('--output-schema')).with_name('missing-session').open('a') as log:
+        print(args[args.index('resume') + 1], file=log)
     print('No session found for ' + args[args.index('resume') + 1], file=sys.stderr)
     raise SystemExit(1)
 schema_path=Path"""))
         code, events = self.run_worker()
         self.assertEqual(code, 0, events)
-        self.assertTrue((self.job/'missing-session').exists())
+        self.assertEqual((self.job/'missing-session').read_text().splitlines(), [previous])
         implementation = [call for call in self.invocations() if 'workspace-write' in call['args']]
         self.assertEqual(len(implementation), 1)
         self.assertNotIn('resume', implementation[0]['args'])
@@ -743,7 +744,35 @@ else:
         self.assertEqual(code, 0, events)
         self.assertEqual(self.git(self.root, 'show', 'origin/main:shaders/alpha/body.metal'), 'EDIT\n')
 
+    def test_codex_exit_and_checkpoint_failure_both_reach_the_host(self):
+        worker = worker_module.Worker(self.config, self.job)
+        run_git = worker.git
+        edit = self.root/'shaders/alpha/body.metal'
+
+        def codex(*args, **kwargs):
+            edit.write_bytes(b'LIVE EDIT\n')
+            raise worker_module.OperationalError('Original Codex diagnostic')
+
+        def git(*args, **kwargs):
+            if args[:2] == ('diff', '--binary'):
+                raise worker_module.OperationalError('Git diff diagnostic')
+            return run_git(*args, **kwargs)
+
+        with patch.object(worker, 'codex', side_effect=codex), patch.object(worker, 'git', side_effect=git):
+            failure = self.worker_failure(worker)
+        self.assertTrue(failure['recoveryRequired'])
+        self.assertIn('Original Codex diagnostic', failure['message'])
+        self.assertIn('Git diff diagnostic', failure['message'])
+        self.assertEqual(edit.read_bytes(), b'LIVE EDIT\n')
+        self.assertTrue(worker.owner.exists())
+
     def test_malformed_upstream_metadata_preserves_checkpoint(self):
+        self.assert_upstream_metadata_preserves_checkpoint(b'{"id":"beta"}', 'invalid or missing shared')
+
+    def test_nested_upstream_metadata_preserves_checkpoint(self):
+        self.assert_upstream_metadata_preserves_checkpoint(b'[' * 2000 + b'0' + b']' * 2000, 'nested JSON', nested=True)
+
+    def assert_upstream_metadata_preserves_checkpoint(self, invalid, diagnostic, *, nested=False):
         upstream = self.base/'upstream'
         self.git(self.base, 'clone', '-b', 'main', self.remote, upstream)
         self.git(upstream, 'config', 'user.name', 'Fixture')
@@ -752,21 +781,58 @@ else:
 
         def codex(*args, **kwargs):
             (self.root/'shaders/alpha/body.metal').write_bytes(b'EDIT\n')
-            (upstream/'shaders/beta/metadata.json').write_text('{"id":"beta"}')
+            (upstream/'shaders/beta/metadata.json').write_bytes(invalid)
             self.git(upstream, 'commit', '-am', 'Malformed upstream metadata')
             self.git(upstream, 'push', 'origin', 'main')
             return []
 
-        with patch.object(worker, 'codex', side_effect=codex):
+        decoding = self.decoder_with_recursion(invalid) if nested else contextlib.nullcontext()
+        with patch.object(worker, 'codex', side_effect=codex), decoding:
             failure = self.worker_failure(worker)
         self.assertTrue(failure['recoveryRequired'])
-        self.assertIn('shaders/beta/metadata.json: invalid or missing shared', failure['message'])
+        self.assertIn('shaders/beta/metadata.json: ' + diagnostic, failure['message'])
         self.assertIn(b'+EDIT', worker.read_candidate_checkpoint()[0])
         self.git(upstream, 'revert', '--no-edit', 'HEAD')
         self.git(upstream, 'push', 'origin', 'main')
         code, events = self.run_worker()
         self.assertEqual(code, 0, events)
         self.assertEqual(self.git(self.root, 'show', 'origin/main:shaders/alpha/body.metal'), 'EDIT\n')
+
+    @staticmethod
+    def decoder_with_recursion(value):
+        decode = json.loads
+
+        def loads(data, *args, **kwargs):
+            if data == value:
+                raise RecursionError('nested JSON')
+            return decode(data, *args, **kwargs)
+
+        return patch.object(json, 'loads', side_effect=loads)
+
+    def test_nested_clarification_history_preserves_restored_candidate(self):
+        self.assert_nested_journal_preserves_candidate('answer.json', park=True, diagnostic='clarification history')
+
+    def test_nested_reply_journal_preserves_owned_candidate(self):
+        self.assert_nested_journal_preserves_candidate(worker_module.REPLY_STATE, park=False,
+                                                       diagnostic=worker_module.REPLY_STATE)
+
+    def assert_nested_journal_preserves_candidate(self, name, *, park, diagnostic):
+        worker = self.ignored_worker()
+        edit = self.root/'shaders/alpha/body.metal'
+        edit.write_bytes(b'LIVE EDIT\n')
+        worker.save_patch()
+        if park:
+            worker.park_checkpoint()
+        nested = b'[' * 2000 + b'0' + b']' * 2000
+        (self.job/name).write_bytes(nested)
+        with self.decoder_with_recursion(nested):
+            failure = self.worker_failure(worker)
+        self.assertTrue(failure['recoveryRequired'])
+        self.assertIn(diagnostic, failure['message'])
+        self.assertIn('nested JSON', failure['message'])
+        self.assertIn(b'+LIVE EDIT', worker.read_candidate_checkpoint()[0])
+        self.assertEqual(edit.read_bytes(), b'LIVE EDIT\n')
+        self.assertTrue(worker.owner.exists())
 
     def test_confirmation_fetch_replays_a_successful_push(self):
         self.assert_recovers_confirmation_failure(push_rejected=False)
@@ -825,6 +891,17 @@ else:
         self.assertTrue(failure['recoveryRequired'])
         self.assertTrue(worker.owner.exists())
         self.assertIn('protected branch', worker.checkpoint['retainedFailure']['diagnostic'])
+        restarted = worker_module.Worker(self.config, self.job)
+        saved = (self.job/'checkpoint.json').read_bytes()
+        candidate = restarted.read_candidate_checkpoint()
+        with patch.object(restarted, 'confirm_publication',
+                          side_effect=worker_module.CleanupError('Cannot confirm publication')):
+            unconfirmed = self.worker_failure(restarted)
+        self.assertTrue(unconfirmed['recoveryRequired'])
+        self.assertIn('Cannot confirm publication', unconfirmed['message'])
+        self.assertEqual((self.job/'checkpoint.json').read_bytes(), saved)
+        self.assertEqual(restarted.read_candidate_checkpoint(), candidate)
+        self.assertTrue(restarted.owner.exists())
         code, events = self.run_worker()
         self.assertEqual(code, 1, events)
         self.assertEqual(events[-1]['failureKind'], 'requestFailedWithFilesRetained')
@@ -839,6 +916,51 @@ else:
         self.save_request()
         code, events = self.run_worker()
         self.assertEqual(code, 0, events)
+
+    def test_late_publication_is_adopted_before_parking(self):
+        self.assert_late_publication_adopted(parked=False)
+
+    def test_late_publication_is_adopted_after_parking_and_result_write(self):
+        self.assert_late_publication_adopted(parked=True)
+
+    def assert_late_publication_adopted(self, *, parked):
+        worker = self.ignored_worker()
+        (self.root/'shaders/alpha/body.metal').write_bytes(b'VERIFIED\n')
+        worker.save_patch()
+        manifest = worker.candidate_manifest()
+        self.git(self.root, 'commit', '-am', 'Verified candidate')
+        sha = self.git(self.root, 'rev-parse', 'HEAD').strip()
+        outcome = dict(outputKind='edited', shaderID='alpha', changed=True, summary='Verified', approximations=[])
+        worker.save(attemptID='initial', outcome=outcome, commitSHA=sha, commitManifest=manifest,
+                    retainedFailure=dict(attemptID='initial', diagnostic='Earlier push did not publish', unpublishedSHA=sha))
+        if parked:
+            with self.assertRaises(worker_module.RetainedRequestFailure):
+                worker.finish_retained_failure(worker.checkpoint['retainedFailure'])
+            self.assertIsNone(worker.checkpoint['commitSHA'])
+        self.git(self.root, 'push', 'origin', sha + ':main')
+
+        restarted = worker_module.Worker(self.config, self.job)
+        if parked:
+            # The result can become durable before the failure intent is cleared.
+            with patch.object(restarted, 'retire_published_candidate', side_effect=OSError('Interrupted retirement')), \
+                    patch.object(restarted, 'prepare_publication'):
+                failure = self.worker_failure(restarted)
+            self.assertTrue(failure['recoveryRequired'])
+            self.assertEqual(restarted.previous_publication()['commitSHA'], sha)
+
+        wrapper = self.base/'forbid-replay-push'
+        wrapper.write_text(f"#!{sys.executable}\nimport os, sys\n"
+                           f"assert 'push' not in sys.argv\nos.execv({self.config['git']!r}, sys.argv)\n")
+        wrapper.chmod(0o755)
+        self.config['git'] = str(wrapper)
+        worker_module.write(self.config_path, self.config)
+        code, events = self.run_worker()
+        self.assertEqual(code, 0, events)
+        self.assertEqual(self.result(events)['commitSHA'], sha)
+        self.assertFalse((self.job/'invocations.jsonl').exists())
+        self.assertIsNone(json.loads((self.job/'checkpoint.json').read_bytes())['retainedFailure'])
+        self.assertFalse(restarted.owner.exists())
+        self.assertEqual(self.git(self.root, 'show', 'origin/main:shaders/alpha/body.metal'), 'VERIFIED\n')
 
     def test_completed_publication_sha_does_not_force_recovery_on_redelivery(self):
         code, events = self.run_worker()
@@ -899,6 +1021,34 @@ else:
 
     def test_parked_legacy_additions_recover_provenance_before_rebase(self):
         self.assert_new_candidate_collision_protected([], staged=True, legacy=True)
+
+    def test_identical_legacy_body_only_addition_retains_its_bytes(self):
+        worker = self.ignored_worker()
+        shader = self.root/'shaders/gamma'
+        shader.mkdir()
+        name = 'shaders/gamma/body.metal'
+        (self.root/name).write_bytes(b'GAMMA\n')
+        worker.save_patch()
+        snapshot = worker.candidate_checkpoint_record()
+        snapshot.pop('base')
+        snapshot.pop('newShaderIDs')
+        worker.write_candidate_checkpoint(snapshot)
+
+        (shader/'metadata.json').write_text('{"id":"gamma"}')
+        self.git(self.root, 'add', 'shaders/gamma')
+        self.git(self.root, 'commit', '-m', 'Upstream now owns gamma')
+        worker.save(base=self.git(self.root, 'rev-parse', 'HEAD').strip())
+        worker.capture_legacy_candidate_ids()
+        self.assertTrue(worker.restore_patch())
+        conflicts = worker.restore_conflicts(None)
+        conflict = conflicts['shaders/gamma/metadata.json']
+        self.assertEqual(conflict['retainedShaderID'], 'gamma')
+        evidence = json.loads(Path(conflict['evidenceFile']).read_bytes())
+        self.assertEqual(base64.b64decode(evidence['untracked'][name]['data']), b'GAMMA\n')
+        reply = dict(outputKind='edited', resolvedRestoreConflicts=list(conflicts))
+        with self.assertRaisesRegex(worker_module.CandidateError, 'Preserve the upstream shader'):
+            worker.accept_restore_resolution({**reply, 'shaderID': 'gamma'}, conflicts)
+        worker.accept_restore_resolution({**reply, 'shaderID': 'alpha'}, conflicts)
 
     def test_advanced_legacy_base_recovers_additions_and_outcome_for_other_conflicts(self):
         worker = self.ignored_worker()
@@ -1411,7 +1561,8 @@ Path(sys.argv[3]).write_bytes"""
         self.assertEqual([check['phase'] for check in self.check_trace()[-8:]], ['compile', 'gpu'] + ['render'] * 6)
 
     def test_invalid_visual_evidence_digest_is_operational_without_a_shader_repair(self):
-        self.codex.write_text(CODEX.replace("schema['properties']['evidenceDigest']['enum'][0]", "'wrong digest'"))
+        self.codex.write_text(CODEX.replace("schema['properties']['evidenceDigest']['enum'][0]",
+            "'wrong digest ' + str(len((directory/'invocations.jsonl').read_text().splitlines()) - 1)"))
 
         code, events = self.run_worker()
 
@@ -1422,6 +1573,49 @@ Path(sys.argv[3]).write_bytes"""
         self.assertEqual(sum('read-only' in call['args'] for call in self.invocations()), 2)
         self.assertIn(b'+EDIT', worker_module.Worker(self.config, self.job).read_candidate_checkpoint()[0])
         self.assertEqual(self.git(self.root, 'rev-parse', 'origin/main').strip(), self.base_sha)
+        archive = sorted((self.job/'evidence'/'attempt-1'/'alpha').glob('rejected-verdict-*.json'))
+        self.assertEqual(len(archive), 2)
+        rejected = [json.loads(path.read_bytes()) for path in archive]
+        self.assertTrue(all(not item['truncated'] for item in rejected))
+        self.assertEqual([json.loads(base64.b64decode(item['replyBase64']))['evidenceDigest'] for item in rejected],
+                         ['wrong digest 1', 'wrong digest 2'])
+        self.assertFalse((archive[0].parent/'verdict.json').exists())
+
+    def test_identical_shader_evidence_gets_independent_review_retries(self):
+        worker = self.ignored_worker()
+        (self.job/'captured.png').write_bytes(b'capture')
+        worker.save(attemptID='initial')
+        frame = self.base/'frame.png'
+        calls = []
+        outcome = {'shaderID': 'alpha'}
+        evidence = self.job/'evidence'/'attempt-1'
+        sources = {'before': 'same before', 'after': 'same after'}
+
+        def review(prompt, schema, label, images):
+            stamp = schema['properties']['evidenceDigest']['enum'][0]
+            initial = not any(prior_label == label for prior_label, _ in calls)
+            calls.append((label, stamp))
+            raw = json.dumps(dict(passed=True, reason='fixture', evidenceDigest='wrong' if initial else stamp))
+            (self.job/(label + '-reply.json')).write_text(raw)
+            return json.loads(raw)
+
+        with patch.object(worker, 'codex_candidate_turn', side_effect=review), \
+                patch.object(worker, 'render_sample', return_value=frame), contextlib.redirect_stdout(io.StringIO()):
+            for shader_id in ('alpha', 'beta'):
+                worker.review_shader(shader_id, sources, outcome, evidence, {}, 'same tool')
+        self.assertEqual([label for label, _ in calls], ['review-alpha', 'review-alpha', 'review-beta', 'review-beta'])
+        self.assertNotEqual(calls[0][1], calls[2][1])
+        for shader_id in ('alpha', 'beta'):
+            self.assertTrue((evidence/shader_id/'verdict.json').exists())
+            self.assertTrue((evidence/shader_id/'rejected-verdict-1.json').exists())
+
+    def test_rejected_review_archive_is_bounded_and_marks_truncation(self):
+        worker = worker_module.Worker(self.config, self.job)
+        (self.job/'review-alpha-reply.json').write_bytes(b'x' * worker_module.REVIEW_REPLY_ARCHIVE_BYTES)
+        worker.archive_rejected_review('review-alpha', self.job, 1)
+        archive = (self.job/'rejected-verdict-1.json').read_bytes()
+        self.assertLessEqual(len(archive), worker_module.REVIEW_REPLY_ARCHIVE_BYTES)
+        self.assertTrue(json.loads(archive)['truncated'])
 
     def test_invalid_reviewer_verdict_resumes_with_one_read_only_attempt(self):
         self.codex.write_text(CODEX.replace("'passed':not fail_once", "'passed':'yes'"))

@@ -160,11 +160,13 @@ nonisolated public struct ShaderRequestControl: Codable, Sendable {
     public var request: ShaderRequest?
     public var requestID: UUID?
     public var answer: String?
+    public var clarificationSequence: UInt64?
     public var sourceHash: String?
     public var diagnostic: String?
     public init(request: ShaderRequest? = nil, requestID: UUID? = nil, answer: String? = nil,
-                sourceHash: String? = nil, diagnostic: String? = nil) {
+                clarificationSequence: UInt64? = nil, sourceHash: String? = nil, diagnostic: String? = nil) {
         self.request = request; self.requestID = requestID; self.answer = answer
+        self.clarificationSequence = clarificationSequence
         self.sourceHash = sourceHash; self.diagnostic = diagnostic
     }
 }

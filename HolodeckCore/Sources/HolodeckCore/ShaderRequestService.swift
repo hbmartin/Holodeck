@@ -587,6 +587,7 @@ public actor ShaderRequestService {
         invalidateMaintenanceProposal(key)
     }
     private var reconciliationKickID: UUID?
+    private var revokedCleanupReconciliationPending = false
     private var reconciliationFailure: String?
     private var reconciliationJournal: URL?
     private var reconciliationConfiguration: ShaderRequestConfiguration?
@@ -1578,6 +1579,20 @@ public actor ShaderRequestService {
             reconciliationConfiguration = entry.configuration
         } else { reconciliationFailure = nil; reconciliationJournal = nil; reconciliationConfiguration = nil }
     }
+    @discardableResult private func reclassifyRevokedReplyPauses() -> Bool {
+        var changed = false
+        for (key, entry) in recovery.entries where entry.disposition == .resume &&
+            entry.configurationRepair == nil && entry.maintenanceRepair == nil && entry.preferencesRollback == nil {
+            guard let id = entry.requestID, let record = records[id], record.revoked,
+                  record.cleanupPending == true, record.detached != true else { continue }
+            recovery.entries[key]?.disposition = .cleanup
+            recovery.entries[key]?.cleanupAfterRevocation = true
+            invalidateJournal(key)
+            changed = true
+        }
+        if changed { revokedCleanupReconciliationPending = true }
+        return changed
+    }
     private var recoveryBlocker: String? { checkoutRecoveryBlocker(includeRevokedCleanup: true) }
     private var requestAcceptanceBlocker: String? { checkoutRecoveryBlocker(includeRevokedCleanup: false) }
     private func checkoutRecoveryBlocker(includeRevokedCleanup: Bool) -> String? {
@@ -1719,6 +1734,7 @@ public actor ShaderRequestService {
             throw RequestWorkerEvidenceError(cause: "A saved cleanup configuration repair must be completed with Retry Recovery: " + entry.journal)
         }
         if reconciliationTask == nil {
+            revokedCleanupReconciliationPending = false
             let all = records.values.map { ($0.status.id, $0.configuration, folder($0.status.id), $0.detached == true) }
             let known = all.filter { !$0.3 }
             let retained = recovery.entries
@@ -1743,6 +1759,23 @@ public actor ShaderRequestService {
                         let target = all.first { RequestPaths.canonical($0.2) == key }?.1 ?? retained[key]?.configuration
                             ?? (try? Self.savedConfiguration(in: folder))
                         throw ReconciliationError(journal: folder, configuration: target, underlying: error)
+                    }
+                }
+                for entry in retained.values where entry.cleanupAfterRevocation == true && entry.disposition == .cleanup {
+                    let job = URL(fileURLWithPath: entry.journal)
+                    do {
+                        let expected = try RequestWorkerOperation.expectedID(in: job)
+                        guard let id = entry.requestID, let target = entry.configuration,
+                              let record = known.first(where: { $0.0 == id && RequestPaths.canonical($0.2) == entry.journal }),
+                              Self.samePublicationCheckout(record.1, target),
+                              let saved = try RequestWorkerOperation.read(in: job),
+                              saved.target == nil || saved.target == RequestWorkerOperation.Target(target),
+                              saved.binding != nil || expected == saved.id || (expected == nil && saved.formatVersion == 1),
+                              let configuration = try Self.savedConfiguration(in: job),
+                              Self.samePublicationCheckout(configuration, target) else { throw RequestWorkerOwnershipError() }
+                        try Self.validateRecoveryCheckout(target, id: id, job: job)
+                    } catch {
+                        throw ReconciliationError(journal: job, configuration: entry.configuration, underlying: error)
                     }
                 }
                 var result = ReconciliationResult(owner: nil, acknowledgements: [])
@@ -1776,6 +1809,12 @@ public actor ShaderRequestService {
             })
         }
         guard let attempt = reconciliationTask else { return }
+        defer {
+            if revokedCleanupReconciliationPending, reconciliationTask?.id == attempt.id, reconciliationEpoch != attempt.epoch {
+                reconciliationTask = nil
+                scheduleWakeup()
+            }
+        }
         do {
             let result = try await attempt.task.value
             try await waitForStorageChange(cancellable: false)
@@ -1796,7 +1835,7 @@ public actor ShaderRequestService {
                 }
             }
             // Finalization is idempotent; entries remain durable until record/ack writes finish.
-            var retainedPauses = paused
+            var retainedPauses = paused.filter { recovery.entries[$0]?.disposition == .resume }
             var unreadable = journalFailures
             for entry in recovery.entries.values where entry.disposition == .resume
                 && unreadable[entry.journal] == nil && !retainedPauses.contains(entry.journal) && !resumedReplyPauses.contains(entry.journal) {
@@ -1976,6 +2015,10 @@ public actor ShaderRequestService {
         if let validationBlocker { persistenceRevision = max(persistenceRevision, validationBlocker.revision) }
         normalizeAcceptedMetadata(active: accepted.active, operations: accepted.operations, replyPauses: accepted.replyPauses,
                                   launchEvidence: accepted.launchEvidence, paths: accepted.paths, preserving: changed)
+        reclassifyRevokedReplyPauses()
+        if recovery.entries.values.contains(where: { $0.cleanupAfterRevocation == true && $0.disposition == .cleanup }) {
+            revokedCleanupReconciliationPending = true
+        }
         for (id, message) in accepted.replyPauses where !changed.contains(id) {
             guard let record = records[id], record.detached != true, !record.revoked, record.cleanupPending != true,
                   !record.status.stage.terminal, record.deletionPending != true else { continue }
@@ -2432,6 +2475,7 @@ public actor ShaderRequestService {
         // Invalidate the previous observer before storage recovery's first await;
         // its late result must not publish a new failure into the restored state.
         try await drainReconciliation(lease: lease); try await resetPersistenceFailure()
+        reclassifyRevokedReplyPauses()
         for id in records.keys.sorted(by: { $0.uuidString < $1.uuidString }) where records[id]?.deletionPending == true { await finishDeletion(id) }
         var failures: [String] = [], paused: Set<String> = [], resumed: Set<String> = []
         var unreadable: [String: String] = [:]
@@ -2444,6 +2488,9 @@ public actor ShaderRequestService {
                     // Exact-entry finalization archives unverifiable markers after settlement.
                 }
                 try checkMaintenance(lease)
+                // Revocation may have committed while process settlement was suspended.
+                guard let entry = recovery.entries[key] else { continue }
+                if entry.cleanupAfterRevocation == true && entry.disposition == .cleanup { continue }
                 if let repair = entry.maintenanceRepair {
                     try await completeMaintenanceRepair(key, repair: repair, lease: lease)
                 } else if let repair = entry.configurationRepair {
@@ -3340,7 +3387,8 @@ public actor ShaderRequestService {
             Self.markRevoked(&record, active: activeID == id)
             if record != previous { records[id] = record; changed = true }
         }
-        if changed {
+        let recoveryChanged = reclassifyRevokedReplyPauses()
+        if changed || recoveryChanged {
             let files = metadataFiles(rows: records, acknowledgements: detachedOwners, store: recovery)
             try await commitFiles(files, operation: "revoke requests from TV " + deviceID, metadataPermit: permit)
         } else if let persistenceFailure {
@@ -3408,7 +3456,7 @@ public actor ShaderRequestService {
                 if let blocker = revocationBlocker(for: deviceID) { throw ShaderRequestError.unavailable(blocker) }
                 guard let id = payload.requestID, let record = records[id], record.deletionPending != true,
                       record.status.deviceID == deviceID, !record.revoked else { throw ShaderRequestError.notFound }
-                _ = try Self.clarificationAnswer(payload.answer, for: record)
+                _ = try Self.clarificationAnswer(payload, for: record)
             }
             let unchanged: Bool
             if operation != "requestAnswer", canInspect {
@@ -3433,10 +3481,16 @@ public actor ShaderRequestService {
         record.status.stage = stage; record.status.message = message
         record.status.updatedAt = Date(); record.status.sequence &+= 1
     }
-    private static func clarificationAnswer(_ candidate: String?, for record: Record) throws -> String {
-        guard record.status.stage == .awaitingClarification, let answer = candidate,
+    private static func clarificationAnswer(_ payload: ShaderRequestControl, for record: Record) throws -> String {
+        guard record.status.stage == .awaitingClarification, let answer = payload.answer,
               !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               answer.utf8.count <= ClarificationHistory.answerLimit else { throw ShaderRequestError.invalidRequest }
+        guard let sequence = payload.clarificationSequence else {
+            throw ShaderRequestError.unavailable("Update Holodeck on this TV to answer the clarification.")
+        }
+        guard sequence == record.status.sequence else {
+            throw ShaderRequestError.unavailable("This clarification has changed. Answer the latest question on this TV.")
+        }
         return answer
     }
 
@@ -3470,7 +3524,7 @@ public actor ShaderRequestService {
                 Self.setStatus(&record, stage: .queued, message: "Refreshing latest committed result for this TV")
             }
         } else if operation == "requestAnswer" {
-            let answer = try Self.clarificationAnswer(payload.answer, for: record)
+            let answer = try Self.clarificationAnswer(payload, for: record)
             let url = folder(id).appendingPathComponent("answer.json")
             do {
                 var history = try ClarificationHistory.read(at: url)
@@ -3484,8 +3538,9 @@ public actor ShaderRequestService {
             record.status.clarification = nil
         } else if record.status.stage == .awaitingActivation {
             if let diagnostic = payload.diagnostic {
-                guard diagnostic.utf8.count <= 16_384 else { throw ShaderRequestError.invalidRequest }
-                files.append(.init(url: folder(id).appendingPathComponent("repair.json"), value: ["attemptID": UUID().uuidString, "shaderID": record.status.result?.shaderID ?? "", "diagnostic": diagnostic]))
+                guard diagnostic.utf8.count <= RequestActivationRepair.diagnosticByteLimit else { throw ShaderRequestError.invalidRequest }
+                let repair = RequestActivationRepair(shaderID: record.status.result?.shaderID ?? "", diagnostic: diagnostic)
+                files.append(.init(url: folder(id).appendingPathComponent(RequestActivationRepair.filename), encode: repair.encoded))
                 Self.setStatus(&record, stage: .repairing, message: "Repairing the TV activation error")
             } else {
                 guard (record.status.request.purpose == .performance && payload.sourceHash == nil) ||
@@ -3527,8 +3582,10 @@ public actor ShaderRequestService {
         if let persistenceFailure { failPendingPublicationForRecovery(persistenceFailure); return }
         if let authorityRecoveryFailure { failPendingPublicationForRecovery(authorityRecoveryFailure); return }
         guard !maintenanceBusy, activeID == nil, workerTask == nil else { return }
-        if let reconciliationFailure { failPendingPublicationForRecovery(reconciliationFailure); return }
-        if let entry = blockingRecoveryEntry { failPendingPublicationForRecovery(entry.message); return }
+        if !revokedCleanupReconciliationPending || reconciled {
+            if let reconciliationFailure { failPendingPublicationForRecovery(reconciliationFailure); return }
+            if let entry = blockingRecoveryEntry { failPendingPublicationForRecovery(entry.message); return }
+        }
         guard loaded, initialized, !suspended else { return }
         if storageCommit != nil || pendingCommits != 0 || !pendingRetirements.isEmpty || retirementTask != nil { schedulingDeferred = true; return }
         if !reconciled {
@@ -3776,9 +3833,12 @@ public actor ShaderRequestService {
                         return
                     }
                     guard let output = publication.catalog.shaders.first(where: { $0.id == result.shaderID }) else {
-                        try await writeFile(to: job.appendingPathComponent("repair.json")) { service in
+                        try await writeFile(to: job.appendingPathComponent(RequestActivationRepair.filename)) { service in
                             try service.checkExecution(operation)
-                            return try JSONEncoder().encode(["attemptID": UUID().uuidString, "shaderID": result.shaderID, "diagnostic": "The committed output was removed before TV delivery. Recreate it under a fresh unused ID."]) }
+                            let repair = RequestActivationRepair(shaderID: result.shaderID,
+                                diagnostic: "The committed output was removed before TV delivery. Recreate it under a fresh unused ID.")
+                            return try repair.encoded()
+                        }
                         try await update(id, stage: .repairing, message: "Recreating the output removed before delivery")
                         return
                     }

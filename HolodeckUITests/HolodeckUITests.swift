@@ -97,9 +97,16 @@ final class HolodeckUITests: XCTestCase {
         submitShaderRequest(in: app)
         let clarification = app.alerts["One detail needed"]
         XCTAssertTrue(clarification.waitForExistence(timeout: 15), app.debugDescription)
-        let suggested = app.buttons["Edit this shader"].firstMatch
-        if !suggested.hasFocus { remote.press(.down) }
-        waitForFocus(suggested); remote.press(.select)
+        let focusedSuggestion = clarification.buttons.matching(
+            NSPredicate(format: "label == %@ AND hasFocus == YES", "Edit this shader")).firstMatch
+        let answerField = clarification.textFields.firstMatch
+        let initialFocus = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            answerField.hasFocus || focusedSuggestion.exists
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [initialFocus], timeout: 5), .completed, clarification.debugDescription)
+        if !focusedSuggestion.exists { remote.press(.down) }
+        XCTAssertTrue(focusedSuggestion.waitForExistence(timeout: 5), clarification.debugDescription)
+        remote.press(.select)
         let completion = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Already matches:")).firstMatch
         XCTAssertTrue(completion.waitForExistence(timeout: 30), app.debugDescription)
         openPicker(in: app)
