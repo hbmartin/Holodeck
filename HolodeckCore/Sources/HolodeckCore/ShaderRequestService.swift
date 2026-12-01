@@ -615,6 +615,10 @@ public actor ShaderRequestService {
         let journal: URL; let configuration: ShaderRequestConfiguration?; let underlying: Error
         var errorDescription: String? { underlying.localizedDescription }
     }
+    private struct SavedRepairRequiresRetry: LocalizedError {
+        let journal: String
+        var errorDescription: String? { "A saved cleanup configuration repair must be completed with Retry Recovery: " + journal }
+    }
     private static let persistenceStatusID = UUID(uuidString: "00000000-0000-0000-0000-000000000002")!
     private static let reconciliationStatusID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
     private var latestPublication: ShaderRequestPublicationStatus?
@@ -1699,6 +1703,10 @@ public actor ShaderRequestService {
         for waiter in request.waiters { waiter.continuation.resume(throwing: failure) }
         return true
     }
+    nonisolated static func reconciliationAdmissionFailure(_ metadataFailure: String, checkoutFailure: String?) -> String {
+        guard let checkoutFailure, checkoutFailure != metadataFailure else { return metadataFailure }
+        return metadataFailure + " Checkout recovery also needs attention. " + checkoutFailure
+    }
     private func cancelPublicationRequests() {
         retryPublicationForce = nil
         for waiter in pendingPublication?.waiters ?? [] { waiter.continuation.resume(throwing: CancellationError()) }
@@ -1845,6 +1853,10 @@ public actor ShaderRequestService {
         } catch {
             guard isCurrentReconciliation(id, epoch: epoch) else { return .superseded }
             superseded = false
+            if let blocker = error as? SavedRepairRequiresRetry {
+                failPendingPublicationForRecovery(blocker.localizedDescription)
+                throw blocker
+            }
             if let detail = error as? ReconciliationError {
                 await holdForRecovery(journal: detail.journal, configuration: detail.configuration, error: detail.underlying)
             } else {
@@ -1905,24 +1917,41 @@ public actor ShaderRequestService {
         }
         try await persist()
         guard isCurrentReconciliation(id, epoch: epoch), scheduledReconciliationMatches(entries) else { return false }
-        for entry in targets { recovery.entries[entry.journal] = nil }
-        do { try await persist() }
-        catch {
-            for entry in targets where recovery.entries[entry.journal] == nil { recovery.entries[entry.journal] = entry }
-            throw error
-        }
+        try await persistRemovingRecoveryEntries(targets)
         return isCurrentReconciliation(id, epoch: epoch)
     }
 
+    private func persistRemovingRecoveryEntries(_ entries: [RequestRecoveryStore.Entry]) async throws {
+        var removed: [String: RequestRecoveryStore.Entry] = [:]
+        for entry in entries {
+            if let current = recovery.entries[entry.journal], current.id == entry.id { removed[entry.journal] = current }
+        }
+        let admissions = revokedCleanupAdmissions.filter { removed[$0.key] != nil }
+        for key in removed.keys { recovery.entries[key] = nil }
+        do { try await persist() }
+        catch {
+            for (key, entry) in removed where recovery.entries[key] == nil {
+                recovery.entries[key] = entry
+                if let admission = admissions[key] { restoreRevokedCleanupAdmissions([key: admission]) }
+            }
+            throw error
+        }
+    }
+
+    private func requireCompletedRecoveryRepairs() throws {
+        let pending = recovery.entries.values.filter { $0.configurationRepair != nil || $0.maintenanceRepair != nil }
+        if let entry = pending.min(by: { $0.journal < $1.journal }) { throw SavedRepairRequiresRetry(journal: entry.journal) }
+    }
+
     private func reconcileFull(_ policy: FullReconciliation, id: UUID, epoch: UInt64) async throws -> [String: String]? {
+        try requireCompletedRecoveryRepairs()
         let legacyDetachKeys = recovery.entries.filter { $0.value.disposition == .detach && $0.value.archiveID == nil }.map(\.key)
         for key in legacyDetachKeys { recovery.entries[key]?.archiveID = UUID() }
         // A prior failed write may have left a new archive ID only in memory.
-        if recovery.entries.values.contains(where: { $0.disposition == .detach }) { try await persistRecovery() }
-        guard isCurrentReconciliation(id, epoch: epoch) else { return nil }
-        if let entry = recovery.entries.values.first(where: { $0.configurationRepair != nil || $0.maintenanceRepair != nil }) {
-            throw ReconciliationError(journal: URL(fileURLWithPath: entry.journal), configuration: entry.configuration,
-                underlying: RequestWorkerEvidenceError(cause: "A saved cleanup configuration repair must be completed with Retry Recovery: " + entry.journal))
+        if recovery.entries.values.contains(where: { $0.disposition == .detach }) {
+            try await persistRecovery()
+            guard isCurrentReconciliation(id, epoch: epoch) else { return nil }
+            try requireCompletedRecoveryRepairs()
         }
         let all = records.values.map { ($0.status.id, $0.configuration, folder($0.status.id), $0.detached == true) }
         let known = all.filter { !$0.3 }
@@ -2010,7 +2039,6 @@ public actor ShaderRequestService {
                     retainedPauses.insert(entry.journal)
                 }
             } catch {
-                try Task.checkCancellation()
                 unreadable[entry.journal] = error.localizedDescription
             }
         }
@@ -2052,10 +2080,7 @@ public actor ShaderRequestService {
         recovery.legacyMigrationComplete = true
         try await persist()
         guard isCurrentReconciliation(id, epoch: epoch) else { return nil }
-        for entry in finalized where recovery.entries[entry.journal]?.id == entry.id {
-            recovery.entries[entry.journal] = nil
-        }
-        try await persist()
+        try await persistRemovingRecoveryEntries(finalized)
         guard isCurrentReconciliation(id, epoch: epoch) else { return nil }
         return unreadable
     }
@@ -3759,7 +3784,10 @@ public actor ShaderRequestService {
         if !reconciled {
             guard let scheduledEntries, reconciliationTask == nil else { return }
             do { try admitMetadataMutation() }
-            catch { failPendingPublicationForRecovery(error.localizedDescription); return }
+            catch {
+                failPendingPublicationForRecovery(Self.reconciliationAdmissionFailure(error.localizedDescription, checkoutFailure: reconciliationFailure))
+                return
+            }
             let scope: ReconciliationScope = scheduledEntries.isEmpty ? .full(.init()) : .revokedCleanup(scheduledEntries)
             let attempt = startReconciliation(scope)
             let id = UUID(); reconciliationKickID = id
