@@ -1968,6 +1968,52 @@ final class ShaderRequestTests: XCTestCase {
         }
     }
 
+    func testSupersededRecoveryRestoresNonDetachRowsAfterReplacement() async throws {
+        let (root, script) = try recoveryFixture()
+        let initial = try await recoveryService(root, script: script)
+        let request = ShaderRequest(prompt: "Detach a different checkout", context: try context())
+        _ = try await initial.control(operation: "requestSubmit", payload: .init(request: request), deviceID: "TV")
+        try await initial.cancelQueued(request.id)
+        let otherCheckout = ShaderRequestConfiguration(repository: root.appendingPathComponent("other-checkout").path)
+        var store = RequestRecoveryStore()
+        for name in ["setup", "publication"] {
+            let journal = RequestPaths.canonical(root.appendingPathComponent(name))
+            store.entries[journal] = .init(journal: journal, configuration: otherCheckout, disposition: .retainResult, message: "Retain \(name)")
+        }
+        let recoveryFile = root.appendingPathComponent("recovery.json")
+        try JSONEncoder().encode(store).write(to: recoveryFile)
+        let gate = HeldRecoveryWriter(empty: true, failAfterReplacement: true)
+        let service = ShaderRequestService(catalog: DirectoryCatalog(directory: root.appendingPathComponent("catalog")),
+            directory: root, workerScript: script, recoveryWriter: { try gate.write($0, $1) })
+        addTeardownBlock { gate.release(); await service.suspend() }
+        await service.suspend()
+        try await service.initialize(configuration: .init(repository: root.path, enabled: true))
+        gate.arm()
+        let retry = Task { try await service.retryReconciliation(replayTrusted: false) }
+        defer { gate.release(); retry.cancel() }
+        try await waitFor { gate.entered }
+        let replaced = try JSONDecoder().decode(RequestRecoveryStore.self, from: Data(contentsOf: recoveryFile))
+        XCTAssertTrue(replaced.entries.isEmpty)
+
+        let detach = Task { try await service.detachCheckout(.request(request.id)) }
+        defer { detach.cancel() }
+        try await waitFor { await service.recoveryStatuses().contains { $0.requestID == request.id && $0.disposition == .detach } }
+        gate.release()
+        do { try await retry.value; XCTFail("Superseded recovery succeeded") } catch {}
+        do { try await detach.value; XCTFail("Detach accepted a storage fault") }
+        catch { XCTAssertTrue(error.localizedDescription.contains("Storage recovery required")) }
+
+        let saved = try JSONDecoder().decode(RequestRecoveryStore.self, from: Data(contentsOf: recoveryFile))
+        let restarted = try await recoveryService(root, script: script)
+        addTeardownBlock { await restarted.suspend() }
+        let reloaded = await restarted.recoveryStatuses()
+        for (journal, entry) in store.entries {
+            XCTAssertEqual(saved.entries[journal]?.id, entry.id)
+            XCTAssertEqual(saved.entries[journal]?.disposition, .retainResult)
+            XCTAssertEqual(reloaded.first { $0.id == entry.id }?.disposition, .retainResult)
+        }
+    }
+
     func testDetachRetainsItsArchiveIntentsWhenRemovalWriteFails() async throws {
         for failAfterReplacement in [false, true] {
             let (root, script) = try recoveryFixture()
@@ -1978,6 +2024,12 @@ final class ShaderRequestTests: XCTestCase {
                 let journal = root.appendingPathComponent(name), key = RequestPaths.canonical(journal)
                 _ = try RequestWorkerOperation.begin(mode: mode, configuration: configuration, in: journal)
                 store.entries[key] = .init(journal: key, configuration: configuration, disposition: .retainResult, message: "Retain \(name)")
+                if failAfterReplacement {
+                    store.entries[key]?.disposition = .detach
+                    store.entries[key]?.archiveID = UUID()
+                    store.entries[key]?.primaryDiagnostic = "Detach is waiting for its final save."
+                    store.entries[key]?.appendDiagnostic("Earlier save failed")
+                }
             }
             let targets = store.entries, selected = try XCTUnwrap(targets.values.first?.id)
             let unrelatedKey = RequestPaths.canonical(root.appendingPathComponent("other-journal"))
@@ -2028,6 +2080,13 @@ final class ShaderRequestTests: XCTestCase {
                 XCTAssertEqual(restored.entries[key]?.disposition, .detach)
                 XCTAssertEqual(restored.entries[key]?.primaryDiagnostic, "Detach is waiting for its final save.")
                 XCTAssertTrue(restored.entries[key]?.message.contains("Storage recovery required") == true)
+                if failAfterReplacement {
+                    let diagnostics = try XCTUnwrap(restored.entries[key]?.secondaryDiagnostics)
+                    XCTAssertTrue(diagnostics.contains("Earlier save failed"))
+                    XCTAssertFalse(diagnostics.contains("Detach is waiting for its final save."))
+                    XCTAssertFalse(diagnostics.contains("Detachment is pending until worker processes are confirmed stopped."))
+                    XCTAssertEqual(archive, original.archiveID)
+                }
                 expectedArchives[URL(fileURLWithPath: key)] = "detached-" + archive.uuidString
             }
 
@@ -2119,6 +2178,95 @@ final class ShaderRequestTests: XCTestCase {
             let status = try await service.control(operation: "requestStatus", payload: .init(), deviceID: "TV")
             XCTAssertEqual(status.message, "Requests disabled. Select a checkout and verify setup before enabling requests again.")
         }
+    }
+
+    func testDetachClearsRequestCleanupPublicationFailureAfterFinalSave() async throws {
+        for retryRemoval in [false, true] {
+            let (root, script) = try recoveryFixture()
+            let initial = try await recoveryService(root, script: script)
+            let request = ShaderRequest(prompt: "Interrupted request", context: try context())
+            _ = try await initial.control(operation: "requestSubmit", payload: .init(request: request), deviceID: "TV")
+            try JSONEncoder().encode(request.id).write(to: root.appendingPathComponent("active.json"), options: .atomic)
+            try Data().write(to: root.appendingPathComponent(request.id.uuidString).appendingPathComponent("fail-cleanup"))
+            let fault = root.appendingPathComponent("fail-detach-removal")
+            let service = ShaderRequestService(catalog: DirectoryCatalog(directory: root.appendingPathComponent("catalog")),
+                directory: root, workerScript: script, recoveryWriter: { bytes, file in
+                    if RequestProcessIdentity.evidenceExists(fault),
+                       try JSONDecoder().decode(RequestRecoveryStore.self, from: bytes).entries.isEmpty {
+                        try FileManager.default.removeItem(at: fault)
+                        throw POSIXError(.ENOSPC)
+                    }
+                    try RequestJournalWriter.write(bytes, to: file)
+                })
+            addTeardownBlock { await service.suspend() }
+            await service.suspend()
+            try await service.initialize(configuration: .init(repository: root.path, enabled: true))
+            try await service.revoke("TV")
+            await service.resume()
+            try await waitFor { await service.recoveryStatuses().contains { $0.kind == .cleanup && $0.message.contains("Fixture cleanup unavailable") && !$0.isRunning } }
+            let publication = Task { try await service.ensurePublication(force: true) }
+            defer { publication.cancel() }
+            let failure = try await recoveryFailure(publication)
+            XCTAssertTrue(failure.message.contains("Fixture cleanup unavailable"))
+
+            if retryRemoval {
+                try Data().write(to: fault)
+                do { try await service.detachCheckout(.request(request.id)); XCTFail("Detach accepted a failed final save") }
+                catch { XCTAssertTrue(error.localizedDescription.contains("Storage recovery required")) }
+                var pending = await service.publicationUpdates().makeAsyncIterator()
+                let beforeRetry = await pending.next()
+                XCTAssertEqual(beforeRetry?.unresolvedFailure, failure)
+                try await service.retryReconciliation(replayTrusted: false)
+            } else { try await service.detachCheckout(.request(request.id)) }
+
+            var completed = await service.publicationUpdates().makeAsyncIterator()
+            let event = await completed.next()
+            XCTAssertNil(event?.unresolvedFailure)
+            let rows = await service.recoveryStatuses()
+            XCTAssertTrue(rows.isEmpty)
+        }
+    }
+
+    func testReconciliationPublicationFailureKeepsEntryIdentityWhenDiagnosticChanges() async throws {
+        let (root, script) = try recoveryFixture()
+        let firstJournal = root.appendingPathComponent("a-journal"), secondJournal = root.appendingPathComponent("b-journal")
+        let first = RequestRecoveryStore.Entry(journal: RequestPaths.canonical(firstJournal),
+            configuration: .init(repository: root.path), disposition: .retainResult, message: "Shared diagnostic")
+        let second = RequestRecoveryStore.Entry(journal: RequestPaths.canonical(secondJournal),
+            configuration: .init(repository: root.appendingPathComponent("other-checkout").path), disposition: .retainResult, message: "Shared diagnostic")
+        var store = RequestRecoveryStore()
+        store.entries = [first.journal: first, second.journal: second]
+        try JSONEncoder().encode(store).write(to: root.appendingPathComponent("recovery.json"))
+        let cancelOnce = root.appendingPathComponent("cancel-detach")
+        try Data().write(to: cancelOnce)
+        let service = ShaderRequestService(catalog: DirectoryCatalog(directory: root.appendingPathComponent("catalog")),
+            directory: root, workerScript: script, reconcileWorker: { journal in
+                if RequestPaths.canonical(journal) == first.journal, RequestProcessIdentity.evidenceExists(cancelOnce) {
+                    try FileManager.default.removeItem(at: cancelOnce)
+                    throw CancellationError()
+                }
+                try RequestWorkerProcess.reconcileOrphan(in: journal)
+            })
+        addTeardownBlock { await service.suspend() }
+        await service.suspend()
+        try await service.initialize(configuration: .init(repository: root.path, enabled: true))
+        do { try await service.detachCheckout(.recovery(first.id)); XCTFail("Cancelled Detach succeeded") }
+        catch is CancellationError {}
+        await service.resume()
+        let publication = Task { try await service.ensurePublication(force: true) }
+        defer { publication.cancel() }
+        let failure = try await recoveryFailure(publication)
+        XCTAssertTrue(failure.message.contains("Detachment is pending"))
+
+        try await service.detachCheckout(.recovery(second.id))
+        var pending = await service.publicationUpdates().makeAsyncIterator()
+        let stillBlocked = await pending.next()
+        XCTAssertEqual(stillBlocked?.unresolvedFailure, failure)
+
+        try await service.retryReconciliation(replayTrusted: false)
+        var completed = await service.publicationUpdates().makeAsyncIterator()
+        let event = await completed.next()
+        XCTAssertNil(event?.unresolvedFailure)
     }
 
     func testRetryCompletesDetachAndClearsOnlyItsPublicationFailure() async throws {
@@ -5309,14 +5457,22 @@ private final class HeldRecoveryWriter: @unchecked Sendable {
     private let lock = NSLock(), gate = DispatchSemaphore(value: 0)
     private var armed = false, waiting = false
     private let empty: Bool
-    init(empty: Bool = false) { self.empty = empty }
+    private let failAfterReplacement: Bool
+    init(empty: Bool = false, failAfterReplacement: Bool = false) {
+        self.empty = empty; self.failAfterReplacement = failAfterReplacement
+    }
     var entered: Bool { lock.withLock { waiting } }
     func arm() { lock.withLock { armed = true } }
     func release() { gate.signal() }
     func write(_ bytes: Data, _ file: URL) throws {
         let hasEvidence = (try? JSONDecoder().decode(RequestRecoveryStore.self, from: bytes).entries.isEmpty) == false
-        let block = lock.withLock { let value = armed && (hasEvidence != empty); if value { armed = false; waiting = true }; return value }
-        if block, gate.wait(timeout: .now() + 10) != .success { throw POSIXError(.ETIMEDOUT) }
+        let block = lock.withLock { let value = armed && (hasEvidence != empty); if value { armed = false }; return value }
+        if block, failAfterReplacement { try RequestJournalWriter.write(bytes, to: file) }
+        if block {
+            lock.withLock { waiting = true }
+            if gate.wait(timeout: .now() + 10) != .success { throw POSIXError(.ETIMEDOUT) }
+            if failAfterReplacement { throw POSIXError(.ENOSPC) }
+        }
         try RequestJournalWriter.write(bytes, to: file)
     }
 }
