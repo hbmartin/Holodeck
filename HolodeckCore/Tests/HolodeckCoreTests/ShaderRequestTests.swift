@@ -2006,8 +2006,16 @@ final class ShaderRequestTests: XCTestCase {
             catch { XCTAssertTrue(error.localizedDescription.contains("Storage recovery required")) }
 
             let live = await service.recoveryStatuses()
-            XCTAssertEqual(Set(live.filter { $0.disposition == .detach }.map(\.id)), Set(targets.values.map(\.id)))
-            XCTAssertTrue(live.contains { $0.id == unrelated.id && $0.disposition == .retainResult })
+            let detaches = live.filter { $0.disposition == .detach }
+            XCTAssertEqual(Set(detaches.map(\.id)), Set(targets.values.map(\.id)))
+            for entry in detaches {
+                XCTAssertTrue(entry.message.hasPrefix("Detach is waiting for its final save."))
+                XCTAssertTrue(entry.message.contains("Storage recovery required"))
+            }
+            let independent = try XCTUnwrap(live.first { $0.id == unrelated.id })
+            XCTAssertEqual(independent.disposition, .retainResult)
+            XCTAssertTrue(independent.message.contains("Independent recovery"))
+            XCTAssertFalse(independent.message.contains("Storage recovery required"))
             let beforeRemoval = try JSONDecoder().decode(RequestRecoveryStore.self, from: Data(contentsOf: removalBeforeImage))
             let restored = try JSONDecoder().decode(RequestRecoveryStore.self, from: Data(contentsOf: recoveryFile))
             XCTAssertEqual(restored.entries[unrelatedKey]?.id, unrelated.id)
@@ -2017,18 +2025,79 @@ final class ShaderRequestTests: XCTestCase {
                 XCTAssertEqual(restored.entries[key]?.id, original.id)
                 XCTAssertEqual(restored.entries[key]?.archiveID, archive)
                 XCTAssertEqual(restored.entries[key]?.disposition, .detach)
+                XCTAssertEqual(restored.entries[key]?.primaryDiagnostic, "Detach is waiting for its final save.")
+                XCTAssertTrue(restored.entries[key]?.message.contains("Storage recovery required") == true)
                 expectedArchives[URL(fileURLWithPath: key)] = "detached-" + archive.uuidString
             }
 
             try await service.retryReconciliation(replayTrusted: false)
             let remaining = await service.recoveryStatuses()
             XCTAssertTrue(remaining.isEmpty)
+            let status = try await service.control(operation: "requestStatus", payload: .init(), deviceID: "TV")
+            XCTAssertFalse(status.enabled)
+            XCTAssertEqual(status.message, "Requests disabled. Select a checkout and verify setup before enabling requests again.")
             for (journal, archive) in expectedArchives {
                 let archives = try FileManager.default.contentsOfDirectory(atPath: journal.path).filter { $0.hasPrefix("detached-") }
                 XCTAssertEqual(archives, [archive])
                 let savedOperation = journal.appendingPathComponent(archive).appendingPathComponent(RequestWorkerOperation.filename)
                 XCTAssertTrue(RequestProcessIdentity.evidenceExists(savedOperation))
             }
+        }
+    }
+
+    func testRetryCompletesDetachAndClearsOnlyItsPublicationFailure() async throws {
+        for related in [true, false] {
+            let f = try await publicationRecoveryFixture(recoveryWriter: { bytes, file in
+                let fault = file.deletingLastPathComponent().appendingPathComponent("fail-detach-removal")
+                if RequestProcessIdentity.evidenceExists(fault),
+                   try JSONDecoder().decode(RequestRecoveryStore.self, from: bytes).entries.isEmpty {
+                    try FileManager.default.removeItem(at: fault)
+                    throw POSIXError(.ENOSPC)
+                }
+                try RequestJournalWriter.write(bytes, to: file)
+            })
+            addTeardownBlock { await f.service.suspend() }
+            let target: ShaderCheckoutDetachTarget
+            let failure: ShaderRequestPublicationFailure
+            if related {
+                _ = try brokenReconciliation(f.root)
+                let caller = Task { try await f.service.ensurePublication(force: true) }
+                defer { caller.cancel() }
+                try await waitFor { await f.service.pendingPublicationWaiterCount == 1 }
+                await f.service.resume()
+                failure = try await recoveryFailure(caller)
+                let rows = await f.service.recoveryStatuses()
+                target = .recovery(try XCTUnwrap(rows.first { $0.journal?.lastPathComponent == "setup" }).id)
+            } else {
+                let publication = f.root.appendingPathComponent("publication")
+                try FileManager.default.createDirectory(at: publication, withIntermediateDirectories: true)
+                try Data().write(to: publication.appendingPathComponent("fail-publication"))
+                await f.service.resume()
+                do {
+                    try await f.service.ensurePublication(force: true)
+                    throw ShaderRequestError.unavailable("Expected the fixture's publication failure")
+                } catch let reported as ShaderRequestPublicationFailure {
+                    XCTAssertFalse(reported.recoveryRequired)
+                    XCTAssertTrue(reported.message.contains("Automatic fixture publication failed"))
+                    failure = reported
+                }
+                target = .selectedCheckout
+            }
+
+            try Data().write(to: f.root.appendingPathComponent("fail-detach-removal"))
+            do { try await f.service.detachCheckout(target); XCTFail("Detach accepted a failed removal write") }
+            catch { XCTAssertTrue(error.localizedDescription.contains("Storage recovery required")) }
+            var pending = await f.service.publicationUpdates().makeAsyncIterator()
+            let beforeRetry = await pending.next()
+            XCTAssertEqual(beforeRetry?.unresolvedFailure, failure)
+
+            try await f.service.retryReconciliation(replayTrusted: false)
+            var completed = await f.service.publicationUpdates().makeAsyncIterator()
+            let afterRetry = await completed.next()
+            let status = try await f.service.control(operation: "requestStatus", payload: .init(), deviceID: "TV")
+            XCTAssertEqual(afterRetry?.unresolvedFailure, related ? nil : failure)
+            XCTAssertFalse(status.enabled)
+            XCTAssertEqual(status.message, "Requests disabled. Select a checkout and verify setup before enabling requests again.")
         }
     }
 
@@ -4579,6 +4648,9 @@ final class ShaderRequestTests: XCTestCase {
         do { try await f.service.ensurePublication(force: true); XCTFail("Fault succeeded") } catch {}
         let entries = await f.service.recoveryStatuses(); let entry = try XCTUnwrap(entries.first)
         try await f.service.detachCheckout(.recovery(entry.id))
+        var events = await f.service.publicationUpdates().makeAsyncIterator()
+        let detached = await events.next()
+        XCTAssertNil(detached?.unresolvedFailure)
         try "0".write(to: f.root.appendingPathComponent("supervision-fault-limit"), atomically: true, encoding: .utf8)
         try await f.service.verify(configuration: .init(repository: f.authoring.path))
         try await f.service.ensurePublication(force: true)
