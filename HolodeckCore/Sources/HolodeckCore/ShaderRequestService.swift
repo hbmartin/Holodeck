@@ -617,7 +617,7 @@ public actor ShaderRequestService {
     }
     private struct SavedRepairRequiresRetry: LocalizedError {
         let journal: String
-        var errorDescription: String? { "A saved cleanup configuration repair must be completed with Retry Recovery: " + journal }
+        var errorDescription: String? { "A saved recovery repair is pending. Choose Retry Recovery to finish it.\n" + journal }
     }
     private static let persistenceStatusID = UUID(uuidString: "00000000-0000-0000-0000-000000000002")!
     private static let reconciliationStatusID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
@@ -3055,16 +3055,24 @@ public actor ShaderRequestService {
 
             }
         }
-        for (journal, _, _) in targets.values {
-            if let entry = recovery.entries[RequestPaths.canonical(journal)] { try await finalizeDetachment(entry) }
+        var finalized: [RequestRecoveryStore.Entry] = []
+        for key in targets.keys.sorted() {
+            if let entry = recovery.entries[key] {
+                try await finalizeDetachment(entry)
+                finalized.append(entry)
+            }
         }
         try await persist()
-        for key in targets.keys { recovery.entries[key] = nil }
+        do { try await persistRemovingRecoveryEntries(finalized) }
+        catch {
+            // A failed write may already have replaced the pending Detach evidence.
+            if error is RequestPersistence.Fault { try? await persistRecovery(retainingEvidence: true) }
+            throw error
+        }
         reconciled = false
         refreshReconciliationFailure()
         resolvePublicationFailure()
         setupMessage = "Requests disabled. Select a checkout and verify setup before enabling requests again."
-        try await persist()
     }
 
     /// Cache restoration and forced rebuilds share the checkout scheduler with recovery and jobs.
