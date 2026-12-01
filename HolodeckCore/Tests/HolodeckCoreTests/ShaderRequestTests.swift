@@ -1911,7 +1911,7 @@ final class ShaderRequestTests: XCTestCase {
 
         for _ in 0..<2 {
             do { try await service.verify(configuration: configuration); XCTFail("Verify Setup bypassed the saved repair") }
-            catch { XCTAssertTrue(error.localizedDescription.contains("must be completed with Retry Recovery")) }
+            catch { XCTAssertEqual(error.localizedDescription, "A saved recovery repair is pending. Choose Retry Recovery to finish it.\n" + key) }
         }
 
         let after = await service.persistenceStatistics()
@@ -1965,6 +1965,70 @@ final class ShaderRequestTests: XCTestCase {
             XCTAssertTrue(remaining.isEmpty)
             let finished = try JSONDecoder().decode(RequestRecoveryStore.self, from: Data(contentsOf: recoveryFile))
             XCTAssertTrue(finished.entries.isEmpty)
+        }
+    }
+
+    func testDetachRetainsItsArchiveIntentsWhenRemovalWriteFails() async throws {
+        for failAfterReplacement in [false, true] {
+            let (root, script) = try recoveryFixture()
+            let configuration = ShaderRequestConfiguration(repository: root.path)
+            var store = RequestRecoveryStore()
+            for (name, mode) in [("setup", "preflight"), ("publication", "publication")] {
+                let journal = root.appendingPathComponent(name), key = RequestPaths.canonical(journal)
+                _ = try RequestWorkerOperation.begin(mode: mode, configuration: configuration, in: journal)
+                store.entries[key] = .init(journal: key, configuration: configuration, disposition: .retainResult, message: "Retain \(name)")
+            }
+            let targets = store.entries, selected = try XCTUnwrap(targets.values.first?.id)
+            let unrelatedKey = RequestPaths.canonical(root.appendingPathComponent("other-journal"))
+            let unrelated = RequestRecoveryStore.Entry(journal: unrelatedKey,
+                configuration: .init(repository: root.appendingPathComponent("other-checkout").path),
+                disposition: .retainResult, message: "Independent recovery")
+            store.entries[unrelatedKey] = unrelated
+            let recoveryFile = root.appendingPathComponent("recovery.json")
+            let removalBeforeImage = root.appendingPathComponent("before-removal.json")
+            let targetKeys = Set(targets.keys)
+            try JSONEncoder().encode(store).write(to: recoveryFile)
+            let service = ShaderRequestService(catalog: DirectoryCatalog(directory: root.appendingPathComponent("catalog")),
+                directory: root, workerScript: script, recoveryWriter: { bytes, file in
+                    let proposed = try JSONDecoder().decode(RequestRecoveryStore.self, from: bytes)
+                    if targetKeys.isDisjoint(with: proposed.entries.keys), !RequestProcessIdentity.evidenceExists(removalBeforeImage) {
+                        try Data(contentsOf: file).write(to: removalBeforeImage)
+                        if failAfterReplacement { try RequestJournalWriter.write(bytes, to: file) }
+                        throw POSIXError(.ENOSPC)
+                    }
+                    try RequestJournalWriter.write(bytes, to: file)
+                })
+            addTeardownBlock { await service.suspend() }
+            await service.suspend()
+            try await service.initialize(configuration: configuration)
+
+            do { try await service.detachCheckout(.recovery(selected)); XCTFail("Detach accepted a failed removal write") }
+            catch { XCTAssertTrue(error.localizedDescription.contains("Storage recovery required")) }
+
+            let live = await service.recoveryStatuses()
+            XCTAssertEqual(Set(live.filter { $0.disposition == .detach }.map(\.id)), Set(targets.values.map(\.id)))
+            XCTAssertTrue(live.contains { $0.id == unrelated.id && $0.disposition == .retainResult })
+            let beforeRemoval = try JSONDecoder().decode(RequestRecoveryStore.self, from: Data(contentsOf: removalBeforeImage))
+            let restored = try JSONDecoder().decode(RequestRecoveryStore.self, from: Data(contentsOf: recoveryFile))
+            XCTAssertEqual(restored.entries[unrelatedKey]?.id, unrelated.id)
+            var expectedArchives: [URL: String] = [:]
+            for (key, original) in targets {
+                let archive = try XCTUnwrap(beforeRemoval.entries[key]?.archiveID)
+                XCTAssertEqual(restored.entries[key]?.id, original.id)
+                XCTAssertEqual(restored.entries[key]?.archiveID, archive)
+                XCTAssertEqual(restored.entries[key]?.disposition, .detach)
+                expectedArchives[URL(fileURLWithPath: key)] = "detached-" + archive.uuidString
+            }
+
+            try await service.retryReconciliation(replayTrusted: false)
+            let remaining = await service.recoveryStatuses()
+            XCTAssertTrue(remaining.isEmpty)
+            for (journal, archive) in expectedArchives {
+                let archives = try FileManager.default.contentsOfDirectory(atPath: journal.path).filter { $0.hasPrefix("detached-") }
+                XCTAssertEqual(archives, [archive])
+                let savedOperation = journal.appendingPathComponent(archive).appendingPathComponent(RequestWorkerOperation.filename)
+                XCTAssertTrue(RequestProcessIdentity.evidenceExists(savedOperation))
+            }
         }
     }
 
