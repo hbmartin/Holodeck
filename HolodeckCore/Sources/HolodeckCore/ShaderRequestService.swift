@@ -634,6 +634,7 @@ public actor ShaderRequestService {
         let failure: ShaderRequestPublicationFailure
         let journal: String?
         let entryID: UUID?
+        var detachmentCommitted = false
     }
     private var unresolvedPublicationFailure: UnresolvedPublicationFailure?
     private struct PublicationWaiter { let id: UUID; let continuation: CheckedContinuation<Void, Error> }
@@ -1697,6 +1698,11 @@ public actor ShaderRequestService {
     }
     private func emitPublication() { for observer in publicationObservers.values { observer.yield(publicationEvent()) } }
     private func resolvePublicationFailure() { unresolvedPublicationFailure = nil; _ = publicationState(.idle) }
+    private func resolveDetachedPublicationFailureIfUnblocked() {
+        guard unresolvedPublicationFailure?.detachmentCommitted == true, publicationOperation.phase != .preparing,
+              recoveryBlocker == nil, revocationCheckoutBlocker == nil else { return }
+        resolvePublicationFailure()
+    }
     private func publicationState(_ phase: ShaderRequestPublicationOperationStatus.Phase, message: String? = nil,
                                   recoveryRequired: Bool = false, revision: String? = nil,
                                   correlationID: UUID? = nil, recoveryEntry: RequestRecoveryStore.Entry? = nil) -> ShaderRequestPublicationFailure? {
@@ -1892,6 +1898,7 @@ public actor ShaderRequestService {
         superseded = false
         if case .full = scope { reconciled = true }
         refreshReconciliationFailure()
+        resolveDetachedPublicationFailureIfUnblocked()
         if !unreadable.isEmpty {
             let details = unreadable.sorted { $0.key < $1.key }.map { $0.key + ": " + $0.value }
             throw ShaderRequestError.unavailable(details.joined(separator: "\n"))
@@ -1981,16 +1988,12 @@ public actor ShaderRequestService {
         let completed = entries.filter { recovery.entries[$0.journal] == nil }
         guard !completed.isEmpty else { return }
         refreshReconciliationFailure()
-        if !configuration.enabled, completed.contains(where: { entry in
-            entry.configuration.map { Self.samePublicationCheckout($0, configuration) } == true
-        }) {
-            setupMessage = "Requests disabled. Select a checkout and verify setup before enabling requests again."
-        }
+        if !configuration.enabled { setupMessage = Self.detachmentCompleteMessage }
         if let publicationFailure, let unresolved = unresolvedPublicationFailure, unresolved.failure == publicationFailure,
-           publicationOperation.phase != .preparing, recoveryBlocker == nil, revocationCheckoutBlocker == nil,
            completed.contains(where: { $0.id == unresolved.entryID && $0.journal == unresolved.journal }) {
-            resolvePublicationFailure()
+            unresolvedPublicationFailure?.detachmentCommitted = true
         }
+        resolveDetachedPublicationFailureIfUnblocked()
         emitUpdates()
     }
 
@@ -2338,7 +2341,11 @@ public actor ShaderRequestService {
                 resolvedValidationRevision = max(resolvedValidationRevision, validationRevision)
                 if (validationBlocker?.revision ?? 0) <= validationRevision { validationBlocker = nil }
                 if let validationBlocker { throw RequestPersistence.ValidationError(message: validationBlocker.message) }
-                startupFinalizationFailure = nil; refreshSetupMessage()
+                startupFinalizationFailure = nil
+                // Recovery can clear a different blocker after Detach already disabled requests.
+                if setupMessage != Self.detachmentCompleteMessage || configuration.enabled || requiresVerification {
+                    refreshSetupMessage()
+                }
                 emitUpdates(); if schedulingDeferred { scheduleWakeup() }
             } catch {
                 await persistence.abortRecovery(token)
@@ -3035,6 +3042,7 @@ public actor ShaderRequestService {
         return targets
     }
     private static let detachmentAwaitingWorkers = "Detachment is pending until worker processes are confirmed stopped."
+    private static let detachmentCompleteMessage = "Requests disabled. Select a checkout and verify setup before enabling requests again."
     private func markPendingDetachment(_ targets: [String: DetachmentTarget]) {
         for (key, target) in targets {
             var entry = recovery.entries[key] ?? .init(journal: key, requestID: target.requestID,
@@ -3825,6 +3833,10 @@ public actor ShaderRequestService {
                                         publicationRevision: await catalog.publicationRevisionValue())
     }
     private func kick() {
+        // Recheck after worker cleanup or revocation settles, outside provisional recovery mutations.
+        if !hasActiveCheckoutWork, reconciliationTask == nil, storageCommit == nil, pendingCommits == 0 {
+            resolveDetachedPublicationFailureIfUnblocked()
+        }
         // Host loss concerns new waiters, including ones queued behind an active
         // worker. It never cancels an already admitted publication or execution.
         if !hostOwners.mayDispatch {

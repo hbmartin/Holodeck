@@ -1972,6 +1972,7 @@ final class ShaderRequestTests: XCTestCase {
         for failAfterReplacement in [false, true] {
             let (root, script) = try recoveryFixture()
             let configuration = ShaderRequestConfiguration(repository: root.path)
+            let selectedConfiguration = ShaderRequestConfiguration(repository: root.appendingPathComponent("selected-checkout").path, enabled: true)
             var store = RequestRecoveryStore()
             for (name, mode) in [("setup", "preflight"), ("publication", "publication")] {
                 let journal = root.appendingPathComponent(name), key = RequestPaths.canonical(journal)
@@ -2000,7 +2001,7 @@ final class ShaderRequestTests: XCTestCase {
                 })
             addTeardownBlock { await service.suspend() }
             await service.suspend()
-            try await service.initialize(configuration: configuration)
+            try await service.initialize(configuration: selectedConfiguration)
 
             do { try await service.detachCheckout(.recovery(selected)); XCTFail("Detach accepted a failed removal write") }
             catch { XCTAssertTrue(error.localizedDescription.contains("Storage recovery required")) }
@@ -2033,6 +2034,8 @@ final class ShaderRequestTests: XCTestCase {
             try await service.retryReconciliation(replayTrusted: false)
             let remaining = await service.recoveryStatuses()
             XCTAssertTrue(remaining.isEmpty)
+            let selectedAfterRetry = await service.configurationValue()
+            XCTAssertEqual(selectedAfterRetry.repository, selectedConfiguration.repository)
             let status = try await service.control(operation: "requestStatus", payload: .init(), deviceID: "TV")
             XCTAssertFalse(status.enabled)
             XCTAssertEqual(status.message, "Requests disabled. Select a checkout and verify setup before enabling requests again.")
@@ -2042,6 +2045,79 @@ final class ShaderRequestTests: XCTestCase {
                 let savedOperation = journal.appendingPathComponent(archive).appendingPathComponent(RequestWorkerOperation.filename)
                 XCTAssertTrue(RequestProcessIdentity.evidenceExists(savedOperation))
             }
+        }
+    }
+
+    func testDetachingAnotherCheckoutReportsThatRequestsWereDisabled() async throws {
+        let (root, script) = try recoveryFixture()
+        let journal = RequestPaths.canonical(root.appendingPathComponent("setup"))
+        let entry = RequestRecoveryStore.Entry(journal: journal, configuration: .init(repository: root.appendingPathComponent("old-checkout").path),
+            disposition: .retainResult, message: "Old checkout recovery")
+        var store = RequestRecoveryStore()
+        store.entries[journal] = entry
+        try JSONEncoder().encode(store).write(to: root.appendingPathComponent("recovery.json"))
+        let service = try await recoveryService(root, script: script)
+        addTeardownBlock { await service.suspend() }
+
+        try await service.detachCheckout(.recovery(entry.id))
+
+        let configuration = await service.configurationValue()
+        XCTAssertEqual(configuration.repository, root.path)
+        XCTAssertFalse(configuration.enabled)
+        let status = try await service.control(operation: "requestStatus", payload: .init(), deviceID: "TV")
+        XCTAssertFalse(status.enabled)
+        XCTAssertEqual(status.message, "Requests disabled. Select a checkout and verify setup before enabling requests again.")
+    }
+
+    func testDetachPublicationFailureClearsAfterAnotherCheckoutRecovers() async throws {
+        for replaceFailure in [false, true] {
+            let (root, script) = try recoveryFixture()
+            let firstJournal = root.appendingPathComponent("a-journal"), secondJournal = root.appendingPathComponent("b-journal")
+            let secondCheckout = ShaderRequestConfiguration(repository: root.appendingPathComponent("other-checkout").path)
+            let first = RequestRecoveryStore.Entry(journal: RequestPaths.canonical(firstJournal),
+                configuration: .init(repository: root.path), disposition: .retainResult, message: "First checkout recovery")
+            let second = RequestRecoveryStore.Entry(journal: RequestPaths.canonical(secondJournal),
+                configuration: secondCheckout, disposition: .retainResult, message: "Second checkout recovery")
+            _ = try RequestWorkerOperation.begin(mode: "preflight", configuration: secondCheckout, in: secondJournal)
+            var store = RequestRecoveryStore()
+            store.entries = [first.journal: first, second.journal: second]
+            let recoveryFile = root.appendingPathComponent("recovery.json")
+            try JSONEncoder().encode(store).write(to: recoveryFile)
+            let service = try await recoveryService(root, script: script)
+            addTeardownBlock { await service.suspend() }
+            await service.resume()
+
+            let publication = Task { try await service.ensurePublication(force: true) }
+            defer { publication.cancel() }
+            let failure = try await recoveryFailure(publication)
+            XCTAssertTrue(failure.message.contains("First checkout recovery"))
+
+            try await service.detachCheckout(.recovery(first.id))
+
+            let afterDetach = try JSONDecoder().decode(RequestRecoveryStore.self, from: Data(contentsOf: recoveryFile))
+            XCTAssertEqual(afterDetach.entries.values.map(\.id), [second.id])
+            var pending = await service.publicationUpdates().makeAsyncIterator()
+            let blocked = await pending.next()
+            XCTAssertEqual(blocked?.unresolvedFailure, failure)
+
+            var newerFailure: ShaderRequestPublicationFailure?
+            if replaceFailure {
+                let secondPublication = Task { try await service.ensurePublication(force: true) }
+                defer { secondPublication.cancel() }
+                newerFailure = try await recoveryFailure(secondPublication)
+                XCTAssertTrue(newerFailure?.message.contains("Second checkout recovery") == true)
+            }
+
+            try await service.retryReconciliation(replayTrusted: false)
+
+            let afterRecovery = try JSONDecoder().decode(RequestRecoveryStore.self, from: Data(contentsOf: recoveryFile))
+            XCTAssertTrue(afterRecovery.entries.isEmpty)
+            XCTAssertEqual(try RequestWorkerOperation.read(in: secondJournal)?.phase, .complete)
+            var completed = await service.publicationUpdates().makeAsyncIterator()
+            let event = await completed.next()
+            XCTAssertEqual(event?.unresolvedFailure, newerFailure)
+            let status = try await service.control(operation: "requestStatus", payload: .init(), deviceID: "TV")
+            XCTAssertEqual(status.message, "Requests disabled. Select a checkout and verify setup before enabling requests again.")
         }
     }
 
