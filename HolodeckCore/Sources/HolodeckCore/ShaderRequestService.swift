@@ -319,7 +319,7 @@ public actor ShaderRequestService {
     var trustedRetirementWaiters: Int { retirementBoundary?.completion.waiterCount ?? 0 }
 
     private var schedulingWakeupPending = false
-    private var schedulingDeferred = false
+    private(set) var schedulingDeferred = false
     private struct ClarificationHistory: Codable, Sendable {
         static let roundsLimit = 8
         static let textLimit = 48 * 1024
@@ -608,16 +608,20 @@ public actor ShaderRequestService {
     }
     private var reconciliationKickID: UUID?
     private var revokedCleanupAdmissions: [String: UUID] = [:]
-    private struct RecoveryEntryIdentity: Equatable {
+    private struct RecoveryEntryIdentity: Hashable {
         let journal: String
         let id: UUID
         init(_ entry: RequestRecoveryStore.Entry) { journal = entry.journal; id = entry.id }
     }
+    private struct RecoveryDiagnosticSave {
+        let generation: UInt64
+        var failure: String?
+    }
+    private var recoveryDiagnosticSaves: [RecoveryEntryIdentity: RecoveryDiagnosticSave] = [:]
     private struct ReconciliationDiagnostic {
         let source: RecoveryEntryIdentity
         let configuration: ShaderRequestConfiguration?
         let message: String
-        var saveFailed = false
         init(_ entry: RequestRecoveryStore.Entry) {
             source = .init(entry); configuration = entry.configuration; message = entry.message
         }
@@ -625,7 +629,7 @@ public actor ShaderRequestService {
     private var reconciliationDiagnostic: ReconciliationDiagnostic?
     private var reconciliationFailure: String? {
         guard let diagnostic = reconciliationDiagnostic else { return nil }
-        return reconciliationRecoveryEntry?.message ?? diagnostic.message
+        return reconciliationRecoveryEntry.map(recoveryMessage) ?? diagnostic.message
     }
     private var reconciliationJournal: URL? { reconciliationDiagnostic.map { URL(fileURLWithPath: $0.source.journal) } }
     private var reconciliationConfiguration: ShaderRequestConfiguration? {
@@ -792,7 +796,7 @@ public actor ShaderRequestService {
         guard acceptedMetadataAvailable else { return .blocked("Request metadata is not accepted; finish setup or choose Retry Recovery before changing authority.") }
         if detaching { return .blocked("Checkout Detach owns the service; wait for its exact settlement before changing authority.") }
         if let entry = recovery.entries.values.min(by: { $0.journal < $1.journal }) {
-            return .blocked("Checkout recovery at " + entry.journal + ": " + entry.message)
+            return .blocked("Checkout recovery at " + entry.journal + ": " + recoveryMessage(entry))
         }
         if !durableRevocations.isEmpty { return .blocked("Durable TV cancellation must finish before changing authority.") }
         if let activeProcess {
@@ -962,8 +966,8 @@ public actor ShaderRequestService {
         return revocationBlocker(for: device)
     }
     private func preferredBlockingRequest(_ isEligible: (Record) -> Bool) -> Record? {
-        if let recoveryID, let owner = records[recoveryID], isEligible(owner) { return owner }
-        return records.values.lazy.filter(isEligible).min { $0.status.id.uuidString < $1.status.id.uuidString }
+        let eligible = records.values.lazy.filter(isEligible).map(\.status.id)
+        return ShaderRequestScheduling.preferredBlockingRequest(in: eligible, recoveringID: recoveryID).flatMap { records[$0] }
     }
     private var failedCleanupRequest: Record? {
         preferredBlockingRequest { $0.cleanupPending == true && $0.cleanupFailure != nil }
@@ -1306,7 +1310,9 @@ public actor ShaderRequestService {
         for transition in transitions { applyRecordTransition(transition) }
         let waiting = storageWaiters; storageWaiters.removeAll()
         waiting.forEach { $0.1.resume() }
-        emitUpdates(); if schedulingDeferred { scheduleWakeup() }
+        emitUpdates()
+        if schedulingDeferred { scheduleWakeup() }
+        else if pendingCommits == 0 { resolveDetachedPublicationFailureIfUnblocked() }
     }
     private func scheduleWakeup() {
         guard !schedulingWakeupPending else { return }
@@ -1361,6 +1367,7 @@ public actor ShaderRequestService {
         defer { releaseStorageCommit() }
         try await persistence.begin(id, operation: operation, cancellable: cancellable)
         var proposal: StorageProposal
+        let receipt: RequestPersistence.CommitReceipt
         do {
             // Revalidate after writer registration: independent facts can arrive
             // while that queue is busy, even though this caller owns the short gate.
@@ -1376,7 +1383,7 @@ public actor ShaderRequestService {
             if !proposal.records.isEmpty || proposal.acknowledgements != nil {
                 files += metadataFiles(rows: rows, acknowledgements: acknowledgements, store: recovery)
             }
-            try await commitFiles(files, transaction: id, cancellable: cancellable)
+            receipt = try await commitFiles(files, transaction: id, cancellable: cancellable)
             await persistence.accept(id)
         } catch {
             if error is CancellationError { persistence.abandon(id); throw error }
@@ -1387,6 +1394,7 @@ public actor ShaderRequestService {
         for (key, value) in proposal.records { records[key] = value }
         if let candidate = proposal.configuration { acceptRepository(candidate); if detaching { configuration.enabled = false } }
         if let acknowledgements = proposal.acknowledgements { detachedOwners = acknowledgements }
+        acknowledgeRecoveryDiagnosticSaves(receipt)
     }
 
 
@@ -1646,12 +1654,12 @@ public actor ShaderRequestService {
     private func recoveryEntry(matching source: RecoveryEntryIdentity) -> RequestRecoveryStore.Entry? {
         recovery.entries[source.journal].flatMap { $0.id == source.id ? $0 : nil }
     }
+    private func recoveryMessage(_ entry: RequestRecoveryStore.Entry) -> String {
+        guard let failure = recoveryDiagnosticSaves[.init(entry)]?.failure else { return entry.message }
+        return entry.message + "\n" + failure
+    }
     private func refreshReconciliationFailure() {
-        let previous = reconciliationDiagnostic
         reconciliationDiagnostic = blockingRecoveryEntry.map(ReconciliationDiagnostic.init)
-        if let previous, reconciliationDiagnostic?.source == previous.source {
-            reconciliationDiagnostic?.saveFailed = previous.saveFailed
-        }
     }
     @discardableResult private func reclassifyRevokedReplyPauses() -> Bool {
         var changed = false
@@ -1678,10 +1686,11 @@ public actor ShaderRequestService {
         guard recovery.entries.mapValues(\.id) == entries,
               recovery.entries.values.allSatisfy({
                   $0.cleanupAfterRevocation == true && $0.disposition == .cleanup &&
-                      $0.configurationRepair == nil && $0.maintenanceRepair == nil && $0.preferencesRollback == nil
+                      $0.configurationRepair == nil && $0.maintenanceRepair == nil && $0.preferencesRollback == nil &&
+                      recoveryDiagnosticSaves[.init($0)] == nil
               }) else { return false }
         if let diagnostic = reconciliationDiagnostic {
-            guard !diagnostic.saveFailed, entries[diagnostic.source.journal] == diagnostic.source.id else {
+            guard entries[diagnostic.source.journal] == diagnostic.source.id else {
                 return false
             }
         }
@@ -1699,7 +1708,7 @@ public actor ShaderRequestService {
         if let startupFinalizationFailure { return startupFinalizationFailure }
         if let persistenceFailure { return "Mac persistence recovery required: " + persistenceFailure }
         if let authorityRecoveryFailure { return authorityRecoveryFailure }
-        if let entry = blockingRecoveryEntry { return "Mac checkout recovery required: " + entry.message }
+        if let entry = blockingRecoveryEntry { return "Mac checkout recovery required: " + recoveryMessage(entry) }
         if let reconciliationFailure { return "Mac checkout recovery required: " + reconciliationFailure }
         if let record = preferredBlockingRequest({ $0.cleanupPending == true && (includeRevokedCleanup || !$0.revoked || $0.cleanupFailure != nil) }) {
             return "Mac checkout recovery required: " + (record.cleanupFailure ?? record.cleanupMessage ?? "Checkout cleanup is pending.")
@@ -1731,14 +1740,14 @@ public actor ShaderRequestService {
     private func emitPublication() { for observer in publicationObservers.values { observer.yield(publicationEvent()) } }
     private func resolvePublicationFailure() { unresolvedPublicationFailure = nil; _ = publicationState(.idle) }
     private func resolveDetachedPublicationFailureIfUnblocked() {
-        guard unresolvedPublicationFailure?.detachmentCommitted == true else { return }
+        guard unresolvedPublicationFailure?.detachmentCommitted == true,
+              !hasActiveCheckoutWork, reconciliationTask == nil, localRecoveryAttempt == nil, localRecoveryPhase == nil,
+              trustedRecoveryHolds.isEmpty, departureRecoveryHolds.isEmpty, publicationOperation.phase != .preparing,
+              recoveryBlocker == nil, revocationCheckoutBlocker == nil else { return }
         if storageCommit != nil || pendingCommits != 0 {
             schedulingDeferred = true
             return
         }
-        guard !hasActiveCheckoutWork, reconciliationTask == nil, localRecoveryAttempt == nil, localRecoveryPhase == nil,
-              trustedRecoveryHolds.isEmpty, departureRecoveryHolds.isEmpty, publicationOperation.phase != .preparing,
-              recoveryBlocker == nil, revocationCheckoutBlocker == nil else { return }
         resolvePublicationFailure()
     }
     private func publicationState(_ phase: ShaderRequestPublicationOperationStatus.Phase, message: String? = nil,
@@ -1798,7 +1807,7 @@ public actor ShaderRequestService {
         for entry in recovery.entries.values.sorted(by: { $0.journal < $1.journal }) {
             statuses.append(ShaderRequestRecoveryStatus(id: entry.id, kind: .reconciliation,
                 repository: entry.configuration?.repository ?? "", python: entry.configuration?.python ?? "", git: entry.configuration?.git ?? "",
-                message: entry.message, isRunning: reconciliationTask != nil || maintenanceBusy || activeID != nil, requestID: entry.requestID,
+                message: recoveryMessage(entry), isRunning: reconciliationTask != nil || maintenanceBusy || activeID != nil, requestID: entry.requestID,
                 journal: URL(fileURLWithPath: entry.journal), checkout: entry.configuration, disposition: entry.disposition, isRetrying: isActiveRetry(entry.journal), repairConfiguration: proposedMaintenanceConfiguration(entry)))
         }
         if recovery.entries.isEmpty, let reconciliationFailure {
@@ -1922,7 +1931,7 @@ public actor ShaderRequestService {
             }
             if let failure = error as? DetachRemovalFailure {
                 let entry = recovery.entries[failure.journal].flatMap { $0.id == failure.entryID ? $0 : nil }
-                failPendingPublicationForRecovery(entry?.message ?? failure.underlying.localizedDescription, source: entry.map(PublicationFailureSource.init))
+                failPendingPublicationForRecovery(entry.map(recoveryMessage) ?? failure.underlying.localizedDescription, source: entry.map(PublicationFailureSource.init))
                 throw failure.underlying
             }
             let source: RecoveryEntryIdentity
@@ -1934,7 +1943,7 @@ public actor ShaderRequestService {
             }
             if reconciliationTask?.id == id, !detaching {
                 if let persistenceFailure { failPendingPublicationForRecovery(persistenceFailure) }
-                else if let entry = recoveryEntry(matching: source) { failPendingPublicationForRecovery(entry.message, source: .init(entry)) }
+                else if let entry = recoveryEntry(matching: source) { failPendingPublicationForRecovery(recoveryMessage(entry), source: .init(entry)) }
             }
             throw error
         }
@@ -2033,7 +2042,10 @@ public actor ShaderRequestService {
         let completed = entries.filter { recovery.entries[$0.journal] == nil }
         guard !completed.isEmpty else { return }
         refreshReconciliationFailure()
-        if !configuration.enabled, !requiresVerification { setupMessage = Self.detachmentCompleteMessage }
+        if !configuration.enabled {
+            if requiresVerification { refreshSetupMessage() }
+            else { setupMessage = Self.detachmentCompleteMessage }
+        }
         if let publicationFailure, let unresolved = unresolvedPublicationFailure, unresolved.failure == publicationFailure,
            let source = unresolved.source, completed.contains(where: { entry in
                switch source {
@@ -2199,17 +2211,23 @@ public actor ShaderRequestService {
     private func persistRecovery(retainingEvidence: Bool = false) async throws {
         try await commitFiles([.init(url: directory.appendingPathComponent("recovery.json"), recovery: recovery, generation: recoveryRevision)], retainingEvidence: retainingEvidence)
     }
-    @discardableResult private func commitFiles(_ files: [RequestPersistence.File], retainingEvidence: Bool = false, transaction: UUID? = nil, operation: String = "request metadata", cancellable: Bool = true, recoveryToken: RequestPersistence.RecoveryToken? = nil, metadataPermit: RequestPersistence.MetadataAdmission.Permit? = nil) async throws -> UInt64 {
+    @discardableResult private func commitFiles(_ files: [RequestPersistence.File], retainingEvidence: Bool = false, transaction: UUID? = nil, operation: String = "request metadata", cancellable: Bool = true, recoveryToken: RequestPersistence.RecoveryToken? = nil, metadataPermit: RequestPersistence.MetadataAdmission.Permit? = nil) async throws -> RequestPersistence.CommitReceipt {
         let permit = try metadataPermit ?? admitMetadataMutation()
         persistenceRevision &+= 1
         let snapshot = RequestPersistence.Snapshot(revision: persistenceRevision, files: files, operation: operation, metadataPermit: permit)
         pendingCommits += 1
-        defer { pendingCommits -= 1; if pendingCommits == 0, schedulingDeferred { scheduleWakeup() } }
+        defer {
+            pendingCommits -= 1
+            if pendingCommits == 0 {
+                if schedulingDeferred { scheduleWakeup() }
+                else if storageCommit == nil { resolveDetachedPublicationFailureIfUnblocked() }
+            }
+        }
         do {
             let submission = persistence.submit(snapshot, retainingEvidence: retainingEvidence, transaction: transaction, recovery: recoveryToken, cancellable: transaction != nil && cancellable)
             let receipt = try await submission.value(cancellable: transaction != nil && cancellable)
-            applyPersistenceReceipt(receipt)
-            return receipt.revision
+            applyPersistenceReceipt(receipt, accepted: transaction == nil)
+            return receipt
         }
         catch {
             publishStorageFault(error)
@@ -2242,8 +2260,9 @@ public actor ShaderRequestService {
                 do { return try JSONDecoder().decode(T.self, from: reader.read(name, limit: limit).bytes) }
                 catch { throw MetadataIssue(file: root.appendingPathComponent(name).path, reason: RequestRecoveryStore.Entry.bounded(error.localizedDescription, bytes: 4096)) }
             }
-            let store = try read("recovery.json", as: RequestRecoveryStore.self) ?? RequestRecoveryStore()
+            var store = try read("recovery.json", as: RequestRecoveryStore.self) ?? RequestRecoveryStore()
             guard store.formatVersion == 1, store.entries.allSatisfy({ $0.key == $0.value.journal && URL(fileURLWithPath: $0.key).deletingLastPathComponent().path == RequestPaths.canonical(root) }) else { throw MetadataIssue(file: root.appendingPathComponent("recovery.json").path, reason: "Expected recovery format 1 and journal paths belonging to this request directory.") }
+            for key in store.entries.keys { store.entries[key]?.removeLegacySaveDiagnostics() }
             let rows = try read("journal.json", as: [Record].self, limit: 128 * 1024 * 1024) ?? []
             let acknowledgements = try read("detached-checkouts.json", as: [DetachedCheckoutAcknowledgement].self) ?? []
             let configuration = try Self.readPreferences(at: root.appendingPathComponent("preferences.json"))
@@ -2279,7 +2298,10 @@ public actor ShaderRequestService {
         for id in changed { reconstructed[id] = records[id] }
         records = reconstructed
         if detachedOwners == priorAcknowledgements { detachedOwners = accepted.acknowledgements }
-        if recoveryRevision == priorRecoveryRevision { recovery = accepted.recovery }
+        if recoveryRevision == priorRecoveryRevision {
+            recovery = accepted.recovery
+            recoveryDiagnosticSaves = recoveryDiagnosticSaves.filter { recoveryEntry(matching: $0.key) != nil }
+        }
         // Full reconstruction is reserved for startup and on-disk storage recovery.
         // Independently accepted facts arriving during inspection take precedence.
         if let id = recoveryID, records[id] == nil { recoveryID = nil }
@@ -2390,7 +2412,7 @@ public actor ShaderRequestService {
                 resolvedValidationRevision = max(resolvedValidationRevision, validationRevision)
                 if (validationBlocker?.revision ?? 0) <= validationRevision { validationBlocker = nil }
                 if let validationBlocker { throw RequestPersistence.ValidationError(message: validationBlocker.message) }
-                startupFinalizationFailure = nil; reconciliationDiagnostic?.saveFailed = false
+                startupFinalizationFailure = nil
                 // Recovery can clear a different blocker after Detach already disabled requests.
                 if setupMessage != Self.detachmentCompleteMessage || configuration.enabled || requiresVerification {
                     refreshSetupMessage()
@@ -2404,9 +2426,26 @@ public actor ShaderRequestService {
             }
         }
     }
-    func applyPersistenceReceipt(_ receipt: RequestPersistence.CommitReceipt) {
+    func applyPersistenceReceipt(_ receipt: RequestPersistence.CommitReceipt, accepted: Bool = true) {
         if let value = receipt.recovery[directory.appendingPathComponent("recovery.json")], value.generation == recoveryRevision {
             recovery = value.store
+        }
+        if accepted { acknowledgeRecoveryDiagnosticSaves(receipt) }
+    }
+    private func acknowledgeRecoveryDiagnosticSaves(_ receipt: RequestPersistence.CommitReceipt) {
+        guard !recoveryDiagnosticSaves.isEmpty,
+              receipt.includedFiles.contains(directory.appendingPathComponent("journal.json")),
+              let saved = receipt.recovery[directory.appendingPathComponent("recovery.json")] else { return }
+        let previousCount = recoveryDiagnosticSaves.count
+        recoveryDiagnosticSaves = recoveryDiagnosticSaves.filter { source, save in
+            guard saved.generation >= save.generation else { return true }
+            if saved.store.entries[source.journal]?.id == source.id { return false }
+            // A receipt for an absent or replaced row cannot acknowledge a live row restored after its snapshot.
+            return recoveryEntry(matching: source) != nil
+        }
+        if previousCount != recoveryDiagnosticSaves.count {
+            emitUpdates()
+            if !revokedCleanupAdmissions.isEmpty, scheduledReconciliationEntries != nil { scheduleWakeup() }
         }
     }
     func progressPersistenceFailed(_ error: Error) {
@@ -2437,24 +2476,27 @@ public actor ShaderRequestService {
         let detail = error.localizedDescription
         entry.appendDiagnostic(detail)
         recovery.entries[key] = entry; reconciliationDiagnostic = .init(entry); invalidateJournal(key)
-        await persistRecoveryDiagnostic(detail, source: .init(entry), blocksScheduledReconciliationOnFailure: true)
+        await persistRecoveryDiagnostic(detail, source: .init(entry))
     }
 
-    private func persistRecoveryDiagnostic(_ detail: String, source: RecoveryEntryIdentity,
-                                           blocksScheduledReconciliationOnFailure: Bool = false) async {
+    private func persistRecoveryDiagnostic(_ detail: String, source: RecoveryEntryIdentity) async {
         let log = URL(fileURLWithPath: source.journal).appendingPathComponent("recovery-diagnostic.log")
+        let generation = recoveryRevision
+        let previousFailure = recoveryDiagnosticSaves[source]?.failure
+        recoveryDiagnosticSaves[source] = .init(generation: generation, failure: previousFailure)
+        var savingRequestMetadata = false
         var saveDetail: String?
-        do { try await persistRecovery(retainingEvidence: true); try await persist() }
+        do {
+            try await persistRecovery(retainingEvidence: true)
+            savingRequestMetadata = true
+            try await persist()
+        }
         catch {
-            let message = "Recovery state could not be saved: " + error.localizedDescription
+            let prefix = savingRequestMetadata ? "Request metadata could not be saved: " : "Recovery state could not be saved: "
+            let message = prefix + BoundedDiagnostics.bounded(error.localizedDescription, bytes: 2048)
             saveDetail = message
-            if var current = recoveryEntry(matching: source) {
-                current.appendDiagnostic(message)
-                recovery.entries[source.journal] = current
-                if blocksScheduledReconciliationOnFailure, reconciliationDiagnostic?.source == source {
-                    reconciliationDiagnostic?.saveFailed = true
-                }
-            } else if reconciliationDiagnostic?.source == source {
+            if recoveryDiagnosticSaves[source]?.generation == generation { recoveryDiagnosticSaves[source]?.failure = message }
+            if recoveryEntry(matching: source) == nil, reconciliationDiagnostic?.source == source {
                 refreshReconciliationFailure()
                 scheduleWakeup()
             }
@@ -3574,7 +3616,7 @@ public actor ShaderRequestService {
             }, failed: { [weak self] error in
                 Task { await self?.progressPersistenceFailed(error) }
             })
-        } else { committedRevision = try await commitFiles(files, operation: operation, recoveryToken: recoveryToken, metadataPermit: permit) }
+        } else { committedRevision = try await commitFiles(files, operation: operation, recoveryToken: recoveryToken, metadataPermit: permit).revision }
         emitUpdates()
         return committedRevision
     }
@@ -3925,7 +3967,7 @@ public actor ShaderRequestService {
             if let earlierFailure, failPendingPublicationForRecovery(earlierFailure, source: cleanupSource) { return }
             if earlierFailure == nil, idle {
                 let entry = reconciliationFailure == nil ? blockingRecoveryEntry : reconciliationRecoveryEntry
-                if let failure = reconciliationFailure ?? entry?.message,
+                if let failure = reconciliationFailure ?? entry.map(recoveryMessage),
                    failPendingPublicationForRecovery(failure, source: entry.map(PublicationFailureSource.init)) { return }
             }
             pauseOwnerlessPublication()
@@ -3944,7 +3986,7 @@ public actor ShaderRequestService {
             if let reconciliationFailure {
                 failPendingPublicationForRecovery(reconciliationFailure, source: reconciliationRecoveryEntry.map(PublicationFailureSource.init)); return
             }
-            if let entry = blockingRecoveryEntry { failPendingPublicationForRecovery(entry.message, source: .init(entry)); return }
+            if let entry = blockingRecoveryEntry { failPendingPublicationForRecovery(recoveryMessage(entry), source: .init(entry)); return }
         }
         guard loaded, initialized, !suspended else { return }
         if storageCommit != nil || pendingCommits != 0 || !pendingRetirements.isEmpty || retirementTask != nil { schedulingDeferred = true; return }

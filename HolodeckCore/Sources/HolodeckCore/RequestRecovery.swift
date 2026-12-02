@@ -423,6 +423,16 @@ nonisolated struct RequestRecoveryStore: Codable, Sendable {
             let primary = Self.bounded(primaryDiagnostic ?? message, bytes: 8192)
             primaryDiagnostic = primary
             secondaryDiagnostics = BoundedDiagnostics.appending(detail, primary: primary, secondary: secondaryDiagnostics ?? [])
+            rebuildMessage(primary: primary)
+        }
+        mutating func removeLegacySaveDiagnostics() {
+            guard let primary = primaryDiagnostic, let secondary = secondaryDiagnostics else { return }
+            let retained = secondary.filter { !$0.hasPrefix("Recovery state could not be saved: ") }
+            guard retained.count != secondary.count else { return }
+            secondaryDiagnostics = retained
+            rebuildMessage(primary: primary)
+        }
+        private mutating func rebuildMessage(primary: String) {
             message = ([primary] + (secondaryDiagnostics ?? []).map { "Additional recovery error: " + $0 }).joined(separator: "\n")
         }
     }

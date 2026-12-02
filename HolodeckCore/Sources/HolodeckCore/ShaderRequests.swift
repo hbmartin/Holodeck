@@ -254,6 +254,15 @@ nonisolated public struct ShaderPerformanceMonitor: Sendable {
 
 /// One non-preempting worker; parked jobs do not occupy it.
 nonisolated enum ShaderRequestScheduling {
+    static func preferredBlockingRequest(in eligible: some Sequence<UUID>, recoveringID: UUID?) -> UUID? {
+        var lowest: UUID?
+        for id in eligible {
+            if id == recoveringID { return id }
+            if lowest.map({ id.uuidString < $0.uuidString }) ?? true { lowest = id }
+        }
+        return lowest
+    }
+
     static func next(in jobs: [ShaderRequestStatus], recoveringID: UUID? = nil) -> UUID? {
         let ready = jobs.filter { $0.stage == .queued || $0.stage == .repairing }
         if let recoveringID, ready.contains(where: { $0.id == recoveringID }) { return recoveringID }

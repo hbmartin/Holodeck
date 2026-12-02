@@ -131,6 +131,7 @@ nonisolated final class RequestPersistence: @unchecked Sendable {
     struct CommitReceipt: Sendable {
         let revision: UInt64
         var recovery: [URL: NormalizedRecovery] = [:]
+        var includedFiles: Set<URL> = []
     }
     struct File: Sendable {
         let url: URL
@@ -281,7 +282,7 @@ nonisolated final class RequestPersistence: @unchecked Sendable {
         var before: [URL: Image] = [:], proposed: [URL: Data] = [:], encoded: [URL: Data] = [:], attempted: [URL: Image] = [:]
         try ticket?.check()
         // Validation is completed before any filesystem mutation and is not an I/O fault.
-        var receipt = CommitReceipt(revision: snapshot.revision)
+        var receipt = CommitReceipt(revision: snapshot.revision, includedFiles: Set(files.map(\.url)))
         do {
             for file in files {
                 encodings += 1

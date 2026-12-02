@@ -380,36 +380,46 @@ final class ShaderRequestTests: XCTestCase {
         try await restarted.disable()
     }
 
-    func testPublicationSelectsSameRevocationCheckoutBlockerAcrossRecordOrder() async throws {
-        for reverseOrder in [false, true] {
-            let (root, script) = try recoveryFixture()
-            let initial = try await recoveryService(root, script: script)
-            let first = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000011"))
-            let second = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000022"))
-            for id in [first, second] {
-                let request = ShaderRequest(id: id, prompt: "Interrupted request", context: try context())
-                _ = try await initial.control(operation: "requestSubmit", payload: .init(request: request), deviceID: id.uuidString)
-            }
-            let journal = root.appendingPathComponent("journal.json")
-            var rows = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: journal)) as? [[String: Any]])
-            for index in rows.indices {
-                var status = try XCTUnwrap(rows[index]["status"] as? [String: Any])
-                status["stage"] = "repairing"
-                rows[index]["status"] = status
-            }
-            if reverseOrder { rows.reverse() }
-            try JSONSerialization.data(withJSONObject: rows).write(to: journal)
-            let service = try await recoveryService(root, script: script)
-            addTeardownBlock { await service.suspend() }
-            await service.registerRevocationCoordinator(id: UUID()) {}
-            await service.resume()
-            let publication = Task { try await service.ensurePublication() }
-            defer { publication.cancel() }
-            let failure = try await recoveryFailure(publication)
-            XCTAssertTrue(failure.message.contains("TV revocation must settle its owned checkout"))
-            XCTAssertTrue(failure.message.contains(first.uuidString))
-            XCTAssertFalse(failure.message.contains(second.uuidString))
+    func testPreferredBlockingRequestSelectsLowestEligibleIDUnlessOwnerIsEligible() throws {
+        let first = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000011"))
+        let second = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000022"))
+        let ineligible = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000001"))
+        for eligible in [[second, first], [first, second]] {
+            XCTAssertEqual(ShaderRequestScheduling.preferredBlockingRequest(in: eligible, recoveringID: nil), first)
+            XCTAssertEqual(ShaderRequestScheduling.preferredBlockingRequest(in: eligible, recoveringID: second), second)
+            XCTAssertEqual(ShaderRequestScheduling.preferredBlockingRequest(in: eligible, recoveringID: ineligible), first)
         }
+        XCTAssertNil(ShaderRequestScheduling.preferredBlockingRequest(in: [], recoveringID: second))
+    }
+
+    func testPublicationSelectsLowestRevocationCheckoutBlocker() async throws {
+        let (root, script) = try recoveryFixture()
+        let initial = try await recoveryService(root, script: script)
+        addTeardownBlock { await initial.suspend() }
+        let first = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000011"))
+        let second = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000022"))
+        for id in [first, second] {
+            let request = ShaderRequest(id: id, prompt: "Interrupted request", context: try context())
+            _ = try await initial.control(operation: "requestSubmit", payload: .init(request: request), deviceID: id.uuidString)
+        }
+        let journal = root.appendingPathComponent("journal.json")
+        var rows = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: journal)) as? [[String: Any]])
+        for index in rows.indices {
+            var status = try XCTUnwrap(rows[index]["status"] as? [String: Any])
+            status["stage"] = "repairing"
+            rows[index]["status"] = status
+        }
+        try JSONSerialization.data(withJSONObject: rows).write(to: journal)
+        let service = try await recoveryService(root, script: script)
+        addTeardownBlock { await service.suspend() }
+        await service.registerRevocationCoordinator(id: UUID()) {}
+        await service.resume()
+        let publication = Task { try await service.ensurePublication() }
+        defer { publication.cancel() }
+        let failure = try await recoveryFailure(publication)
+        XCTAssertTrue(failure.message.contains("TV revocation must settle its owned checkout"))
+        XCTAssertTrue(failure.message.contains(first.uuidString))
+        XCTAssertFalse(failure.message.contains(second.uuidString))
     }
 
     func testLateReplyAfterExitIsAnErrorRatherThanSIGPIPE() async throws {
@@ -2098,48 +2108,129 @@ final class ShaderRequestTests: XCTestCase {
         }
     }
 
-    func testFailedAppendKeepsSaveErrorOnOriginAfterDiagnosticMoves() async throws {
-        let (root, script) = try recoveryFixture()
-        let configuration = ShaderRequestConfiguration(repository: root.path)
-        let first = root.appendingPathComponent("first"), second = root.appendingPathComponent("second")
-        var store = RequestRecoveryStore()
-        for journal in [first, second] {
-            let key = RequestPaths.canonical(journal)
-            store.entries[key] = .init(journal: key, configuration: configuration, disposition: .retainResult, message: "Original " + journal.lastPathComponent)
-        }
-        try JSONEncoder().encode(store).write(to: root.appendingPathComponent("recovery.json"))
+    func testRevokedCleanupWaitsForEachDiagnosticSaveToBeAcknowledged() async throws {
+        let f = try await revokedCleanupFixture(includeSecondRevokedRequest: true)
+        let first = f.revoked, second = try XCTUnwrap(f.unrelated)
+        let firstKey = RequestPaths.canonical(first), secondKey = RequestPaths.canonical(second)
+        let recoveryFile = f.root.appendingPathComponent("recovery.json"), journalFile = f.root.appendingPathComponent("journal.json")
+        var store = try JSONDecoder().decode(RequestRecoveryStore.self, from: Data(contentsOf: recoveryFile))
+        store.entries[firstKey]?.appendDiagnostic("Recovery state could not be saved: obsolete warning")
+        store.entries[firstKey]?.appendDiagnostic("Earlier checkout diagnostic")
+        try JSONEncoder().encode(store).write(to: recoveryFile)
+        let firstID = try XCTUnwrap(store.entries[firstKey]?.id), secondID = try XCTUnwrap(store.entries[secondKey]?.id)
         let gate = HeldRecoveryWriter(failureOnRelease: RequestPersistence.MetadataAdmission.Unavailable())
-        let service = ShaderRequestService(catalog: DirectoryCatalog(directory: root.appendingPathComponent("catalog")),
-            directory: root, workerScript: script, recoveryWriter: { try gate.write($0, $1) })
-        addTeardownBlock { gate.release(); await service.suspend() }
+        let reconciliation = RequestPreparationGate()
+        let service = ShaderRequestService(catalog: DirectoryCatalog(directory: f.root.appendingPathComponent("catalog")),
+            directory: f.root, workerScript: f.script, reconcileWorker: { journal in
+                if RequestPaths.canonical(journal) == firstKey { await reconciliation.hold() }
+                try RequestWorkerProcess.reconcileOrphan(in: journal)
+            }, recoveryWriter: { try gate.write($0, $1) })
+        let owner = service.retainOwner()
+        addTeardownBlock { gate.release(); gate.release(); await reconciliation.release(); owner.release(); await service.suspend() }
         await service.suspend()
-        try await service.initialize(configuration: configuration)
+        try await service.initialize(configuration: f.configuration)
+        let baseline = try JSONDecoder().decode(RequestRecoveryStore.self, from: Data(contentsOf: recoveryFile))
+        let olderGeneration = await service.recoveryRevision
+        XCTAssertFalse(baseline.entries[firstKey]?.message.contains("obsolete warning") ?? true)
+        XCTAssertTrue(baseline.entries[firstKey]?.message.contains("Earlier checkout diagnostic") ?? false)
+
         gate.arm()
-        let appendFirst = Task { await service.appendRecoveryFailure(journal: first, configuration: configuration,
+        let appendFirst = Task { await service.appendRecoveryFailure(journal: first, configuration: f.configuration,
             error: ShaderRequestError.unavailable("First recovery failed")) }
         defer { appendFirst.cancel(); gate.release() }
         try await waitFor { gate.entered }
-        let appendSecond = Task { await service.appendRecoveryFailure(journal: second, configuration: configuration,
+        gate.arm()
+        let appendSecond = Task { await service.appendRecoveryFailure(journal: second, configuration: f.configuration,
             error: ShaderRequestError.unavailable("Second recovery failed")) }
-        defer { appendSecond.cancel() }
-        let firstID = try XCTUnwrap(store.entries[RequestPaths.canonical(first)]?.id)
-        let secondID = try XCTUnwrap(store.entries[RequestPaths.canonical(second)]?.id)
+        defer { appendSecond.cancel(); gate.release() }
         try await waitFor { await service.recoveryStatuses().contains { $0.id == secondID && $0.message.contains("Second recovery failed") } }
+        gate.release()
         gate.release()
         await appendFirst.value
         await appendSecond.value
 
-        let rows = await service.recoveryStatuses()
-        let firstMessage = try XCTUnwrap(rows.first { $0.id == firstID }?.message)
-        XCTAssertTrue(firstMessage.contains("First recovery failed"))
-        XCTAssertTrue(firstMessage.contains("Recovery state could not be saved"))
-        XCTAssertFalse(rows.first { $0.id == secondID }?.message.contains("Recovery state could not be saved") ?? true)
+        let saveError = "Recovery state could not be saved: "
+        var rows = await service.recoveryStatuses()
+        XCTAssertTrue(rows.first { $0.id == firstID }?.message.contains(saveError) ?? false)
+        XCTAssertTrue(rows.first { $0.id == secondID }?.message.contains(saveError) ?? false)
+
+        let currentGeneration = await service.recoveryRevision
+        var current = baseline
+        current.entries[firstKey]?.appendDiagnostic("First recovery failed")
+        current.entries[secondKey]?.appendDiagnostic("Second recovery failed")
+        // An older full receipt, a recovery-only receipt, and a provisional full receipt cannot acknowledge A.
+        await service.applyPersistenceReceipt(.init(revision: 1,
+            recovery: [recoveryFile: .init(store: baseline, generation: olderGeneration)], includedFiles: [recoveryFile, journalFile]))
+        await service.applyPersistenceReceipt(.init(revision: 2,
+            recovery: [recoveryFile: .init(store: current, generation: currentGeneration)], includedFiles: [recoveryFile]))
+        await service.applyPersistenceReceipt(.init(revision: 3,
+            recovery: [recoveryFile: .init(store: current, generation: currentGeneration)], includedFiles: [recoveryFile, journalFile]), accepted: false)
+        // A snapshot covering B cannot acknowledge A, which is still live in the newer store.
+        current.entries[firstKey] = nil
+        await service.applyPersistenceReceipt(.init(revision: 4,
+            recovery: [recoveryFile: .init(store: current, generation: currentGeneration)], includedFiles: [recoveryFile, journalFile]))
+        rows = await service.recoveryStatuses()
+        XCTAssertTrue(rows.first { $0.id == firstID }?.message.contains(saveError) ?? false)
+        XCTAssertFalse(rows.first { $0.id == secondID }?.message.contains(saveError) ?? true)
+
         await service.resume()
         let publication = Task { try await service.ensurePublication() }
         defer { publication.cancel() }
         let failure = try await recoveryFailure(publication)
         XCTAssertTrue(failure.message.contains("Second recovery failed"))
         XCTAssertFalse(failure.message.contains("First recovery failed"))
+        let cleanupStartedEarly = await reconciliation.entered
+        XCTAssertFalse(cleanupStartedEarly)
+
+        await service.appendRecoveryFailure(journal: second, configuration: f.configuration,
+            error: ShaderRequestError.unavailable("Save current recovery diagnostics"))
+        try await waitFor { await reconciliation.entered }
+        let saved = try JSONDecoder().decode(RequestRecoveryStore.self, from: Data(contentsOf: recoveryFile))
+        XCTAssertTrue(saved.entries[firstKey]?.message.contains("First recovery failed") ?? false)
+        XCTAssertFalse(saved.entries[firstKey]?.message.contains(saveError) ?? true)
+        let log = try String(contentsOf: first.appendingPathComponent("recovery-diagnostic.log"), encoding: .utf8)
+        XCTAssertTrue(log.contains(saveError))
+        rows = await service.recoveryStatuses()
+        XCTAssertFalse(rows.contains { $0.message.contains(saveError) })
+        await reconciliation.release()
+        try await waitFor { !(await service.hasPendingCleanup()) }
+        XCTAssertTrue(RequestProcessIdentity.evidenceExists(first.appendingPathComponent("cleanup-started")))
+        XCTAssertTrue(RequestProcessIdentity.evidenceExists(second.appendingPathComponent("cleanup-started")))
+    }
+
+    func testFailedRequestJournalSaveIsTemporaryAndRetryClearsIt() async throws {
+        let (root, script) = try recoveryFixture(), job = root.appendingPathComponent("setup")
+        let configuration = ShaderRequestConfiguration(repository: root.path)
+        let recoveryFile = root.appendingPathComponent("recovery.json"), journalFile = root.appendingPathComponent("journal.json")
+        let key = RequestPaths.canonical(job)
+        let gate = DraftReplacementGate(failureOnRelease: RequestPersistence.MetadataAdmission.Unavailable())
+        let service = ShaderRequestService(catalog: DirectoryCatalog(directory: root.appendingPathComponent("catalog")),
+            directory: root, workerScript: script,
+            beforePersistenceReplacement: { try gate.before($0) },
+            beforeStartupFinalization: { throw RequestPersistence.MetadataAdmission.Unavailable() })
+        addTeardownBlock { gate.release(); await service.suspend() }
+        await service.suspend()
+        try await service.initialize(configuration: configuration)
+        gate.arm(journalFile)
+        let save = Task { await service.appendRecoveryFailure(journal: job, configuration: configuration,
+            error: ShaderRequestError.unavailable("Checkout diagnosis")) }
+        defer { save.cancel(); gate.release() }
+        try await waitFor { gate.entered }
+        let saved = try JSONDecoder().decode(RequestRecoveryStore.self, from: Data(contentsOf: recoveryFile))
+        XCTAssertEqual(saved.entries[key]?.message, "Checkout diagnosis")
+        gate.release()
+        await save.value
+        let row = await service.recoveryStatuses().first
+        XCTAssertTrue(row?.message.contains("Request metadata could not be saved: ") ?? false)
+        XCTAssertFalse(row?.message.contains("Recovery state could not be saved: ") ?? true)
+        let log = try String(contentsOf: job.appendingPathComponent("recovery-diagnostic.log"), encoding: .utf8)
+        XCTAssertTrue(log.contains("Request metadata could not be saved: "))
+
+        try await service.retryReconciliation(replayTrusted: false)
+        let remaining = await service.recoveryStatuses()
+        XCTAssertTrue(remaining.isEmpty)
+        let recovered = try JSONDecoder().decode(RequestRecoveryStore.self, from: Data(contentsOf: recoveryFile))
+        XCTAssertNil(recovered.entries[key])
     }
 
     func testDetachRetainsItsArchiveIntentsWhenRemovalWriteFails() async throws {
@@ -2327,7 +2418,7 @@ final class ShaderRequestTests: XCTestCase {
     }
 
     func testCommittedDetachWaitsForDepartureHoldOrOwnerlessStorageWrite() async throws {
-        for holdRecovery in [true, false] {
+        for (holdRecovery, writeMetadata) in [(true, false), (true, true), (false, true)] {
             let (root, script) = try recoveryFixture()
             let initial = try await recoveryService(root, script: script)
             let request = ShaderRequest(prompt: "Unrelated request", context: try context())
@@ -2357,15 +2448,8 @@ final class ShaderRequestTests: XCTestCase {
             await service.rememberAuthorityRecovery(endpoint)
             try await service.detachCheckout(.recovery(entry.id))
 
-            if holdRecovery {
-                let hold = await service.holdDepartureRecovery()
-                await service.forgetAuthorityRecovery(endpoint)
-                await service.resume()
-                var stillBlocked = await service.publicationUpdates().makeAsyncIterator()
-                let blocked = await stillBlocked.next()
-                XCTAssertEqual(blocked?.unresolvedFailure, failure)
-                await service.releaseDepartureRecovery(hold)
-            } else {
+            let hold = holdRecovery ? await service.holdDepartureRecovery() : nil
+            if writeMetadata {
                 owner.release()
                 gate.arm(root.appendingPathComponent("journal.json"))
                 let deletion = Task { try await service.deleteFinished(request.id) }
@@ -2376,8 +2460,19 @@ final class ShaderRequestTests: XCTestCase {
                 var stillBlocked = await service.publicationUpdates().makeAsyncIterator()
                 let blocked = await stillBlocked.next()
                 XCTAssertEqual(blocked?.unresolvedFailure, failure)
+                let deferred = await service.schedulingDeferred
+                XCTAssertEqual(deferred, !holdRecovery)
                 gate.release()
                 try await deletion.value
+            } else {
+                await service.forgetAuthorityRecovery(endpoint)
+                await service.resume()
+            }
+            if let hold {
+                var stillBlocked = await service.publicationUpdates().makeAsyncIterator()
+                let blocked = await stillBlocked.next()
+                XCTAssertEqual(blocked?.unresolvedFailure, failure)
+                await service.releaseDepartureRecovery(hold)
             }
 
             try await waitFor {
@@ -4247,7 +4342,7 @@ final class ShaderRequestTests: XCTestCase {
         try await assertExhaustedReplyAllowanceRequiresExplicitRetry(beforeNativePause: false, revokePaused: true, restartRevoked: true)
     }
 
-    private func revokedCleanupFixture(includeUnrelatedRequest: Bool = false) async throws
+    private func revokedCleanupFixture(includeUnrelatedRequest: Bool = false, includeSecondRevokedRequest: Bool = false) async throws
         -> (root: URL, script: URL, configuration: ShaderRequestConfiguration, revoked: URL, unrelated: URL?) {
         let (root, script) = try recoveryFixture(), gitdir = try initializeRecoveryGit(root)
         var configuration = ShaderRequestConfiguration(repository: root.path, model: "fixture", enabled: true)
@@ -4260,13 +4355,14 @@ final class ShaderRequestTests: XCTestCase {
         await seed.suspend()
         try await seed.start(configuration: configuration)
         var store = RequestRecoveryStore(), jobs: [URL] = []
-        for device in includeUnrelatedRequest ? ["A", "B"] : ["A"] {
+        for device in includeUnrelatedRequest || includeSecondRevokedRequest ? ["A", "B"] : ["A"] {
             let request = ShaderRequest(prompt: "A request from TV " + device, context: try context())
             _ = try await seed.control(operation: "requestSubmit", payload: .init(request: request), deviceID: device)
             let job = root.appendingPathComponent(request.id.uuidString), key = RequestPaths.canonical(job)
+            let revoked = device == "A" || includeSecondRevokedRequest
             var entry = RequestRecoveryStore.Entry(journal: key, requestID: request.id, configuration: configuration,
-                                                  disposition: device == "A" ? .cleanup : .resume, message: "Recovery for TV " + device)
-            if device == "A" { entry.cleanupAfterRevocation = true }
+                                                  disposition: revoked ? .cleanup : .resume, message: "Recovery for TV " + device)
+            if revoked { entry.cleanupAfterRevocation = true }
             store.entries[key] = entry; jobs.append(job)
             try Data("preserved".utf8).write(to: job.appendingPathComponent("owned-patch"))
         }
@@ -4274,7 +4370,7 @@ final class ShaderRequestTests: XCTestCase {
         var rows = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: journal)) as? [[String: Any]])
         for index in rows.indices {
             var status = try XCTUnwrap(rows[index]["status"] as? [String: Any])
-            if status["deviceID"] as? String == "A" {
+            if status["deviceID"] as? String == "A" || includeSecondRevokedRequest {
                 rows[index]["revoked"] = true; rows[index]["cleanupPending"] = true
                 status["stage"] = "failed"
             } else { status["stage"] = "repairing" }
@@ -5805,8 +5901,10 @@ extension ShaderRequestTests {
 private final class DraftReplacementGate: @unchecked Sendable {
     private let lock = NSLock(), gate = DispatchSemaphore(value: 0)
     private var target: String?, waiting = false
-    private let failAfterRelease: Bool
-    init(failAfterRelease: Bool = true) { self.failAfterRelease = failAfterRelease }
+    private let failureOnRelease: (any Error)?
+    init(failAfterRelease: Bool = true, failureOnRelease: any Error = POSIXError(.ENOSPC)) {
+        self.failureOnRelease = failAfterRelease ? failureOnRelease : nil
+    }
     var entered: Bool { lock.withLock { waiting } }
     func arm(_ url: URL) { lock.withLock { target = url.path; waiting = false } }
     func release() { gate.signal() }
@@ -5814,7 +5912,7 @@ private final class DraftReplacementGate: @unchecked Sendable {
         let pause = lock.withLock { if target == file.path { target = nil; waiting = true; return true }; return false }
         if pause {
             guard gate.wait(timeout: .now() + 8) == .success else { throw POSIXError(.ETIMEDOUT) }
-            if failAfterRelease { throw POSIXError(.ENOSPC) }
+            if let failureOnRelease { throw failureOnRelease }
         }
     }
 }
@@ -6599,6 +6697,7 @@ extension ShaderRequestTests {
         let (root, script) = try recoveryFixture(), active = root.appendingPathComponent("active.json")
         try Data("{".utf8).write(to: active)
         let service = ShaderRequestService(catalog: DirectoryCatalog(directory: root.appendingPathComponent("catalog")), directory: root, workerScript: script)
+        addTeardownBlock { await service.suspend() }
         let input = ShaderRequestConfiguration(repository: root.path, codex: "/captured/codex", python: "/usr/bin/python3", git: "/usr/bin/git", shaderTool: "/captured/tool", model: "captured-model", reasoning: "medium", enabled: true)
         await service.suspend(); try await service.initialize(configuration: input)
         try await service.initialize(configuration: .init())
@@ -6613,7 +6712,35 @@ extension ShaderRequestTests {
         let disabled = try await service.control(operation: "requestStatus", payload: .init(), deviceID: "TV")
         XCTAssertFalse(disabled.enabled)
         XCTAssertEqual(disabled.message, "Settings restored. Verify setup on the Mac to enable requests.")
-        await service.resume(); try await service.verify(configuration: expected)
+
+        try await service.disable()
+        let stale = try await service.control(operation: "requestStatus", payload: .init(), deviceID: "TV")
+        XCTAssertEqual(stale.message, "Shader requests are disabled.")
+        let job = root.appendingPathComponent("publication")
+        let key = RequestPaths.canonical(job)
+        _ = try RequestWorkerOperation.begin(mode: "publication", configuration: expected, in: job)
+        let recoveryFile = root.appendingPathComponent("recovery.json")
+        var store = try JSONDecoder().decode(RequestRecoveryStore.self, from: Data(contentsOf: recoveryFile))
+        let pending = RequestRecoveryStore.Entry(journal: key, configuration: expected, disposition: .detach,
+            message: "Pending Detach", archiveID: UUID())
+        store.entries[key] = pending
+        let generation = await service.recoveryRevision
+        await service.applyPersistenceReceipt(.init(revision: 0, recovery: [recoveryFile: .init(store: store, generation: generation)]))
+
+        let workingPreflight = try Data(contentsOf: script)
+        try "import json;print(json.dumps(dict(event='failure',message='Test stops before setup acceptance')),flush=True);raise SystemExit(1)"
+            .write(to: script, atomically: true, encoding: .utf8)
+        await service.resume()
+        do { try await service.verify(configuration: expected); XCTFail("Preflight should fail after finishing Detach") }
+        catch { XCTAssertTrue(error.localizedDescription.contains("Test stops before setup acceptance"), error.localizedDescription) }
+        let remaining = await service.recoveryStatuses()
+        XCTAssertFalse(remaining.contains { $0.id == pending.id })
+        let reconciled = try await service.control(operation: "requestStatus", payload: .init(), deviceID: "TV")
+        XCTAssertFalse(reconciled.enabled)
+        XCTAssertEqual(reconciled.message, disabled.message)
+
+        try workingPreflight.write(to: script, options: .atomic)
+        try await service.verify(configuration: expected)
         let verified = await service.setupSnapshot(); XCTAssertEqual(verified.phase, .accepted); XCTAssertTrue(verified.configuration?.enabled == true)
     }
 
