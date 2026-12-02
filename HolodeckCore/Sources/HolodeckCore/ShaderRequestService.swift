@@ -278,6 +278,7 @@ public actor ShaderRequestService {
     private var metadataIssue: MetadataIssue? { didSet { if metadataIssue != nil { invalidateDepartureRetirement() } } }
     private var startupFinalizationFailure: String? { didSet { if startupFinalizationFailure != nil { invalidateDepartureRetirement() } } }
     private let beforeStartupFinalization: @Sendable () async throws -> Void
+    private let afterRecoveryDiagnosticSave: (@Sendable () async -> Void)?
     // Inspection completion releases shared load waiters; only a fully decoded
     // baseline and an inspected fault marker authorize metadata mutation.
     private var acceptedMetadataAvailable = false
@@ -1260,6 +1261,7 @@ public actor ShaderRequestService {
         self.persistence = RequestPersistence(directory: directory, metadataAdmission: metadataAdmission)
         self.prepareCleanup = {}
         self.beforeStartupFinalization = {}
+        self.afterRecoveryDiagnosticSave = nil
         self.removeRecordDirectory = { try FileManager.default.removeItem(at: $0) }
         self.readMaintenanceProposal = { try RequestWorkerOperation.read(in: $0) }
         self.bundledShaderTool = Bundle.main.resourceURL?.appendingPathComponent("Tools/holodeck-shader-tool").path
@@ -1272,11 +1274,13 @@ public actor ShaderRequestService {
          beforePersistenceReplacement: @escaping @Sendable (URL) throws -> Void = { _ in },
          readMaintenanceProposal: @escaping @Sendable (URL) throws -> RequestWorkerOperation? = { try RequestWorkerOperation.read(in: $0) },
          removeRecordDirectory: @escaping @Sendable (URL) throws -> Void = { try FileManager.default.removeItem(at: $0) },
-         beforeStartupFinalization: @escaping @Sendable () async throws -> Void = {}) {
+         beforeStartupFinalization: @escaping @Sendable () async throws -> Void = {},
+         afterRecoveryDiagnosticSave: (@Sendable () async -> Void)? = nil) {
         self.catalog = catalog; self.directory = directory; self.workerScript = workerScript
         self.reconcileWorker = reconcileWorker; self.waitForWorker = waitForWorker; self.persistence = RequestPersistence(directory: directory, metadataAdmission: metadataAdmission, recoveryWriter: recoveryWriter, beforeReplacement: beforePersistenceReplacement)
         self.prepareCleanup = prepareCleanup
         self.beforeStartupFinalization = beforeStartupFinalization
+        self.afterRecoveryDiagnosticSave = afterRecoveryDiagnosticSave
         self.removeRecordDirectory = removeRecordDirectory
         self.readMaintenanceProposal = readMaintenanceProposal
         self.bundledShaderTool = bundledShaderTool ?? Bundle.main.resourceURL?.appendingPathComponent("Tools/holodeck-shader-tool").path
@@ -1948,7 +1952,9 @@ public actor ShaderRequestService {
             }
             if reconciliationTask?.id == id, !detaching {
                 if let persistenceFailure { failPendingPublicationForRecovery(persistenceFailure) }
-                else if let entry = recoveryEntry(matching: source) { failPendingPublicationForRecovery(entry.message, source: .init(entry)) }
+                else if !hasInFlightRecoveryDiagnosticSave, let entry = recoveryEntry(matching: source) {
+                    failPendingPublicationForRecovery(entry.message, source: .init(entry))
+                }
             }
             throw error
         }
@@ -2548,6 +2554,7 @@ public actor ShaderRequestService {
         }
         let diagnostic = [detail, saveDetail].compactMap { $0 }.joined(separator: "\n")
         _ = try? await persistence.perform { try RequestJournalWriter.appendDiagnostic(diagnostic, to: log) }
+        await afterRecoveryDiagnosticSave?()
     }
     private func finalizeDetachment(_ entry: RequestRecoveryStore.Entry) async throws {
         let permit = try admitMetadataMutation()
