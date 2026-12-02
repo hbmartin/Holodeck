@@ -2219,7 +2219,7 @@ final class ShaderRequestTests: XCTestCase {
     }
 
     func testRestoredRecoveryEntryWaitsForFullSaveAfterRemovalRollsBack() async throws {
-        for failFullWrite in [false, true] {
+        for (failFullWrite, acknowledgeBeforeFailure) in [(false, false), (true, false), (true, true)] {
             let (root, script) = try recoveryFixture(), job = root.appendingPathComponent("setup")
             let key = RequestPaths.canonical(job), configuration = ShaderRequestConfiguration(repository: root.path)
             let recoveryFile = root.appendingPathComponent("recovery.json"), journalFile = root.appendingPathComponent("journal.json")
@@ -2274,16 +2274,38 @@ final class ShaderRequestTests: XCTestCase {
             await service.acknowledgeRecoveryDiagnosticSaves(absent)
             await service.acknowledgeRecoveryDiagnosticSaves(.init(revision: 2,
                 recovery: [recoveryFile: .init(store: baseline, generation: savedBeforeRollback)], includedFiles: [recoveryFile, journalFile]))
-            let warning = "Recovery state could not be saved: "
+            let originalWarning = "Recovery state could not be saved: "
+            let fullSaveWarning = "Request metadata could not be saved: " + unavailable.localizedDescription
             let beforeFullSave = await service.recoveryStatuses().first { $0.id == entry.id }
-            XCTAssertTrue(beforeFullSave?.message.contains(warning) ?? false)
+            XCTAssertTrue(beforeFullSave?.message.contains(originalWarning) ?? false)
+            if acknowledgeBeforeFailure {
+                let restoredGeneration = await service.recoveryRevision
+                await service.acknowledgeRecoveryDiagnosticSaves(.init(revision: 3,
+                    recovery: [recoveryFile: .init(store: evidence, generation: restoredGeneration)], includedFiles: [recoveryFile, journalFile]))
+                let acknowledged = await service.recoveryStatuses().first { $0.id == entry.id }
+                XCTAssertEqual(acknowledged?.message, evidence.entries[key]?.message)
+            }
             journalWrite.release()
             do { try await removal.value; XCTFail("Failed removal returned success") }
             catch is RequestPersistence.MetadataAdmission.Unavailable {}
             let afterFullSave = await service.recoveryStatuses().first { $0.id == entry.id }
             XCTAssertTrue(afterFullSave?.message.contains("New checkout diagnostic") ?? false)
-            XCTAssertEqual(afterFullSave?.message.contains(warning), failFullWrite)
+            XCTAssertFalse(afterFullSave?.message.contains(originalWarning) ?? true)
+            XCTAssertEqual(afterFullSave?.message.contains(fullSaveWarning), failFullWrite && !acknowledgeBeforeFailure)
             XCTAssertEqual(RequestProcessIdentity.evidenceExists(journalFile), !failFullWrite)
+
+            if failFullWrite && !acknowledgeBeforeFailure {
+                let saved = try JSONDecoder().decode(RequestRecoveryStore.self, from: Data(contentsOf: recoveryFile))
+                XCTAssertEqual(saved.entries[key]?.message, evidence.entries[key]?.message)
+                await service.appendRecoveryFailure(journal: job, configuration: configuration,
+                    error: ShaderRequestError.unavailable("Later checkout diagnostic"))
+                let later = await service.recoveryStatuses().first { $0.id == entry.id }
+                let latest = try JSONDecoder().decode(RequestRecoveryStore.self, from: Data(contentsOf: recoveryFile))
+                XCTAssertTrue(later?.message.contains("Later checkout diagnostic") ?? false)
+                XCTAssertFalse(later?.message.contains(fullSaveWarning) ?? true)
+                XCTAssertEqual(later?.message, latest.entries[key]?.message)
+                XCTAssertTrue(RequestProcessIdentity.evidenceExists(journalFile))
+            }
         }
     }
 

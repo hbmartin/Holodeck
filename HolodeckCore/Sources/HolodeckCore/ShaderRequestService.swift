@@ -2018,7 +2018,7 @@ public actor ShaderRequestService {
         do { try await persist() }
         catch {
             var pendingDetaches: [RequestRecoveryStore.Entry] = []
-            var restored: [RecoveryEntryIdentity] = []
+            var restored: Set<RecoveryEntryIdentity> = []
             for (key, var entry) in removed {
                 let source = RecoveryEntryIdentity(entry)
                 if let current = recovery.entries[key] {
@@ -2032,7 +2032,7 @@ public actor ShaderRequestService {
                 }
                 recovery.entries[key] = entry
                 recoveryDiagnosticSaves[source]?.requiredReceiptGeneration = recoveryRevision
-                restored.append(source)
+                restored.insert(source)
                 if let admission = admissions[key] { restoreRevokedCleanupAdmissions([key: admission]) }
             }
             let pendingDetach = pendingDetaches.min(by: { $0.journal < $1.journal })
@@ -2040,9 +2040,7 @@ public actor ShaderRequestService {
             if !restored.isEmpty {
                 // The failed write may already have replaced the recovery file.
                 try? await persistRecovery(retainingEvidence: true)
-                if persistenceFailure == nil, restored.contains(where: { recoveryDiagnosticSaves[$0] != nil && recoveryEntry(matching: $0) != nil }) {
-                    _ = try? await persist(operation: "save restored recovery metadata")
-                }
+                await persistRestoredRecoveryMetadata(restored)
             }
             if let entry = pendingDetach {
                 throw DetachRemovalFailure(journal: entry.journal, entryID: entry.id, underlying: error)
@@ -2053,6 +2051,28 @@ public actor ShaderRequestService {
             recoveryDiagnosticSaves[.init(entry)] = nil
         }
         finishCommittedDetachment(removed.values.filter { $0.disposition == .detach }, publicationFailure: publicationFailure)
+    }
+
+    private func persistRestoredRecoveryMetadata(_ restored: Set<RecoveryEntryIdentity>) async {
+        guard persistenceFailure == nil else { return }
+        let pendingSaves = recoveryDiagnosticSaves.filter { source, _ in
+            restored.contains(source) && recoveryEntry(matching: source) != nil
+        }
+        guard !pendingSaves.isEmpty else { return }
+        do { try await persist(operation: "save restored recovery metadata") }
+        catch {
+            let warning = Self.recoverySaveWarning(error, savingRequestMetadata: true)
+            var changed = false
+            for (source, pending) in pendingSaves {
+                guard let current = recoveryDiagnosticSaves[source], recoveryEntry(matching: source) != nil,
+                      current.attemptGeneration == pending.attemptGeneration,
+                      current.requiredReceiptGeneration == pending.requiredReceiptGeneration,
+                      current.failure != warning else { continue }
+                recoveryDiagnosticSaves[source]?.failure = warning
+                changed = true
+            }
+            if changed { emitUpdates() }
+        }
     }
 
     private func finishCommittedDetachment(_ entries: [RequestRecoveryStore.Entry], publicationFailure: ShaderRequestPublicationFailure?) {
@@ -2495,6 +2515,11 @@ public actor ShaderRequestService {
         await persistRecoveryDiagnostic(detail, source: .init(entry))
     }
 
+    private static func recoverySaveWarning(_ error: any Error, savingRequestMetadata: Bool) -> String {
+        let prefix = savingRequestMetadata ? "Request metadata could not be saved: " : "Recovery state could not be saved: "
+        return prefix + BoundedDiagnostics.bounded(error.localizedDescription, bytes: 2048)
+    }
+
     private func persistRecoveryDiagnostic(_ detail: String, source: RecoveryEntryIdentity) async {
         let log = URL(fileURLWithPath: source.journal).appendingPathComponent("recovery-diagnostic.log")
         let generation = recoveryRevision
@@ -2508,8 +2533,7 @@ public actor ShaderRequestService {
             try await persist()
         }
         catch {
-            let prefix = savingRequestMetadata ? "Request metadata could not be saved: " : "Recovery state could not be saved: "
-            let message = prefix + BoundedDiagnostics.bounded(error.localizedDescription, bytes: 2048)
+            let message = Self.recoverySaveWarning(error, savingRequestMetadata: savingRequestMetadata)
             saveDetail = message
             if recoveryDiagnosticSaves[source]?.attemptGeneration == generation { recoveryDiagnosticSaves[source]?.failure = message }
             if recoveryEntry(matching: source) == nil, reconciliationDiagnostic?.source == source {
