@@ -1,0 +1,70 @@
+name: Swift Package Version Updates
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  report-pr:
+    name: Report updates on pull requests
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check Holodeck Xcode project
+        uses: hbmartin/github-action-spm_version_updates@v3
+        with:
+          xcode-project-path: Holodeck.xcodeproj
+          check-when-exact: true
+          allow-hosts: github.com
+
+      - name: Check HolodeckCore manifest
+        uses: hbmartin/github-action-spm_version_updates@v3
+        with:
+          package-manifest-paths: HolodeckCore/Package.swift
+          check-when-exact: true
+          allow-hosts: github.com
+          comment: false
+          setup-ruby: false
+          # Both invocations share the same tag cache key for this run.
+          cache-version-tags: false
+
+  report-manual:
+    name: Report updates on demand
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check Holodeck Xcode project
+        uses: hbmartin/github-action-spm_version_updates@v3
+        with:
+          xcode-project-path: Holodeck.xcodeproj
+          check-when-exact: true
+          allow-hosts: github.com
+          comment: false
+          open-tracking-issue: true
+
+      - name: Check HolodeckCore manifest
+        uses: hbmartin/github-action-spm_version_updates@v3
+        with:
+          package-manifest-paths: HolodeckCore/Package.swift
+          check-when-exact: true
+          allow-hosts: github.com
+          comment: false
+          setup-ruby: false
+          cache-version-tags: false
