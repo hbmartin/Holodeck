@@ -280,6 +280,7 @@ public actor ShaderRequestService {
     private var metadataIssue: MetadataIssue? { didSet { if metadataIssue != nil { invalidateDepartureRetirement() } } }
     private var startupFinalizationFailure: String? { didSet { if startupFinalizationFailure != nil { invalidateDepartureRetirement() } } }
     private let beforeStartupFinalization: @Sendable () async throws -> Void
+    private let beforeRecoveryDiagnosticLog: (@Sendable (String) async -> Void)?
     private let afterRecoveryDiagnosticSave: (@Sendable () async -> Void)?
     // Inspection completion releases shared load waiters; only a fully decoded
     // baseline and an inspected fault marker authorize metadata mutation.
@@ -625,6 +626,7 @@ public actor ShaderRequestService {
         let attemptGeneration: UInt64
         var requiredReceiptGeneration: UInt64
         var inFlight = true
+        var metadataAcknowledged = false
         var failure: String?
     }
     private var recoveryDiagnosticSaves: [RecoveryEntryIdentity: RecoveryDiagnosticSave] = [:]
@@ -1271,6 +1273,7 @@ public actor ShaderRequestService {
         self.persistence = RequestPersistence(directory: directory, metadataAdmission: metadataAdmission)
         self.prepareCleanup = {}
         self.beforeStartupFinalization = {}
+        self.beforeRecoveryDiagnosticLog = nil
         self.afterRecoveryDiagnosticSave = nil
         self.removeRecordDirectory = { try FileManager.default.removeItem(at: $0) }
         self.readMaintenanceProposal = { try RequestWorkerOperation.read(in: $0) }
@@ -1285,12 +1288,14 @@ public actor ShaderRequestService {
          readMaintenanceProposal: @escaping @Sendable (URL) throws -> RequestWorkerOperation? = { try RequestWorkerOperation.read(in: $0) },
          removeRecordDirectory: @escaping @Sendable (URL) throws -> Void = { try FileManager.default.removeItem(at: $0) },
          beforeStartupFinalization: @escaping @Sendable () async throws -> Void = {},
+         beforeRecoveryDiagnosticLog: (@Sendable (String) async -> Void)? = nil,
          afterRecoveryDiagnosticSave: (@Sendable () async -> Void)? = nil) {
         self.catalog = catalog; self.directory = directory; self.workerScript = workerScript
         self.timings = RequestTimingRecorder(directory: directory)
         self.reconcileWorker = reconcileWorker; self.waitForWorker = waitForWorker; self.persistence = RequestPersistence(directory: directory, metadataAdmission: metadataAdmission, recoveryWriter: recoveryWriter, beforeReplacement: beforePersistenceReplacement)
         self.prepareCleanup = prepareCleanup
         self.beforeStartupFinalization = beforeStartupFinalization
+        self.beforeRecoveryDiagnosticLog = beforeRecoveryDiagnosticLog
         self.afterRecoveryDiagnosticSave = afterRecoveryDiagnosticSave
         self.removeRecordDirectory = removeRecordDirectory
         self.readMaintenanceProposal = readMaintenanceProposal
@@ -1821,19 +1826,22 @@ public actor ShaderRequestService {
             return
         }
         guard recoveryEntry(matching: source) != nil, pendingPublication != nil else { return }
-        pendingPublication?.deferredRecoverySource = source
+        let pendingSource = pendingPublication?.deferredRecoverySource
+        if pendingSource.flatMap({ recoveryEntry(matching: $0) }) == nil {
+            pendingPublication?.deferredRecoverySource = source
+        }
         _ = settleDeferredReconciliationFailure()
     }
 
     /// The pending publication owns its recovery source even if another journal
     /// has since supplied the diagnostic shown in Settings.
-    private func settleDeferredReconciliationFailure() -> Bool {
+    private func settleDeferredReconciliationFailure(waitForSave: Bool = true) -> Bool {
         guard let source = pendingPublication?.deferredRecoverySource else { return false }
         guard let entry = recoveryEntry(matching: source) else {
             pendingPublication?.deferredRecoverySource = nil
             return false
         }
-        if recoveryDiagnosticSaves[source]?.inFlight == true { return true }
+        if recoveryDiagnosticSaves[source]?.inFlight == true { return waitForSave }
         return failPendingPublicationForRecovery(recoveryMessage(entry), source: .recoveryEntry(source))
     }
 
@@ -2088,6 +2096,7 @@ public actor ShaderRequestService {
                 }
                 recovery.entries[key] = entry
                 recoveryDiagnosticSaves[source]?.requiredReceiptGeneration = recoveryRevision
+                recoveryDiagnosticSaves[source]?.metadataAcknowledged = false
                 restored.insert(source)
                 if let admission = admissions[key] { restoreRevokedCleanupAdmissions([key: admission]) }
             }
@@ -2529,13 +2538,21 @@ public actor ShaderRequestService {
         guard !recoveryDiagnosticSaves.isEmpty,
               receipt.includedFiles.contains(directory.appendingPathComponent("journal.json")),
               let saved = receipt.recovery[directory.appendingPathComponent("recovery.json")] else { return }
-        let previousCount = recoveryDiagnosticSaves.count
+        var changed = false
         // A provisional removal can roll back even if another snapshot omitted the same entry.
-        recoveryDiagnosticSaves = recoveryDiagnosticSaves.filter { source, save in
-            saved.generation < save.requiredReceiptGeneration || saved.store.entries[source.journal]?.id != source.id ||
-                recoveryEntry(matching: source) == nil
+        for (source, save) in recoveryDiagnosticSaves where !save.metadataAcknowledged &&
+            saved.generation >= save.requiredReceiptGeneration && saved.store.entries[source.journal]?.id == source.id &&
+            recoveryEntry(matching: source) != nil {
+            if save.inFlight {
+                // The receipt settles metadata. The log append still owns the in-flight marker.
+                recoveryDiagnosticSaves[source]?.metadataAcknowledged = true
+                recoveryDiagnosticSaves[source]?.failure = nil
+            } else {
+                recoveryDiagnosticSaves[source] = nil
+            }
+            changed = true
         }
-        if previousCount != recoveryDiagnosticSaves.count {
+        if changed {
             emitUpdates()
             if pendingPublication != nil || (!revokedCleanupAdmissions.isEmpty && scheduledReconciliationEntries != nil) { scheduleWakeup() }
         }
@@ -2599,10 +2616,14 @@ public actor ShaderRequestService {
             emitUpdates()
         }
         let diagnostic = [detail, saveDetail].compactMap { $0 }.joined(separator: "\n")
+        await beforeRecoveryDiagnosticLog?(detail)
         _ = try? await persistence.perform { try RequestJournalWriter.appendDiagnostic(diagnostic, to: log) }
-        if recoveryDiagnosticSaves[source]?.attemptGeneration == generation {
-            recoveryDiagnosticSaves[source]?.inFlight = false
-            if pendingPublication != nil { scheduleWakeup() }
+        if let save = recoveryDiagnosticSaves[source], save.attemptGeneration == generation {
+            if save.metadataAcknowledged { recoveryDiagnosticSaves[source] = nil }
+            else { recoveryDiagnosticSaves[source]?.inFlight = false }
+            if pendingPublication != nil || (!revokedCleanupAdmissions.isEmpty && scheduledReconciliationEntries != nil) {
+                scheduleWakeup()
+            }
         }
         await afterRecoveryDiagnosticSave?()
     }
@@ -4183,7 +4204,7 @@ public actor ShaderRequestService {
             let earlierFailure = independentFailure ?? failedCleanup?.cleanupFailure
             let cleanupSource = independentFailure == nil ? failedCleanup.map { PublicationFailureSource.request($0.status.id) } : nil
             if let earlierFailure, failPendingPublicationForRecovery(earlierFailure, source: cleanupSource) { return }
-            if earlierFailure == nil, idle, settleDeferredReconciliationFailure() { return }
+            if earlierFailure == nil, idle, settleDeferredReconciliationFailure(waitForSave: false) { return }
             if earlierFailure == nil, idle, !hasInFlightRecoveryDiagnosticSave {
                 let entry = reconciliationFailure == nil ? blockingRecoveryEntry : reconciliationRecoveryEntry
                 if let failure = reconciliationFailure ?? entry?.message,

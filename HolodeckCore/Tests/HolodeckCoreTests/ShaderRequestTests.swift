@@ -2382,6 +2382,48 @@ final class ShaderRequestTests: XCTestCase {
         await unrelatedSave.value
     }
 
+    func testPublicationWaitsForTheSameEntriesDiagnosticLogAttempt() async throws {
+        for obstructLog in [false, true] {
+            let firstSave = RequestPreparationGate(), append = RequestPreparationGate()
+            let newerMessage = "Newer setup diagnosis"
+            let f = try await publicationRecoveryFixture(reconcile: { journal in
+                if journal.lastPathComponent == "setup" { throw ShaderRequestError.unavailable("First checkout diagnosis") }
+                try RequestWorkerProcess.reconcileOrphan(in: journal)
+            }, beforeRecoveryDiagnosticLog: { detail in
+                if detail == newerMessage { await append.hold() }
+            }, afterRecoveryDiagnosticSave: { await firstSave.hold() })
+            let owner = f.service.retainOwner()
+            addTeardownBlock { await firstSave.release(); await append.release(); owner.release(); await f.service.suspend() }
+            let publication = Task { try await f.service.ensurePublication(force: true) }
+            defer { publication.cancel() }
+            try await waitFor { await f.service.pendingPublicationWaiterCount == 1 }
+            await f.service.resume()
+            try await waitFor { await firstSave.entered }
+
+            let setup = f.root.appendingPathComponent("setup")
+            let log = setup.appendingPathComponent("recovery-diagnostic.log")
+            let configuration = await f.service.configurationValue()
+            let save = Task { await f.service.appendRecoveryFailure(journal: setup, configuration: configuration,
+                error: ShaderRequestError.unavailable(newerMessage)) }
+            defer { save.cancel() }
+            try await waitFor { await append.entered }
+            if obstructLog {
+                try FileManager.default.removeItem(at: log)
+                try FileManager.default.createDirectory(at: log, withIntermediateDirectories: false)
+            }
+            await firstSave.release()
+            try await waitFor { await f.service.recoveryStatuses().contains { $0.kind == .reconciliation && !$0.isRunning } }
+            let pending = await f.service.pendingPublicationWaiterCount
+            XCTAssertEqual(pending, 1)
+            await append.release()
+            try await waitFor { await f.service.pendingPublicationWaiterCount == 0 }
+            let failure = try await recoveryFailure(publication)
+            XCTAssertTrue(failure.message.contains(newerMessage), failure.message)
+            if !obstructLog { XCTAssertTrue(try String(contentsOf: log, encoding: .utf8).contains(newerMessage)) }
+            await save.value
+        }
+    }
+
     func testRevokedCleanupWaitsForEachDiagnosticSaveToBeAcknowledged() async throws {
         let f = try await revokedCleanupFixture(includeSecondRevokedRequest: true)
         let first = f.revoked, second = try XCTUnwrap(f.unrelated)
@@ -3178,6 +3220,7 @@ final class ShaderRequestTests: XCTestCase {
     private func publicationRecoveryFixture(gate: RequestPreparationGate? = nil,
         reconcile: @escaping @Sendable (URL) async throws -> Void = { try RequestWorkerProcess.reconcileOrphan(in: $0) },
         recoveryWriter: @escaping @Sendable (Data, URL) throws -> Void = { try RequestJournalWriter.write($0, to: $1) },
+        beforeRecoveryDiagnosticLog: (@Sendable (String) async -> Void)? = nil,
         afterRecoveryDiagnosticSave: (@Sendable () async -> Void)? = nil
     ) async throws -> (root: URL, script: URL, authoring: URL, catalog: DirectoryCatalog, service: ShaderRequestService) {
         let (root, script) = try recoveryFixture()
@@ -3208,7 +3251,8 @@ final class ShaderRequestTests: XCTestCase {
         }
         let catalog = DirectoryCatalog(directory: root.appendingPathComponent("catalog"), previewGenerator: previews)
         let service = ShaderRequestService(catalog: catalog, directory: root, workerScript: script, reconcileWorker: reconcile,
-            recoveryWriter: recoveryWriter, afterRecoveryDiagnosticSave: afterRecoveryDiagnosticSave)
+            recoveryWriter: recoveryWriter, beforeRecoveryDiagnosticLog: beforeRecoveryDiagnosticLog,
+            afterRecoveryDiagnosticSave: afterRecoveryDiagnosticSave)
         await service.suspend()
         try await service.initialize(configuration: .init(repository: authoring.path, shaderTool: NativeShaderToolFixture.executable.path, enabled: true))
         return (root, script, authoring, catalog, service)
