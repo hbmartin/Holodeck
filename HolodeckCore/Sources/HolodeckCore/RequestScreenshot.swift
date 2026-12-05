@@ -14,8 +14,8 @@ nonisolated enum RequestScreenshot {
         let fittedHeight = max(1, Int((Double(height) * scale).rounded()))
         let horizontalPadding = canvasWidth - fittedWidth
         let verticalPadding = canvasHeight - fittedHeight
-        // Fill the canvas when rounding would leave a single pixel of padding.
-        if horizontalPadding + verticalPadding == 1 {
+        // Avoid thin black lines around captures that nearly fill the canvas.
+        if horizontalPadding + verticalPadding <= 2 {
             return CGRect(x: 0, y: 0, width: canvasWidth, height: canvasHeight)
         }
         return CGRect(x: horizontalPadding / 2, y: verticalPadding / 2, width: fittedWidth, height: fittedHeight)

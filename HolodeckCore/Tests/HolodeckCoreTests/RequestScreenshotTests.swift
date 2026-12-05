@@ -1,8 +1,8 @@
 import CoreGraphics
+import Dependencies
 import Foundation
 import ImageIO
-import Metal
-import MetalPerformanceShaders
+import MetalKit
 import XCTest
 import zlib
 @testable import HolodeckCore
@@ -56,9 +56,9 @@ final class RequestScreenshotTests: XCTestCase {
         XCTAssertThrowsError(try context.validate())
     }
 
-    func testEncodeFillsCanvasWhenFitIsOnePixelShort() throws {
+    func testEncodeFillsCanvasWhenFitIsUpToTwoPixelsShort() throws {
         let canvas = CGRect(x: 0, y: 0, width: 1280, height: 720)
-        for (width, height) in [(1000, 562), (1000, 563)] {
+        for (width, height) in [(1000, 561), (1000, 562), (1000, 563), (2000, 1127)] {
             XCTAssertEqual(RequestScreenshot.fittedRect(width: width, height: height), canvas)
             let png = try RequestScreenshot.encode(pixels: Data(repeating: 255, count: width * height * 4),
                                                    width: width, height: height, bytesPerRow: width * 4)
@@ -79,64 +79,29 @@ final class RequestScreenshotTests: XCTestCase {
         }
     }
 
-    func testOversizedMetalReadbackFitsAndFiltersFineDetail() throws {
-        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal is unavailable on this host") }
-        guard MPSSupportsMTLDevice(device) else { throw XCTSkip("Metal Performance Shaders is unavailable on this device") }
+    func testOversizedMetalReadbackFitsAndFiltersFineDetail() async throws {
+        let device = try metalDevice()
         let queue = try XCTUnwrap(device.makeCommandQueue())
+        let source = try renderedFixture(queue: queue, width: 7680, height: 2400, stripePeriod: 7, whitePixels: 2)
+        let pipeline = try await RequestScreenshotResizer.makePipeline(device: device)
         let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm_srgb,
-            width: 7680, height: 2400, mipmapped: false)
-        descriptor.storageMode = .private
-        descriptor.usage = [.renderTarget, .shaderRead]
-        let source = try XCTUnwrap(device.makeTexture(descriptor: descriptor))
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = source
-        pass.colorAttachments[0].loadAction = .dontCare
-        pass.colorAttachments[0].storeAction = .store
-        let library = try device.makeLibrary(source: """
-            #include <metal_stdlib>
-            using namespace metal;
-
-            vertex float4 captureVertex(uint i [[vertex_id]]) {
-                return float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, 0, 1);
-            }
-
-            fragment float4 captureFragment(float4 position [[position]]) {
-                if (position.y >= 512 && position.y < 1024) {
-                    float shade = uint(position.x) % 7 < 2 ? 1.0 : 0.0;
-                    return float4(shade, shade, shade, 1);
-                }
-                if (position.y >= 1400 && position.y < 1900) {
-                    return float4(0.5, 0.25, 0.125, 1);
-                }
-                return float4(1);
-            }
-            """, options: nil)
-        let pipeline = MTLRenderPipelineDescriptor()
-        pipeline.vertexFunction = try XCTUnwrap(library.makeFunction(name: "captureVertex"))
-        pipeline.fragmentFunction = try XCTUnwrap(library.makeFunction(name: "captureFragment"))
-        pipeline.colorAttachments[0].pixelFormat = descriptor.pixelFormat
-        let pipelineState = try device.makeRenderPipelineState(descriptor: pipeline)
-        let render = try XCTUnwrap(commandBuffer.makeRenderCommandEncoder(descriptor: pass))
-        render.setRenderPipelineState(pipelineState)
-        render.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-        render.endEncoding()
-
         let rect = RequestScreenshot.fittedRect(width: source.width, height: source.height)
         XCTAssertEqual(rect, CGRect(x: 0, y: 160, width: 1280, height: 400))
-        let readback = try XCTUnwrap(Renderer.snapshotTexture(source, contentRect: rect, commandBuffer: commandBuffer))
+        let readback = try RequestScreenshotResizer.encode(source, contentRect: rect, pipeline: pipeline, commandBuffer: commandBuffer)
         XCTAssertEqual(readback.width, 1280)
         XCTAssertEqual(readback.height, 400)
+        XCTAssertEqual(readback.pixelFormat, .bgra8Unorm_srgb)
         let stride = readback.width * 4
         let buffer = try XCTUnwrap(device.makeBuffer(length: stride * readback.height, options: .storageModeShared))
         let blit = try XCTUnwrap(commandBuffer.makeBlitCommandEncoder())
         blit.copy(from: readback, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
                   sourceSize: MTLSize(width: readback.width, height: readback.height, depth: 1),
-                  to: buffer, destinationOffset: 0, destinationBytesPerRow: stride,
-                  destinationBytesPerImage: buffer.length)
+                  to: buffer, destinationOffset: 0, destinationBytesPerRow: stride, destinationBytesPerImage: buffer.length)
         blit.endEncoding()
-        commandBuffer.commit()
-        commandBuffer.waitUntilCompleted()
+        await withCheckedContinuation { continuation in
+            commandBuffer.addCompletedHandler { _ in continuation.resume() }
+            commandBuffer.commit()
+        }
         XCTAssertEqual(commandBuffer.status, .completed, String(describing: commandBuffer.error))
         let png = try RequestScreenshot.encode(pixels: Data(bytes: buffer.contents(), count: buffer.length),
                                                width: readback.width, height: readback.height,
@@ -157,6 +122,153 @@ final class RequestScreenshotTests: XCTestCase {
         for (sample, expected) in zip(patch, [188, 137, 99, 255]) {
             XCTAssertEqual(Double(sample), Double(expected), accuracy: 3)
         }
+
+        // A linear-light step from 0.05 to 0.60 has sRGB endpoints of 63 and 203.
+        let edge = try (633..<647).map { x in
+            Int(try pixel(in: image, x: x, y: sceneTop + 188)[0])
+        }
+        XCTAssertEqual(Double(try XCTUnwrap(edge.first)), 63, accuracy: 2)
+        XCTAssertEqual(Double(try XCTUnwrap(edge.last)), 203, accuracy: 2)
+        XCTAssertTrue(edge.allSatisfy { (61...205).contains($0) }, "Edge colors should stay between the plateaus: \(edge)")
+        XCTAssertTrue(zip(edge, edge.dropFirst()).allSatisfy { $0 <= $1 + 2 }, "Edge should transition monotonically: \(edge)")
+    }
+
+    func testDownscalePreservesBrightnessAcrossPreviousReadbackLimit() async throws {
+        let device = try metalDevice()
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let renderer = try await activeRenderer(device: device)
+        var brightness: [Double] = []
+        for (width, height, period) in [(5120, 1600, 4 as UInt32), (7680, 2400, 6 as UInt32)] {
+            let source = try renderedFixture(queue: queue, width: width, height: height,
+                                             stripePeriod: period, whitePixels: period / 2)
+            let context = try await capture(renderer, source: source, queue: queue)
+            XCTAssertEqual(context.drawableWidth, width)
+            XCTAssertEqual(context.drawableHeight, height)
+            try context.validate()
+            let image = try decodedImage(context.screenshot)
+            let samples = try (500..<514).map { x in
+                Double(try pixel(in: image, x: x, y: 288)[0])
+            }
+            let average = samples.reduce(0, +) / Double(samples.count)
+            XCTAssertEqual(average, 188, accuracy: 3, "Half-intensity linear gray at \(width) × \(height)")
+            brightness.append(average)
+        }
+        XCTAssertEqual(brightness[0], brightness[1], accuracy: 3)
+    }
+
+    func testFailedResizePreparationReportsUnavailableAndCanRetry() async throws {
+        let device = try metalDevice()
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let retries = ResizePipelineRetry()
+        let renderer = try await activeRenderer(device: device, makePipeline: retries.make)
+        let source = try renderedFixture(queue: queue, width: 2560, height: 800, stripePeriod: 2, whitePixels: 1)
+
+        do {
+            _ = try await capture(renderer, source: source, queue: queue)
+            XCTFail("Capture succeeded after resize setup failed")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, "This graphics device couldn’t resize the scene capture.")
+        }
+
+        for _ in 0..<2 {
+            let context = try await capture(renderer, source: source, queue: queue)
+            XCTAssertEqual(context.drawableWidth, 2560)
+            try context.validate()
+        }
+        let attempts = await retries.attempts
+        XCTAssertEqual(attempts, 2, "Successful resize pipeline should be cached")
+    }
+
+    private func metalDevice() throws -> any MTLDevice {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal is unavailable on this host") }
+        return device
+    }
+
+    private func activeRenderer(device: any MTLDevice,
+                                makePipeline: @escaping Renderer.SnapshotResizePipelineFactory = RequestScreenshotResizer.makePipeline)
+        async throws -> Renderer {
+        let view = MTKView(frame: .zero, device: device)
+        let renderer = try withDependencies {
+            $0.shaderCompilerFactory = ShaderCompilerFactoryKey.liveValue
+            $0.monotonicTime = { 0 }
+        } operation: {
+            try XCTUnwrap(Renderer(metalKitView: view, makeSnapshotResizePipeline: makePipeline))
+        }
+        _ = try await renderer.select(TestCatalog.initialShader)
+        renderer.setActive(true)
+        return renderer
+    }
+
+    private func capture(_ renderer: Renderer, source: any MTLTexture, queue: any MTLCommandQueue)
+        async throws -> ShaderRequestContext {
+        var result: Result<ShaderRequestContext, Error>?
+        let request = Task {
+            do { result = .success(try await renderer.captureSnapshot()) }
+            catch { result = .failure(error) }
+        }
+        defer { request.cancel() }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while result == nil && ContinuousClock.now < deadline {
+            let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+            renderer.encodeSnapshot(from: source, animationTime: 1, commandBuffer: commandBuffer)
+            commandBuffer.commit()
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        return try XCTUnwrap(result, "Screenshot did not finish with submitted frames").get()
+    }
+
+    private func renderedFixture(queue: any MTLCommandQueue, width: Int, height: Int,
+                                 stripePeriod: UInt32, whitePixels: UInt32) throws -> any MTLTexture {
+        let device = queue.device
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm_srgb,
+            width: width, height: height, mipmapped: false)
+        descriptor.storageMode = .private
+        descriptor.usage = [.renderTarget, .shaderRead]
+        let source = try XCTUnwrap(device.makeTexture(descriptor: descriptor))
+        let library = try device.makeLibrary(source: """
+            #include <metal_stdlib>
+            using namespace metal;
+
+            vertex float4 captureVertex(uint i [[vertex_id]]) {
+                return float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, 0, 1);
+            }
+
+            fragment float4 captureFragment(float4 position [[position]], constant uint4& fixture [[buffer(0)]]) {
+                float row = position.y / float(fixture.y);
+                if (row >= 0.20 && row < 0.43) {
+                    float shade = uint(position.x) % fixture.z < fixture.w ? 1.0 : 0.0;
+                    return float4(shade, shade, shade, 1);
+                }
+                if (row >= 0.45 && row < 0.49) {
+                    float shade = position.x < float(fixture.x) / 2.0 ? 0.05 : 0.60;
+                    return float4(shade, shade, shade, 1);
+                }
+                if (row >= 0.58 && row < 0.80) {
+                    return float4(0.5, 0.25, 0.125, 1);
+                }
+                return float4(1);
+            }
+            """, options: nil)
+        let pipeline = MTLRenderPipelineDescriptor()
+        pipeline.vertexFunction = try XCTUnwrap(library.makeFunction(name: "captureVertex"))
+        pipeline.fragmentFunction = try XCTUnwrap(library.makeFunction(name: "captureFragment"))
+        pipeline.colorAttachments[0].pixelFormat = descriptor.pixelFormat
+        let pipelineState = try device.makeRenderPipelineState(descriptor: pipeline)
+        let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = source
+        pass.colorAttachments[0].loadAction = .dontCare
+        pass.colorAttachments[0].storeAction = .store
+        let render = try XCTUnwrap(commandBuffer.makeRenderCommandEncoder(descriptor: pass))
+        render.setRenderPipelineState(pipelineState)
+        var fixture = SIMD4(UInt32(width), UInt32(height), stripePeriod, whitePixels)
+        render.setFragmentBytes(&fixture, length: MemoryLayout<SIMD4<UInt32>>.size, index: 0)
+        render.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        render.endEncoding()
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        XCTAssertEqual(commandBuffer.status, .completed, String(describing: commandBuffer.error))
+        return source
     }
 
     private func paddedPNG(_ png: Data, byteCount: Int) -> Data {
@@ -211,5 +323,15 @@ final class RequestScreenshotTests: XCTestCase {
             context.draw(sample, in: CGRect(x: 0, y: 0, width: 1, height: 1))
         }
         return rgba
+    }
+}
+
+private actor ResizePipelineRetry {
+    private(set) var attempts = 0
+
+    func make(device: any MTLDevice) async throws -> any MTLRenderPipelineState {
+        attempts += 1
+        if attempts == 1 { throw ShaderRequestError.unavailable("Fixture resize setup failure") }
+        return try await RequestScreenshotResizer.makePipeline(device: device)
     }
 }
