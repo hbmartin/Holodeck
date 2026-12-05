@@ -2,6 +2,8 @@ import Foundation
 import ImageIO
 
 nonisolated public struct ShaderRequestContext: Codable, Sendable, Equatable {
+    private static let maximumDrawableDimension = 32_768
+
     public var shaderID: String
     public var name: String
     public var category: String
@@ -35,10 +37,11 @@ nonisolated public struct ShaderRequestContext: Codable, Sendable, Equatable {
               let image = CGImageSourceCreateWithData(screenshot as CFData, nil), CGImageSourceGetCount(image) == 1,
               CGImageSourceGetType(image) as String? == "public.png",
               let properties = CGImageSourceCopyPropertiesAtIndex(image, 0, nil) as? [CFString: Any],
-              properties[kCGImagePropertyPixelWidth] as? Int == 1280,
-              properties[kCGImagePropertyPixelHeight] as? Int == 720,
+              properties[kCGImagePropertyPixelWidth] as? Int == RequestScreenshot.canvasWidth,
+              properties[kCGImagePropertyPixelHeight] as? Int == RequestScreenshot.canvasHeight,
               animationTime.isFinite, animationTime >= 0,
-              (1...8192).contains(drawableWidth), (1...8192).contains(drawableHeight) else {
+              (1...Self.maximumDrawableDimension).contains(drawableWidth),
+              (1...Self.maximumDrawableDimension).contains(drawableHeight) else {
             throw ShaderRequestError.invalidRequest
         }
     }

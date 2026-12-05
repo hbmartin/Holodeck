@@ -2440,6 +2440,64 @@ final class ShaderRequestTests: XCTestCase {
         }
     }
 
+    func testAcknowledgedDiagnosticSaveDoesNotRepublishLateMetadataWarning() async throws {
+        let warning = "Request metadata could not be saved:"
+        for acknowledgeBeforeFailure in [true, false] {
+            let (root, script) = try recoveryFixture()
+            let journal = root.appendingPathComponent("setup")
+            let metadata = root.appendingPathComponent("journal.json")
+            let recovery = root.appendingPathComponent("recovery.json")
+            let unavailable = RequestPersistence.MetadataAdmission.Unavailable()
+            let journalWrite = DraftReplacementGate(failureOnRelease: unavailable)
+            let logAppend = RequestPreparationGate()
+            let configuration = ShaderRequestConfiguration(repository: root.path)
+            let service = ShaderRequestService(catalog: DirectoryCatalog(directory: root.appendingPathComponent("catalog")),
+                directory: root, workerScript: script, beforePersistenceReplacement: { try journalWrite.before($0) },
+                beforeStartupFinalization: { throw unavailable }, beforeRecoveryDiagnosticLog: { _ in await logAppend.hold() })
+            addTeardownBlock { journalWrite.release(); await logAppend.release(); await service.suspend() }
+            await service.suspend()
+            try await service.initialize(configuration: configuration)
+            journalWrite.arm(metadata)
+            let diagnostic = "Checkout needs recovery"
+            let save = Task { await service.appendRecoveryFailure(journal: journal, configuration: configuration,
+                error: ShaderRequestError.unavailable(diagnostic)) }
+            defer { save.cancel(); journalWrite.release() }
+            try await waitFor { journalWrite.entered }
+
+            let store = try JSONDecoder().decode(RequestRecoveryStore.self, from: Data(contentsOf: recovery))
+            let entry = try XCTUnwrap(store.entries[RequestPaths.canonical(journal)])
+            let generation = await service.recoveryRevision
+            let receipt = RequestPersistence.CommitReceipt(revision: 1,
+                recovery: [recovery: .init(store: store, generation: generation)], includedFiles: [recovery, metadata])
+            var updates = await service.localUpdates().makeAsyncIterator()
+            let initial = await updates.next()
+            XCTAssertEqual(initial?.recoveries.first { $0.id == entry.id }?.message, diagnostic)
+            if acknowledgeBeforeFailure {
+                await service.acknowledgeRecoveryDiagnosticSaves(receipt)
+                let acknowledged = await updates.next()
+                XCTAssertEqual(acknowledged?.recoveries.first { $0.id == entry.id }?.message, diagnostic)
+            }
+
+            journalWrite.release()
+            try await waitFor { await logAppend.entered }
+            let update = await updates.next()
+            let message = try XCTUnwrap(update?.recoveries.first { $0.id == entry.id }?.message)
+            XCTAssertEqual(message.contains(warning), !acknowledgeBeforeFailure)
+            await logAppend.release()
+            await save.value
+
+            let log = try String(contentsOf: journal.appendingPathComponent("recovery-diagnostic.log"), encoding: .utf8)
+            XCTAssertTrue(log.contains(warning))
+            if !acknowledgeBeforeFailure {
+                await service.acknowledgeRecoveryDiagnosticSaves(receipt)
+                let cleared = await updates.next()
+                XCTAssertEqual(cleared?.recoveries.first { $0.id == entry.id }?.message, diagnostic)
+            }
+            let current = await service.recoveryStatuses().first { $0.id == entry.id }
+            XCTAssertEqual(current?.message, diagnostic)
+        }
+    }
+
     func testRevokedCleanupWaitsForEachDiagnosticSaveToBeAcknowledged() async throws {
         let f = try await revokedCleanupFixture(includeSecondRevokedRequest: true)
         let first = f.revoked, second = try XCTUnwrap(f.unrelated)
