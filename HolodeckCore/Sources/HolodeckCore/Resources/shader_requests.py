@@ -135,6 +135,11 @@ def emit(event, **data):
     print(json.dumps(dict(event=event, **data)), flush=True)
 
 
+def emit_timing(**timing):
+    with contextlib.suppress(OSError):
+        emit("timing", timing=timing)
+
+
 def digest(value):
     if isinstance(value, str):
         value = value.encode()
@@ -179,6 +184,9 @@ class Worker:
         self.env["PATH"] = os.pathsep.join([str(Path(config["codex"]).parent), str(Path(config["python"]).parent),
                                              "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"])
         self.request = {}
+        self.timing_enabled = False
+        self.timing_pass = None
+        self.implementation_timing_stage = "implementation"
         self.checkpoint_path = self.directory / "checkpoint.json"
         self.checkpoint = json.loads(self.checkpoint_path.read_text()) if self.checkpoint_path.exists() else {}
         self.gitdir = Path(self.git("rev-parse", "--absolute-git-dir").strip())
@@ -212,6 +220,26 @@ class Worker:
     def stage(self, name, message):
         self.save(stage=name)
         emit("stage", stage=name, message=message)
+
+    @contextlib.contextmanager
+    def timed(self, stage):
+        outcome = {"outcome": "completed"}
+        if not self.timing_enabled:
+            yield outcome
+            return
+        span = str(uuid.uuid4())
+        emit_timing(kind="begin", id=span, stage=stage, **{"pass": self.timing_pass})
+        started = time.monotonic_ns()
+        try:
+            yield outcome
+        except WorkerInterrupted:
+            outcome["outcome"] = "interrupted"
+            raise
+        except BaseException:
+            outcome["outcome"] = "failed"
+            raise
+        finally:
+            emit_timing(kind="end", id=span, seconds=(time.monotonic_ns() - started) / 1e9, **outcome)
 
     @contextlib.contextmanager
     def workspace_parent(self, name, create=False):
@@ -851,9 +879,10 @@ class Worker:
         preserve = self.owned_record() is not None or any((self.directory / name).exists() for name in CANDIDATE_FILES)
         try:
             if if_changed:
-                self.git("fetch", "origin", "main")
-                if self.git("rev-parse", "origin/main").strip() == self.checkpoint["base"]:
-                    return False
+                with self.timed("checkout"):
+                    self.git("fetch", "origin", "main")
+                    if self.git("rev-parse", "origin/main").strip() == self.checkpoint["base"]:
+                        return False
             self.synchronize_checkout()
             return True
         except (CleanupError, SupervisionError):
@@ -864,35 +893,37 @@ class Worker:
             raise CleanupError(f"Could not synchronize the saved shader candidate. Retry Recovery to resume: {error}") from error
 
     def synchronize_checkout(self):
-        self.git_tree("HEAD")
-        owner = self.recoverable_owner()
-        if owner is not None:
-            if self.has_pending_cleanup(owner):
-                self.read_candidate_checkpoint()
-                self.clean()
-            else:
-                self.park()
-        self.capture_legacy_candidate_ids()
-        if self.git("status", "--porcelain", "--untracked-files=all").strip():
-            raise OperationalError("Managed checkout has external uncommitted changes; they have been preserved")
-        self.git("fetch", "origin", "main")
-        remote = self.git("rev-parse", "origin/main").strip()
-        head = self.git("rev-parse", "HEAD").strip()
-        if head != remote and self.git("merge-base", "--is-ancestor", head, remote, check=False).returncode:
-            raise OperationalError("Local commits are not on origin/main; commit/push them before enabling management")
-        # A completed reset may have stopped just after releasing ownership.
-        (self.directory / "checkout-cleanup.json").unlink(missing_ok=True)
-        self.git("checkout", "-B", "main", "origin/main")
-        self.save(base=remote, commitSHA=None, pushResult=None, publicationCommitPending=False)
-        for name in ("baseline-workspace.json", "baseline-directories.json"):
-            (self.directory / name).unlink(missing_ok=True)
-        self.mark_checkout(parked=True)
+        with self.timed("checkout"):
+            self.git_tree("HEAD")
+            owner = self.recoverable_owner()
+            if owner is not None:
+                if self.has_pending_cleanup(owner):
+                    self.read_candidate_checkpoint()
+                    self.clean()
+                else:
+                    self.park()
+            self.capture_legacy_candidate_ids()
+            if self.git("status", "--porcelain", "--untracked-files=all").strip():
+                raise OperationalError("Managed checkout has external uncommitted changes; they have been preserved")
+            self.git("fetch", "origin", "main")
+            remote = self.git("rev-parse", "origin/main").strip()
+            head = self.git("rev-parse", "HEAD").strip()
+            if head != remote and self.git("merge-base", "--is-ancestor", head, remote, check=False).returncode:
+                raise OperationalError("Local commits are not on origin/main; commit/push them before enabling management")
+            # A completed reset may have stopped just after releasing ownership.
+            (self.directory / "checkout-cleanup.json").unlink(missing_ok=True)
+            self.git("checkout", "-B", "main", "origin/main")
+            self.save(base=remote, commitSHA=None, pushResult=None, publicationCommitPending=False)
+            for name in ("baseline-workspace.json", "baseline-directories.json"):
+                (self.directory / name).unlink(missing_ok=True)
+            self.mark_checkout(parked=True)
         self.prepare_baseline()
         repair = self.checkpoint.get("verificationRepair") or {}
         if repair.get("pending") and repair.get("base") == remote:
             self.probe_candidate_failure(repair)
             self.save(verificationRepair={**repair, "pending": False}, durable=True)
-        self.restore_owned_patch()
+        with self.timed("checkout"):
+            self.restore_owned_patch()
 
     def clear_candidate_checkpoint(self):
         for name in (PREVIOUS_CANDIDATE_CHECKPOINT, CANDIDATE_CHECKPOINT + ".tmp", "changes.patch", "untracked.json",
@@ -1426,8 +1457,10 @@ class Worker:
 
     def codex_candidate_turn(self, prompt, schema, label, images, *, resume=False):
         thread_id = self.checkpoint.get("threadID") if resume else None
+        stage = self.implementation_timing_stage if label == "implementation" else "review"
         try:
-            return self.codex(prompt, schema, label, images, resume=resume)
+            with self.timed(stage):
+                return self.codex(prompt, schema, label, images, resume=resume)
         except (CleanupError, SupervisionError, InvalidReviewReply):
             raise
         except CodexCommandFailure as error:
@@ -1677,16 +1710,18 @@ An unchanged existing shader may be successful if it already satisfies the promp
                          "--python", self.config["python"]] for phase in phases]
         for command in commands:
             phase = next((name for name, flag in TECHNICAL_PHASES.items() if flag in command), "validation")
-            try:
-                result = run(command, self.root, self.env, timeout=600, check=False)
-            except subprocess.TimeoutExpired as error:
-                if baseline: raise OperationalError("Baseline validation timed out") from error
-                raise VerificationError("Candidate validation timed out", command=command, phase=phase) from error
-            if result.returncode:
-                message = (result.stdout + result.stderr)[-12000:] or f"Validation exited {result.returncode}"
-                if baseline:
-                    raise OperationalError("Baseline or host validation failed: " + message)
-                raise VerificationError(message, command=command, phase=phase)
+            stage = ("baseline" if baseline else "candidate") + ("GPU" if phase == "gpu" else "Compile")
+            with self.timed(stage):
+                try:
+                    result = run(command, self.root, self.env, timeout=600, check=False)
+                except subprocess.TimeoutExpired as error:
+                    if baseline: raise OperationalError("Baseline validation timed out") from error
+                    raise VerificationError("Candidate validation timed out", command=command, phase=phase) from error
+                if result.returncode:
+                    message = (result.stdout + result.stderr)[-12000:] or f"Validation exited {result.returncode}"
+                    if baseline:
+                        raise OperationalError("Baseline or host validation failed: " + message)
+                    raise VerificationError(message, command=command, phase=phase)
 
     def baseline_render(self, shader_id=None, time=None):
         sid = shader_id if shader_id in self.baseline_ids() else json.loads((self.root / "index.json").read_text())["defaultShaderID"]
@@ -1711,7 +1746,8 @@ An unchanged existing shader may be successful if it already satisfies the promp
     def validate_baseline(self):
         emit("log", text="Checking pristine main before restoring the candidate or invoking Codex")
         self.technical(baseline=True)
-        self.baseline_render()
+        with self.timed("baselineRender"):
+            self.baseline_render()
 
     def probe_candidate_failure(self, repair):
         if repair["phase"] in TECHNICAL_PHASES:
@@ -1719,7 +1755,8 @@ An unchanged existing shader may be successful if it already satisfies the promp
                        TECHNICAL_PHASES[repair["phase"]], "--python", self.config["python"]]
             self.technical(baseline=True, commands=[command])
         elif repair["phase"] == "render":
-            self.baseline_render(repair["shaderID"], repair["sampleTime"])
+            with self.timed("baselineRender"):
+                self.baseline_render(repair["shaderID"], repair["sampleTime"])
         else:
             raise CleanupError("Invalid pending verification check")
 
@@ -1865,8 +1902,9 @@ An unchanged existing shader may be successful if it already satisfies the promp
               {"replyBase64": base64.b64encode(raw[:limit]).decode(), "truncated": len(raw) > limit}, durable=True)
 
     def review_shader(self, shader_id, sources, outcome, evidence_root, evidence, tool_hash):
-        images = [self.render_sample(evidence_root, evidence, shader_id, variant, source, time)
-                  for variant, source in sources.items() if source is not None for time in SAMPLE_TIMES]
+        with self.timed("sampleRender"):
+            images = [self.render_sample(evidence_root, evidence, shader_id, variant, source, time)
+                      for variant, source in sources.items() if source is not None for time in SAMPLE_TIMES]
         hashes = {variant: digest(source) for variant, source in sources.items() if source is not None}
         captured = self.directory / "captured.png"
         diff = self.git("diff", self.checkpoint["base"])
@@ -1948,7 +1986,8 @@ An unchanged existing shader may be successful if it already satisfies the promp
         if focused_sources:
             self.stage("reviewing", f"Rechecking {target} after repair")
             if retry_render:
-                self.render_sample(evidence_root, evidence, target, "after", focused_sources["after"], repair["sampleTime"])
+                with self.timed("sampleRender"):
+                    self.render_sample(evidence_root, evidence, target, "after", focused_sources["after"], repair["sampleTime"])
             self.technical()
             if not retry_render:
                 self.stage("reviewing", f"Rechecking the visual review for {target}")
@@ -2013,11 +2052,14 @@ An unchanged existing shader may be successful if it already satisfies the promp
 
     def confirm_publication(self, sha):
         try:
-            self.git("fetch", "origin", "main")
-            result = self.git("merge-base", "--is-ancestor", sha, "origin/main", check=False)
-            if result.returncode not in (0, 1):
-                raise OperationalError("Cannot check commit ancestry: " + result.stderr[-4000:])
-            return result.returncode == 0
+            with self.timed("pushConfirmation") as timing:
+                self.git("fetch", "origin", "main")
+                result = self.git("merge-base", "--is-ancestor", sha, "origin/main", check=False)
+                if result.returncode not in (0, 1):
+                    raise OperationalError("Cannot check commit ancestry: " + result.stderr[-4000:])
+                if result.returncode:
+                    timing["outcome"] = "failed"
+                return result.returncode == 0
         except (CleanupError, SupervisionError):
             raise
         except (OSError, OperationalError, subprocess.TimeoutExpired) as error:
@@ -2043,7 +2085,10 @@ An unchanged existing shader may be successful if it already satisfies the promp
             raise CleanupError(f"Cannot recover the published commit {sha}: {error}") from error
 
     def push_verified_commit(self, sha):
-        result = self.git("push", "origin", "HEAD:main", check=False)
+        with self.timed("push") as timing:
+            result = self.git("push", "origin", "HEAD:main", check=False)
+            if result.returncode:
+                timing["outcome"] = "failed"
         diagnostic = (result.stderr + "\n" + result.stdout).strip()[-4000:]
         race = bool(result.returncode and re.search(r"\[rejected\].*\((?:non-fast-forward|fetch first)\)", diagnostic))
         rejected = bool(result.returncode and re.search(
@@ -2167,6 +2212,8 @@ An unchanged existing shader may be successful if it already satisfies the promp
             result = self.previous_publication()
             replay = result is not None and (repair_attempt is None or result.get("attemptID") == repair_attempt)
             self.active_attempt = (result.get("attemptID") or "initial") if replay else (repair_attempt or "initial")
+            self.timing_enabled = True
+            emit_timing(kind="attempt", attempt=self.active_attempt, replay=replay)
             retained_failure = self.checkpoint.get("retainedFailure") or {}
             if retained_failure.get("attemptID") == self.active_attempt:
                 failed_sha = retained_failure.get("unpublishedSHA")
@@ -2237,7 +2284,9 @@ An unchanged existing shader may be successful if it already satisfies the promp
                       "options": {"type": "array", "items": {"type": "string"}}}, "additionalProperties": False}
             schema["required"] = list(schema["properties"])
             feedback = ""
+            self.timing_pass = 0
             while True:
+                self.timing_pass += 1
                 repair = self.checkpoint.get("verificationRepair")
                 if repair and repair["attemptID"] != self.checkpoint["attemptID"]:
                     repair = None
@@ -2250,8 +2299,10 @@ An unchanged existing shader may be successful if it already satisfies the promp
                     outcome = self.checkpoint["outcome"]
                 else:
                     if conflicts or repair or malformed_count or self.checkpoint.get("scopeRecovery"):
+                        self.implementation_timing_stage = "repair"
                         self.stage("repairing", "Codex is reconciling the candidate" if conflicts else "Codex is repairing the candidate")
                     else:
+                        self.implementation_timing_stage = "repair" if repair_attempt else "implementation"
                         self.stage("implementing", "Codex is working on the request")
                     reply_schema = schema
                     if conflicts:
@@ -2330,13 +2381,14 @@ An unchanged existing shader may be successful if it already satisfies the promp
                     write(self.directory / "candidate-manifest.json", manifest)
                     write(self.directory / "evidence" / f"attempt-{self.checkpoint['verificationAttempt']}" / "candidate-manifest.json", manifest)
                     if outcome["changed"]:
-                        self.save(publicationCommitPending=True, commitManifest=manifest, durable=True)
-                        self.stage_candidate(manifest)
-                        message = f"{outcome['summary'][:180]}\n\nHolodeck-Request-ID: {self.request['id']}"
-                        self.git("commit", "-m", message)
-                        sha = self.git("rev-parse", "HEAD").strip()
-                        self.verify_commit(sha, manifest)
-                        self.save(commitSHA=sha, publicationCommitPending=False, durable=True)
+                        with self.timed("commit"):
+                            self.save(publicationCommitPending=True, commitManifest=manifest, durable=True)
+                            self.stage_candidate(manifest)
+                            message = f"{outcome['summary'][:180]}\n\nHolodeck-Request-ID: {self.request['id']}"
+                            self.git("commit", "-m", message)
+                            sha = self.git("rev-parse", "HEAD").strip()
+                            self.verify_commit(sha, manifest)
+                            self.save(commitSHA=sha, publicationCommitPending=False, durable=True)
                         if not self.push_verified_commit(sha):
                             self.synchronize()
                             feedback = "Push raced with main; reapply checkpoint changes and reverify."

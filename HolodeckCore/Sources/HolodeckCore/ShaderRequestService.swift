@@ -84,6 +84,7 @@ nonisolated private struct RequestWorkerRetainedFailure: LocalizedError, Sendabl
 
 nonisolated struct RequestWorkerEvent: Decodable, Sendable {
     var event: String
+    var timing: RequestWorkerTiming?
     var recoveryRequired: Bool?
     var failureKind: String?
     var retryable: Bool?
@@ -233,6 +234,7 @@ public actor ShaderRequestService {
         var dispatch: DispatchState?
     }
     private let directory: URL
+    private let timings: RequestTimingRecorder
     private let catalog: DirectoryCatalog
     private let workerScript: URL?
     private(set) var recoveryRevision: UInt64 = 0
@@ -395,6 +397,7 @@ public actor ShaderRequestService {
         var configuration: ShaderRequestConfiguration?
         var acknowledgements: [DetachedCheckoutAcknowledgement]?
         var files: [RequestPersistence.File] = []
+        var timingRepairAttempt: String?
     }
     private enum RecordCommand {
         case stage(ShaderRequestStatus.Stage, String)
@@ -519,6 +522,7 @@ public actor ShaderRequestService {
             if record.dispatch?.executionID == operation { record.dispatch = nil }
             if recoveryID == id, record.status.stage != .repairing, record.cleanupPending != true { recoveryID = nil }
         }
+        observeTimingTransition(id, from: records[id], to: record)
         records[id] = record
         if finished { scheduleRetirement(); if !suspended { kick() } }
         return completeTransition(transition, .success(record))
@@ -1256,6 +1260,7 @@ public actor ShaderRequestService {
 
     public init(catalog: DirectoryCatalog, directory: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Holodeck/Requests")) {
         self.catalog = catalog; self.directory = directory; self.workerScript = nil
+        self.timings = RequestTimingRecorder(directory: directory)
         self.waitForWorker = { try await $0.waitForExit() }
         self.reconcileWorker = { try RequestWorkerProcess.reconcileOrphan(in: $0) }
         self.persistence = RequestPersistence(directory: directory, metadataAdmission: metadataAdmission)
@@ -1277,6 +1282,7 @@ public actor ShaderRequestService {
          beforeStartupFinalization: @escaping @Sendable () async throws -> Void = {},
          afterRecoveryDiagnosticSave: (@Sendable () async -> Void)? = nil) {
         self.catalog = catalog; self.directory = directory; self.workerScript = workerScript
+        self.timings = RequestTimingRecorder(directory: directory)
         self.reconcileWorker = reconcileWorker; self.waitForWorker = waitForWorker; self.persistence = RequestPersistence(directory: directory, metadataAdmission: metadataAdmission, recoveryWriter: recoveryWriter, beforeReplacement: beforePersistenceReplacement)
         self.prepareCleanup = prepareCleanup
         self.beforeStartupFinalization = beforeStartupFinalization
@@ -1397,7 +1403,28 @@ public actor ShaderRequestService {
             do { try await persistence.reject(id) } catch { publishStorageFault(error) }
             publishStorageFault(original); throw original
         }
-        for (key, value) in proposal.records { records[key] = value }
+        for (key, value) in proposal.records {
+            let previous = records[key]
+            observeTimingTransition(key, from: previous, to: value)
+            switch operation {
+            case "requestSubmit" where previous == nil:
+                timings.record(.accepted, for: key)
+            case "dispatch request" where value.status.stage == .implementing:
+                timings.record(.dispatched, for: key)
+            case "requestAnswer" where value.status.stage == .queued:
+                timings.record(.queued, for: key)
+            case "requestDelivery" where previous?.deliveryNonce != value.deliveryNonce:
+                timings.record(.deliveryRefresh, for: key)
+            case "requestActivated":
+                if let repair = proposal.timingRepairAttempt {
+                    timings.record(.repair(repair), for: key)
+                } else if value.status.stage == .completed {
+                    timings.record(.activated(value.status.result?.deliveredSourceHash == nil ? .skipped : .activated), for: key)
+                }
+            default: break
+            }
+            records[key] = value
+        }
         if let candidate = proposal.configuration { acceptRepository(candidate); if detaching { configuration.enabled = false } }
         if let acknowledgements = proposal.acknowledgements { detachedOwners = acknowledgements }
         acknowledgeRecoveryDiagnosticSaves(receipt)
@@ -3507,10 +3534,45 @@ public actor ShaderRequestService {
             execution?.processID = ObjectIdentifier(process)
             settledExecutions.remove(operation)
             let attemptID = UUID()
+            let timingRequest = mode == "run" ? activeID : nil
+            let startup = RequestTimingStamp.now()
+            let startupID = UUID()
+            var observedWorker = false
+            defer {
+                if let id = timingRequest {
+                    if !observedWorker {
+                        timings.record(.bind(run: attemptID, attempt: nil), for: id, at: startup)
+                        timings.record(.stageBegan(id: startupID, run: attemptID, stage: .workerStartup, pass: nil), for: id, at: startup)
+                        timings.record(.stageEnded(id: startupID, run: attemptID, seconds: nil,
+                                                  outcome: execution?.interrupted == true ? .interrupted : .failed), for: id)
+                    }
+                    timings.record(.workerEnded(attemptID), for: id)
+                }
+            }
             var completion: RequestWorkerEvent?
             do {
                 for try await event in process.run(mode: mode, configuration: configuration, directory: journal, operationID: attempt.id) {
                     try checkExecution(operation)
+                    if let id = timingRequest, !observedWorker {
+                        observedWorker = true
+                        timings.record(.bind(run: attemptID, attempt: event.timing?.attemptID), for: id, at: startup)
+                        timings.record(.stageBegan(id: startupID, run: attemptID, stage: .workerStartup, pass: nil), for: id, at: startup)
+                        timings.record(.stageEnded(id: startupID, run: attemptID, seconds: nil,
+                                                  outcome: event.event == "failure" ? .failed : .completed), for: id)
+                    }
+                    if let id = timingRequest, let timing = event.timing, let span = timing.id {
+                        switch timing.kind {
+                        case .begin:
+                            if let stage = timing.stage {
+                                timings.record(.stageBegan(id: span, run: attemptID, stage: stage, pass: timing.pass), for: id)
+                            }
+                        case .end:
+                            if let seconds = timing.seconds, seconds.isFinite, seconds >= 0, let outcome = timing.outcome {
+                                timings.record(.stageEnded(id: span, run: attemptID, seconds: seconds, outcome: outcome), for: id)
+                            }
+                        case .attempt: break
+                        }
+                    }
                     if event.event == "failure" { throw await workerFailure(event) }
                     try await receive(event, process, attemptID)
                     let terminal: Bool
@@ -3609,7 +3671,17 @@ public actor ShaderRequestService {
         guard execution?.id == id, execution?.interrupted == false, !suspended else { throw CancellationError() }
     }
 
-    private func preparePublication(_ event: RequestWorkerEvent, process: RequestWorkerProcess, operation: UUID, attempt: UUID) async throws {
+    private func preparePublication(_ event: RequestWorkerEvent, process: RequestWorkerProcess, operation: UUID, attempt: UUID,
+                                    requestID: UUID? = nil) async throws {
+        let span = UUID()
+        var accepted = false
+        if let requestID { timings.record(.stageBegan(id: span, run: attempt, stage: .catalogPreparation, pass: nil), for: requestID) }
+        defer {
+            if let requestID {
+                let outcome: RequestTimingEntry.Outcome = accepted ? .completed : execution?.interrupted == true ? .interrupted : .failed
+                timings.record(.stageEnded(id: span, run: attempt, seconds: nil, outcome: outcome), for: requestID)
+            }
+        }
         if let preparedID { await catalog.discard(preparedID); self.preparedID = nil }
         let prepared: PreparedCatalogPublication
         do {
@@ -3632,6 +3704,7 @@ public actor ShaderRequestService {
             } else {
                 preparedID = prepared.id; preparedAttemptID = attempt
                 try process.reply(true)
+                accepted = true
             }
         } catch { await catalog.discard(prepared.id); throw error }
     }
@@ -3639,6 +3712,22 @@ public actor ShaderRequestService {
 
     public func allJobs() -> [ShaderRequestStatus] {
         records.values.filter { $0.deletionPending != true }.map(\.status).sorted { $0.createdAt > $1.createdAt }
+    }
+    public func requestTimings(for id: UUID) -> AsyncStream<ShaderRequestTiming> {
+        timings.updates(for: id)
+    }
+
+    private func observeTimingTransition(_ id: UUID, from previous: Record?, to record: Record) {
+        if record.revoked, previous?.revoked != true {
+            timings.record(.ended(.endedEarly), for: id)
+        } else if record.status.stage != previous?.status.stage {
+            switch record.status.stage {
+            case .awaitingClarification: timings.record(.clarification, for: id)
+            case .failed: timings.record(.ended(.failed), for: id)
+            case .cancelled: timings.record(.ended(.cancelled), for: id)
+            default: break
+            }
+        }
     }
     public func updates() -> AsyncStream<[ShaderRequestStatus]> {
         let id = UUID()
@@ -3816,7 +3905,10 @@ public actor ShaderRequestService {
         for (id, var record) in records where record.status.deviceID == deviceID && record.deletionPending != true {
             let previous = record
             Self.markRevoked(&record, active: activeID == id)
-            if record != previous { records[id] = record; changed = true }
+            if record != previous {
+                observeTimingTransition(id, from: previous, to: record)
+                records[id] = record; changed = true
+            }
         }
         let recoveryChanged = reclassifyRevokedReplyPauses()
         if changed || recoveryChanged {
@@ -3959,6 +4051,7 @@ public actor ShaderRequestService {
         }
         guard let id = payload.requestID, var record = records[id], record.deletionPending != true, record.status.deviceID == deviceID, !record.revoked else { throw ShaderRequestError.notFound }
         var files: [RequestPersistence.File] = []
+        var timingRepairAttempt: String?
         if operation == "requestDelivery" {
             guard let nonce = payload.answer, UUID(uuidString: nonce) != nil else { throw ShaderRequestError.invalidRequest }
             if record.status.stage == .awaitingActivation, record.deliveryNonce != nonce {
@@ -3986,6 +4079,7 @@ public actor ShaderRequestService {
             if let diagnostic = payload.diagnostic {
                 guard diagnostic.utf8.count <= RequestActivationRepair.diagnosticByteLimit else { throw ShaderRequestError.invalidRequest }
                 let repair = RequestActivationRepair(shaderID: record.status.result?.shaderID ?? "", diagnostic: diagnostic)
+                timingRepairAttempt = repair.attemptID.lowercased()
                 files.append(.init(url: folder(id).appendingPathComponent(RequestActivationRepair.filename), encode: repair.encoded))
                 Self.setStatus(&record, stage: .repairing, message: "Repairing the TV activation error")
             } else {
@@ -3995,7 +4089,7 @@ public actor ShaderRequestService {
                 Self.setStatus(&record, stage: .completed, message: record.status.result?.summary ?? "Request completed")
             }
         }
-        return StorageProposal(records: [id: record], files: files)
+        return StorageProposal(records: [id: record], files: files, timingRepairAttempt: timingRepairAttempt)
     }
     private func reply(deviceID: String, requestID: UUID?) async throws -> ShaderRequestControlReply {
         let owned = allJobs().filter { $0.deviceID == deviceID }
@@ -4256,18 +4350,21 @@ public actor ShaderRequestService {
     private func execute(_ id: UUID, operation: UUID) async {
         guard let record = records[id] else { finishWorker(id); return }
         var deliveredCommits: Set<String> = []
+        var replayRun: UUID?
         do {
             try checkExecution(operation)
             let job = folder(id)
             try await runWorker(mode: "run", configuration: record.configuration, journal: job, operation: operation) { event, process, attempt in
                 try checkExecution(operation)
                 switch event.event {
+                case "timing":
+                    if event.timing?.kind == .attempt, event.timing?.replay == true { replayRun = attempt }
                 case "stage":
                     if let value = event.stage, let stage = ShaderRequestStatus.Stage(rawValue: value) {
                         try await update(id, stage: stage, message: event.message ?? value, progress: true)
                     }
                 case "preparePublication":
-                    try await preparePublication(event, process: process, operation: operation, attempt: attempt)
+                    try await preparePublication(event, process: process, operation: operation, attempt: attempt, requestID: id)
                 case "discardPublication":
                     if let preparedID { await catalog.discard(preparedID); self.preparedID = nil }
                 case "clarification":
@@ -4286,7 +4383,23 @@ public actor ShaderRequestService {
                         throw ShaderRequestError.invalidRequest
                     }
                     try await update(id, stage: .publishing, message: "Installing the committed library")
-                    let publication = try await catalog.install(preparedID)
+                    let span = UUID()
+                    timings.record(.stageBegan(id: span, run: attempt, stage: .catalogInstall, pass: nil), for: id)
+                    let publication: CatalogReloadResult
+                    do {
+                        publication = try await catalog.install(preparedID)
+                    } catch {
+                        timings.record(.stageEnded(id: span, run: attempt, seconds: nil,
+                                                  outcome: error is CancellationError ? .interrupted : .failed), for: id)
+                        throw error
+                    }
+                    let installed = RequestTimingStamp.now()
+                    let output = publication.catalog.shaders.first(where: { $0.id == result.shaderID })
+                    let previous = records[id]?.status.result
+                    let previouslyPublished = replayRun == attempt && previous?.commitSHA == result.commitSHA && previous?.shaderID == result.shaderID
+                    timings.record(.stageEnded(id: span, run: attempt, seconds: nil, outcome: .completed), for: id, at: installed)
+                    timings.record(.installed(run: attempt, deliverable: output != nil && records[id]?.revoked != true,
+                                              previouslyPublished: previouslyPublished), for: id, at: installed)
                     self.preparedID = nil
                     published(publication)
                     _ = try await appliedRecord(id, .result(result), execution: operation)
@@ -4295,13 +4408,14 @@ public actor ShaderRequestService {
                         try await update(id, stage: .failed, message: "Pushed successfully; TV access was revoked")
                         return
                     }
-                    guard let output = publication.catalog.shaders.first(where: { $0.id == result.shaderID }) else {
+                    guard let output else {
+                        let repair = RequestActivationRepair(shaderID: result.shaderID,
+                            diagnostic: "The committed output was removed before TV delivery. Recreate it under a fresh unused ID.")
                         try await writeFile(to: job.appendingPathComponent(RequestActivationRepair.filename)) { service in
                             try service.checkExecution(operation)
-                            let repair = RequestActivationRepair(shaderID: result.shaderID,
-                                diagnostic: "The committed output was removed before TV delivery. Recreate it under a fresh unused ID.")
                             return try repair.encoded()
                         }
+                        timings.record(.repair(repair.attemptID.lowercased()), for: id)
                         try await update(id, stage: .repairing, message: "Recreating the output removed before delivery")
                         return
                     }

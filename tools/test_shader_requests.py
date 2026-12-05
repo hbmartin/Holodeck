@@ -233,6 +233,25 @@ if check:
         self.assertEqual(self.result(again)['commitSHA'],result['commitSHA']);self.assertEqual(len(self.invocations()),count)
         self.assertEqual(self.git(self.root,'rev-list','--count','origin/main').strip(),'2')
 
+    def test_request_timing_events_pair_stages_and_identify_publication_replay(self):
+        code, events = self.run_worker()
+        self.assertEqual(code, 0, events)
+        timing = [event["timing"] for event in events if event["event"] == "timing"]
+        self.assertEqual(timing[0], {"kind": "attempt", "attempt": "initial", "replay": False})
+        started = [event for event in timing if event["kind"] == "begin"]
+        ended = {event["id"]: event for event in timing if event["kind"] == "end"}
+        self.assertEqual({event["id"] for event in started}, set(ended))
+        self.assertTrue(all(event["seconds"] >= 0 for event in ended.values()))
+        stage_order = [event["stage"] for event in started]
+        expected = ["baselineCompile", "baselineGPU", "baselineRender", "implementation",
+                    "candidateCompile", "candidateGPU", "sampleRender", "review", "commit", "push", "pushConfirmation"]
+        self.assertEqual([stage for stage in stage_order if stage in expected], expected)
+        self.assertEqual(next(event["pass"] for event in started if event["stage"] == "candidateCompile"), 1)
+        code, replay = self.run_worker()
+        self.assertEqual(code, 0, replay)
+        self.assertEqual(next(event["timing"] for event in replay if event["event"] == "timing"),
+                         {"kind": "attempt", "attempt": "initial", "replay": True})
+
     def test_lost_result_journal_after_push_does_not_duplicate_commit(self):
         code,events=self.run_worker();self.assertEqual(code,0,events)
         journal = self.job/'worker-result.json'
