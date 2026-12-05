@@ -2624,7 +2624,6 @@ public actor ShaderRequestService {
         if let save = recoveryDiagnosticSaves[source], save.attemptGeneration == generation {
             if save.metadataAcknowledged {
                 recoveryDiagnosticSaves[source] = nil
-                if save.failure != nil { emitUpdates() }
             } else {
                 recoveryDiagnosticSaves[source]?.inFlight = false
             }
