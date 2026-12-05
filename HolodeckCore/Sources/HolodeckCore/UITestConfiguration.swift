@@ -180,8 +180,7 @@ private actor ShaderRequestUITestBackend {
             }
             for id in jobs.keys {
                 if jobs[id]?.stage == .implementing, Date().timeIntervalSince(jobs[id]!.createdAt) > 10 { jobs[id]?.stage = .awaitingActivation; jobs[id]?.sequence += 1 }
-                if jobs[id]?.stage == .awaitingActivation, jobs[id]?.result == nil {
-                    let context = jobs[id]!.request.context
+                if jobs[id]?.stage == .awaitingActivation, jobs[id]?.result == nil, let context = jobs[id]?.request.context {
                     jobs[id]?.result = .init(outputKind: .edited, shaderID: context.shaderID, changed: false, summary: "No change was necessary", commitSHA: String(repeating: "a", count: 40), deliveredSourceHash: context.sourceHash)
                 }
             }

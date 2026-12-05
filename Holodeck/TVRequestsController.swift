@@ -143,7 +143,9 @@ final class TVRequestsController {
                                    (result.approximations.isEmpty ? "" : "\n" + result.approximations.joined(separator: "; ")))
                     } else if job.stage == .failed || job.stage == .cancelled {
                         showBanner(job.message)
-                        if job.request.purpose == .performance { attemptedVersions.insert(job.request.context.shaderID + ":" + job.request.context.sourceHash) }
+                        if job.request.purpose == .performance, let context = job.request.context {
+                            attemptedVersions.insert(context.shaderID + ":" + context.sourceHash)
+                        }
                     }
                 } else if job.stage == .awaitingClarification {
                     offerClarification(job)
@@ -195,7 +197,9 @@ final class TVRequestsController {
                 let reply = try await operations.requestControl(operation: "requestSubmit", payload: .init(request: request))
                 jobs += reply.jobs.filter { incoming in !jobs.contains { $0.id == incoming.id } }
                 connected = true
-                if request.purpose == .performance { showBanner("Requesting performance improvements for \(request.context.name)…") }
+                if request.purpose == .performance, let context = request.context {
+                    showBanner("Requesting performance improvements for \(context.name)…")
+                }
                 onLockChanged?(); displayProgress()
             } catch {
                 // An uncertain transport acknowledgement keeps the stable request ID for reconciliation.
@@ -262,7 +266,7 @@ final class TVRequestsController {
             if job.request.purpose == .performance {
                 attemptedVersions.insert(output.id + ":" + output.sourceHash)
                 optimizationRequests[output.id] = job.id
-                if session.activeShader?.id != job.request.context.shaderID || pendingManual != nil {
+                if session.activeShader?.id != job.request.context?.shaderID || pendingManual != nil {
                     _ = try await operations.requestControl(operation: "requestActivated", payload: .init(requestID: job.id))
                     return
                 }
@@ -304,7 +308,7 @@ final class TVRequestsController {
         }
         if measuringHash != shader.sourceHash { measuringHash = shader.sourceHash; monitor.reset(at: time) }
         guard !dismissedShaders.contains(shader.id), !performanceSubmission.isSubmitting,
-              !jobs.contains(where: { !$0.stage.terminal && $0.request.purpose == .performance && $0.request.context.shaderID == shader.id }),
+              !jobs.contains(where: { !$0.stage.terminal && $0.request.purpose == .performance && $0.request.context?.shaderID == shader.id }),
               let evidence = monitor.observe(at: time, deliveredFrames: deliveredFrames, gpuMilliseconds: gpu) else { return }
         performanceSubmission.start { [self] in
             do {
@@ -341,7 +345,7 @@ final class TVRequestsController {
         } else if pendingManual != nil, !connected {
             label.text = "Reconnecting to your Mac. Your request continues; cached Gallery browsing is available."
         } else if let job = jobs.first(where: { !$0.stage.terminal && $0.request.purpose == .performance }) {
-            label.text = "Optimizing \(job.request.context.name) · \(job.message)"
+            label.text = "Optimizing \(job.request.context?.name ?? "scene") · \(job.message)"
         } else if bannerUntil > Date() { label.text = banner }
         else { label.text = nil }
         overlay.isHidden = label.text == nil

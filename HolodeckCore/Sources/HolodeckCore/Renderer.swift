@@ -88,11 +88,18 @@ public final class Renderer: NSObject, MTKViewDelegate, SceneRendering {
             throw ShaderRequestError.unavailable("A playing shader is required to capture context.")
         }
         let id = UUID()
-        return try await withCheckedThrowingContinuation { continuation in
-            snapshotRequest = (id, shader, continuation)
-            Task { [weak self] in
-                try? await Task.sleep(for: .seconds(10))
-                self?.finishSnapshot(id, .failure(ShaderRequestError.unavailable("Couldn’t capture the playing shader. Try Input again.")))
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                snapshotRequest = (id, shader, continuation)
+                Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(10))
+                    self?.finishSnapshot(id, .failure(ShaderRequestError.unavailable("Couldn’t capture the playing shader. Try again.")))
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.finishSnapshot(id, .failure(CancellationError()))
             }
         }
     }
@@ -164,7 +171,7 @@ public final class Renderer: NSObject, MTKViewDelegate, SceneRendering {
         if let request = snapshotRequest, snapshotEncodingID != request.id {
             snapshotEncodingID = request.id
             if request.shader.id != activeShader?.id || request.shader.sourceHash != activeShader?.sourceHash {
-                finishSnapshot(request.id, .failure(ShaderRequestError.unavailable("The scene changed while capturing it. Try Input again.")))
+                finishSnapshot(request.id, .failure(ShaderRequestError.unavailable("The scene changed while capturing it. Try again.")))
             } else {
                 let width = drawable.texture.width, height = drawable.texture.height
                 let row = (width * 4 + 255) & ~255

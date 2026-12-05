@@ -64,10 +64,12 @@ struct RequestTimingsView: View {
                 Text(publishText(attempt.publish, isRunning: isRunning)).monospacedDigit()
             }
             .accessibilityIdentifier("request-time-to-publish")
-            LabeledContent("TV activation wait") {
-                Text(activationText(attempt, isRunning: isRunning)).monospacedDigit()
+            if !job.isLocal {
+                LabeledContent("TV activation wait") {
+                    Text(activationText(attempt, isRunning: isRunning)).monospacedDigit()
+                }
+                .accessibilityIdentifier("request-tv-activation-wait")
             }
-            .accessibilityIdentifier("request-tv-activation-wait")
             if attempt.isPartial {
                 Text("Partial timing history").font(.caption).foregroundStyle(.secondary)
             }

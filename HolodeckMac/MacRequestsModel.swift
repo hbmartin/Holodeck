@@ -6,12 +6,14 @@ import Observation
 final class MacRequestsModel {
     var configuration: ShaderRequestConfiguration
     var jobs: [ShaderRequestStatus] = []
+    var selectedJobID: UUID?
     var recoveries: [ShaderRequestRecoveryStatus] = []
     private var pendingCleanup = false
     var canDisableRequests = false
     var checking = false
     var message = "Configure Codex and enable requests."
     var error: String?
+    var hasUnfinishedLocalJob: Bool { jobs.contains { $0.isLocal && !$0.stage.terminal } }
     var onPublication: (@MainActor (ShaderRequestPublicationStatus) -> Void)?
     var onPublicationEvent: (@MainActor (ShaderRequestPublicationEvent) -> Void)?
     let service: ShaderRequestService
@@ -266,6 +268,16 @@ final class MacRequestsModel {
             } catch { self.error = error.localizedDescription }
         }
     }
+    func submitCreation(id: UUID, prompt: String, reference: ShaderRequestContext?) async throws {
+        try await initialized()
+        try await service.submitLocalCreation(id: id, prompt: prompt, reference: reference)
+        selectedJobID = id
+    }
+
+    func answer(_ job: ShaderRequestStatus, text: String) async throws {
+        try await service.answerLocalClarification(id: job.id, sequence: job.sequence, answer: text)
+    }
+
     func cancel(_ id: UUID) { Task { do { try await service.cancelQueued(id) } catch { self.error = error.localizedDescription } } }
     func delete(_ id: UUID) { Task { do { try await service.deleteFinished(id) } catch { self.error = error.localizedDescription } } }
     func openArtifacts(_ id: UUID) { NSWorkspace.shared.open(directory.appendingPathComponent(id.uuidString)) }

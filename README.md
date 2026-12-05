@@ -33,7 +33,7 @@ tools/distribute.sh macos --archive '/path/to/HolodeckMac.xcarchive' --internal-
 
 TestFlight crash events use the `testflight` environment and the release name `<bundle-id>@<version>+<build>`. For a private smoke test, trigger a native crash in a disposable build launched outside the debugger, relaunch it, and verify the event and symbolicated frames in the selected project. Ordinary local builds leave the DSN empty unless explicitly configured.
 
-The Mac TestFlight build reads a shader folder you choose and supports playback and TV sharing. Select the shader folder and approve your TV when switching to that build. Use the local Mac build for Shader Requests.
+The Mac TestFlight build reads a shader folder you choose and supports playback, source export, and TV sharing. Select the shader folder and approve your TV when switching to that build. Use the local Mac build for Shader Requests.
 
 ## Controls
 
@@ -83,13 +83,17 @@ Connectivity-related preview failures wait for connection recovery and retry imm
 
 `ShaderCompiler` compiles complete source libraries on its actor executor, with the existing `vertexShader`, `fragmentShader` and 16-byte buffer-0 uniform contract. Pipelines are cached by shader ID and source hash; selecting a revised shader recompiles it. Only the latest selection can activate a pipeline. Compilation diagnostics go to the console; the picker reports failures and allows another selection.
 
-## Shader requests from Apple TV
+## Shader requests and source export
+
+In the local Mac build, choose **File → Request New Shader…** to describe a new scene. You can attach the current scene as a reference or submit the description by itself. Answer any clarifications in **Shader Requests**. The job completes when the verified result is installed in the library, with **Play Result** and **Export Shader Source…** available in the request detail.
+
+In either Mac build, **File → Export Shader Source…** saves the playing scene as a single `.metal` file with the same assembled source the viewer uses, including shared helpers.
 
 During playback, Select offers **Gallery** (default focus) or **Input**. Input captures the actual shader source, metadata, clean frame and animation time before opening system text entry. An approved TV can submit an independent request, answer clarifications and receive the resulting shader. Manual requests keep playback running with progress and lock browsing while connected; cached browsing returns during a Mac outage.
 
 Enable requests in **Mac Settings → Codex Shader Requests** after choosing a clean, existing checkout with authoring schema 1 and the script-free migration on `origin/main`. Select a model explicitly; High reasoning is the default. Setup verifies Codex login, model/image/JSON compatibility, Git access and identity, Python and both Metal SDK compilers. The app bundles its rendering CLI. Enabling makes this checkout app-managed; source work must already be committed on remote main. Model/reasoning settings belong to Holodeck and are captured with each request.
 
-One persistent worker implements or repairs a shader, checks allowed files, independently invokes the bundled authoring checker for provenance, CPU/GPU profiles and macOS/tvOS compilation, renders source-bound 1280×720 samples at 0, 3 and 10 seconds, and obtains a separate read-only AI image verdict. New shaders get unused IDs; edits keep their IDs. Shared helper changes trigger review of every affected shader. The host commits and pushes normally to main, repeats verification after push races, and installs a prepared catalog only after a successful push. Completion waits for TV download and activation; an unchanged request avoids an empty commit.
+One persistent worker implements or repairs a shader, checks allowed files, independently invokes the bundled authoring checker for provenance, CPU/GPU profiles and macOS/tvOS compilation, renders source-bound 1280×720 samples at 0, 3 and 10 seconds, and obtains a separate read-only AI image verdict. New shaders get unused IDs; edits keep their IDs. Shared helper changes trigger review of every affected shader. The host commits and pushes normally to main, repeats verification after push races, and installs a prepared catalog only after a successful push. TV requests complete after download and activation. An unchanged request avoids an empty commit.
 
 Host Git operations skip local hooks through per-command overrides and compare the committed file bytes with the verified candidate before pushing. Unrelated checkout transformations are supported, while source/index/metadata transformations and submodules are rejected. Each attempt checks pristine main before invoking Codex. Failed technical and render checks are repeated against that baseline to distinguish candidate defects from operational failures. The worker resumes the same Codex session with the failed phase, diagnostic and candidate changes, then rechecks the failed operation before completing verification. Repairs continue without an attempt limit. Operational failures retain diagnostics and clean owned work. Activation repairs retain previous publications separately from the current attempt, including recovery after a lost push acknowledgement. Output and source-affected shaders require successful previews; unrelated preview warnings remain visible in Settings. A worker interrupted by sleep resumes from its checkpoint even if wake occurs before its exit is observed.
 

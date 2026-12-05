@@ -22,13 +22,13 @@ final class ShaderRequestTests: XCTestCase {
         try request.validate()
         let restored = try JSONDecoder().decode(ShaderRequest.self, from: JSONEncoder().encode(request))
         XCTAssertEqual(restored.context, original)
-        request.context.source += "changed"
+        request.context?.source += "changed"
         XCTAssertThrowsError(try request.validate())
-        request.context = original; request.context.screenshot = Data("not an image".utf8)
+        request.context = original; request.context?.screenshot = Data("not an image".utf8)
         XCTAssertThrowsError(try request.validate())
-        request.context = original; request.context.animationTime = .nan
+        request.context = original; request.context?.animationTime = .nan
         XCTAssertThrowsError(try request.validate())
-        request.context = original; request.context.colors = [[.infinity, 0, 0]]
+        request.context = original; request.context?.colors = [[.infinity, 0, 0]]
         XCTAssertThrowsError(try request.validate())
     }
     func testPerformanceEvidenceMustMatchCapturedVersionAndContinuousSlowdown() throws {
@@ -222,7 +222,7 @@ final class ShaderRequestTests: XCTestCase {
         let restored = try await restarted.control(operation: "requestStatus", payload: .init(requestID: request.id), deviceID: "TV-A")
         XCTAssertEqual(restored.jobs.first?.stage, .queued)
         let bytes = try Data(contentsOf: root.appendingPathComponent(request.id.uuidString).appendingPathComponent("request.json"))
-        XCTAssertEqual(try JSONDecoder().decode(ShaderRequest.self, from: bytes).context.source, request.context.source)
+        XCTAssertEqual(try JSONDecoder().decode(ShaderRequest.self, from: bytes).context?.source, request.context?.source)
         try await restarted.cancelQueued(request.id)
         let cancelled = try await restarted.control(operation: "requestStatus", payload: .init(requestID: request.id), deviceID: "TV-A")
         XCTAssertEqual(cancelled.jobs.first?.stage, .cancelled)
@@ -689,6 +689,77 @@ final class ShaderRequestTests: XCTestCase {
         XCTAssertEqual(attempts.first?.stages.filter { $0.name == .deliveryRefresh }.count, 1)
         XCTAssertEqual(attempts.map(\.activation.outcome), [.repairRequested, .activated])
         XCTAssertTrue(attempts.allSatisfy { $0.publish.outcome == .completed && $0.activation.elapsed != nil })
+    }
+
+    func testLocalCreationResumesClarificationAndCompletesWithoutTV() async throws {
+        let (root, script) = try recoveryFixture()
+        let authoring = try requestAuthoringFixture(root.appendingPathComponent("authoring"))
+        try """
+        import json, sys
+        from pathlib import Path
+        def emit(event, **data): print(json.dumps(dict(event=event, **data)), flush=True)
+        if sys.argv[1]=='discard': emit('discarded'); raise SystemExit(0)
+        job=Path(sys.argv[3])
+        request=json.loads((job/'request.json').read_text())
+        assert request['intent']=='createNew' and 'context' not in request
+        if not (job/'answer.json').exists():
+            emit('clarification', question='Which color?', options=['Blue'])
+            raise SystemExit(0)
+        emit('preparePublication', requiredPreviewShaderIDs=['plasma'])
+        assert json.loads(sys.stdin.readline())['ok']
+        emit('result', result={'outputKind':'new','shaderID':'plasma','changed':True,'summary':'Created plasma','approximations':[],'commitSHA':'a'*40})
+        """.write(to: script, atomically: true, encoding: .utf8)
+        let previews = ShaderPreviewGenerator(directory: root.appendingPathComponent("previews")) { _ in
+            try ShaderPNG.gradient(colors: [[0,0,0],[1,1,1]])
+        }
+        let catalog = DirectoryCatalog(directory: root.appendingPathComponent("catalog"), previewGenerator: previews)
+        let configuration = ShaderRequestConfiguration(repository: authoring.path, shaderTool: NativeShaderToolFixture.executable.path, enabled: true)
+        let first = ShaderRequestService(catalog: catalog, directory: root, workerScript: script)
+        await first.suspend()
+        try await first.start(configuration: configuration)
+        let id = UUID()
+        async let submission: Void = first.submitLocalCreation(id: id, prompt: "Create a bright plasma scene", reference: nil)
+        try await first.submitLocalCreation(id: id, prompt: "Create a bright plasma scene", reference: nil)
+        try await submission
+        let accepted = await first.allJobs()
+        XCTAssertEqual(accepted.map(\.id), [id])
+        XCTAssertTrue(accepted[0].isLocal)
+        XCTAssertNil(accepted[0].request.context)
+        let remote = try await first.control(operation: "requestStatus", payload: .init(requestID: id), deviceID: "TV")
+        XCTAssertTrue(remote.jobs.isEmpty)
+        let forged = ShaderRequest(prompt: "Create", context: try context(), intent: .createNew)
+        do {
+            _ = try await first.control(operation: "requestSubmit", payload: .init(request: forged), deviceID: "TV")
+            XCTFail("A TV submitted a Mac creation request")
+        } catch ShaderRequestError.invalidRequest {}
+        do {
+            _ = try await first.control(operation: "requestStatus", payload: .init(requestID: id), deviceID: accepted[0].deviceID)
+            XCTFail("A TV used the local owner ID")
+        } catch ShaderRequestError.notFound {}
+        await first.resume()
+        try await waitFor { await first.allJobs().first?.stage == .awaitingClarification }
+        try await waitFor { !RequestProcessIdentity.evidenceExists(root.appendingPathComponent("active.json")) }
+        await first.suspend()
+
+        let restarted = ShaderRequestService(catalog: catalog, directory: root, workerScript: script)
+        try await restarted.start(configuration: configuration)
+        let restored = await restarted.allJobs().first
+        XCTAssertEqual(restored?.clarification?.question, "Which color?")
+        let sequence = try XCTUnwrap(restored?.sequence)
+        do {
+            try await restarted.answerLocalClarification(id: id, sequence: sequence - 1, answer: "Blue")
+            XCTFail("A stale clarification answer was accepted")
+        } catch ShaderRequestError.unavailable {}
+        try await restarted.answerLocalClarification(id: id, sequence: sequence, answer: "Blue")
+        try await waitFor { await restarted.allJobs().first?.stage.terminal == true }
+
+        let finished = await restarted.allJobs().first
+        XCTAssertEqual(finished?.stage, .completed, finished?.message ?? "")
+        XCTAssertEqual(finished?.result?.outputKind, .new)
+        let publication = try await catalog.cached()
+        let output = try XCTUnwrap(publication?.shaders.first { $0.id == "plasma" })
+        XCTAssertEqual(finished?.result?.deliveredSourceHash, output.sourceHash)
+        try await waitFor { await restarted.canDisableRequests() }
     }
 
     func testInterruptedPreparationDiscardsCandidateWithoutFailingRequest() async throws {

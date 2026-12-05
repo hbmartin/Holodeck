@@ -3,6 +3,7 @@ import MetalKit
 import Dependencies
 import HolodeckCore
 import Observation
+import UniformTypeIdentifiers
 
 @MainActor @Observable
 final class MacModel {
@@ -24,6 +25,8 @@ final class MacModel {
         didSet { defaults?.set(sidebarVisible, forKey: "holodeck.sidebarVisible") }
     }
     var searchFocusRequest = 0
+    var showsRequestComposer = false
+    private(set) var isExportingSource = false
     var startupError: RendererFailure?
     private(set) var rendererUnavailableReason: String?
     var sleeping = false
@@ -162,5 +165,41 @@ final class MacModel {
         guard renderer != nil, let id, let shader = session.shaders.first(where: { $0.id == id }) else { return }
         // Selecting the active scene again is an explicit restart/retry after a catalog update.
         if session.pendingSelection?.shader.id != id { session.select(shader) }
+    }
+
+    func publishedResult(for job: ShaderRequestStatus) -> ShaderDefinition? {
+        guard job.isLocal, job.stage == .completed,
+              let result = job.result, let hash = result.deliveredSourceHash else { return nil }
+        return session.shaders.first { $0.id == result.shaderID && $0.sourceHash == hash }
+    }
+
+    func exportSource(_ shader: ShaderDefinition) {
+        guard !isExportingSource else { return }
+        let source = Data(shader.source.utf8)
+        let panel = NSSavePanel()
+        panel.title = "Export Shader Source"
+        panel.nameFieldStringValue = "\(shader.id).metal"
+        if let metal = UTType(filenameExtension: "metal") { panel.allowedContentTypes = [metal] }
+        panel.canCreateDirectories = true
+        let parent = NSApp.keyWindow
+        isExportingSource = true
+        Task {
+            defer { isExportingSource = false }
+            let response: NSApplication.ModalResponse
+            if let parent { response = await panel.beginSheetModal(for: parent) }
+            else { response = await panel.begin() }
+            guard response == .OK, let destination = panel.url else { return }
+            defer { destination.stopAccessingSecurityScopedResource() }
+            do {
+                try await Task.detached { try source.write(to: destination, options: .atomic) }.value
+            } catch {
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "Couldn’t Export Shader Source"
+                alert.informativeText = error.localizedDescription
+                if let parent, parent.isVisible { _ = await alert.beginSheetModal(for: parent) }
+                else { alert.runModal() }
+            }
+        }
     }
 }

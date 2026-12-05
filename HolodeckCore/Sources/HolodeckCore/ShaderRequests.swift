@@ -60,29 +60,38 @@ nonisolated public struct PerformanceEvidence: Codable, Sendable, Equatable {
 nonisolated public struct ShaderRequest: Codable, Sendable, Equatable, Identifiable {
     public enum Purpose: String, Codable, Sendable { case creative, performance }
     public enum Origin: String, Codable, Sendable { case manual, automatic }
+    public enum Intent: String, Codable, Sendable { case createNew }
     public var id: UUID
     public var purpose: Purpose
     public var origin: Origin
     public var prompt: String
-    public var context: ShaderRequestContext
+    public var context: ShaderRequestContext?
+    public var intent: Intent?
     public var performance: PerformanceEvidence?
     public var parentRequestID: UUID?
     public init(id: UUID = UUID(), purpose: Purpose = .creative, origin: Origin = .manual,
-                prompt: String, context: ShaderRequestContext, performance: PerformanceEvidence? = nil,
-                parentRequestID: UUID? = nil) {
+                prompt: String, context: ShaderRequestContext?, performance: PerformanceEvidence? = nil,
+                parentRequestID: UUID? = nil, intent: Intent? = nil) {
         self.id = id; self.purpose = purpose; self.origin = origin; self.prompt = prompt
-        self.context = context; self.performance = performance; self.parentRequestID = parentRequestID
+        self.context = context; self.performance = performance; self.parentRequestID = parentRequestID; self.intent = intent
     }
     public static func validID(_ id: String) -> Bool {
         id.count <= 100 && id.range(of: "^[a-z0-9]+(-[a-z0-9]+)*$", options: .regularExpression) != nil
     }
     public func validate() throws {
-        try context.validate()
         guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, prompt.utf8.count <= 16_384 else {
             throw ShaderRequestError.invalidRequest
         }
+        if intent == .createNew {
+            guard purpose == .creative, origin == .manual, performance == nil, parentRequestID == nil else {
+                throw ShaderRequestError.invalidRequest
+            }
+        } else if context == nil {
+            throw ShaderRequestError.invalidRequest
+        }
+        try context?.validate()
         if purpose == .performance {
-            guard let performance else { throw ShaderRequestError.invalidRequest }
+            guard let context, let performance else { throw ShaderRequestError.invalidRequest }
             let target = performance.targetFramesPerSecond ?? 30
             guard target.isFinite, target > 0, target <= 30, performance.sourceHash == context.sourceHash,
                   performance.framesPerSecond.count == 10,
@@ -117,6 +126,8 @@ nonisolated public struct ShaderClarification: Codable, Sendable, Equatable {
 }
 
 nonisolated public struct ShaderRequestStatus: Codable, Sendable, Equatable, Identifiable {
+    // TV pairing accepts UUIDs only. This owner is reserved for the in-process API.
+    static let localOwnerID = "local-mac"
     public enum Stage: String, Codable, Sendable {
         case queued, implementing, awaitingClarification, validating, reviewing, pushing, publishing
         case awaitingActivation, repairing, completed, failed, cancelled
@@ -154,6 +165,7 @@ nonisolated public struct ShaderRequestStatus: Codable, Sendable, Equatable, Ide
         sequence = 0
     }
     public var blocksBrowsing: Bool { request.purpose == .creative && !stage.terminal }
+    public var isLocal: Bool { deviceID == Self.localOwnerID }
 }
 
 nonisolated public struct ShaderRequestControl: Codable, Sendable {
@@ -187,7 +199,7 @@ nonisolated public enum ShaderRequestError: Error, LocalizedError {
         switch self {
         case .invalidRequest: "The shader request or captured context is invalid."
         case .unavailable(let message): message
-        case .notFound: "This request is unavailable for this TV."
+        case .notFound: "This request is unavailable."
         }
     }
 }

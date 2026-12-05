@@ -495,7 +495,10 @@ public actor ShaderRequestService {
             if record.revoked {
                 record.cleanupPending = true; record.cleanupMessage = "TV access was revoked; any pushed commit remains"
                 Self.setStatus(&record, stage: .failed, message: "Discarding revoked unpublished work")
-            } else if !record.status.stage.terminal { Self.setStatus(&record, stage: .awaitingClarification, message: "Waiting for a TV answer") }
+            } else if !record.status.stage.terminal {
+                Self.setStatus(&record, stage: .awaitingClarification,
+                               message: record.status.isLocal ? "Waiting for your answer" : "Waiting for a TV answer")
+            }
         case .result(let result): record.status.result = result
         case .deliveredHash(let hash): record.status.result?.deliveredSourceHash = hash
         case .metadataPause(let operation):
@@ -959,6 +962,7 @@ public actor ShaderRequestService {
             : "TV approvals have not been inspected. TV requests are paused; choose Retry Recovery."
     }
     private func revocationBlocker(for deviceID: String) -> String? {
+        guard deviceID != ShaderRequestStatus.localOwnerID else { return nil }
         if let unknownRevocationBlocker { return unknownRevocationBlocker }
         return pendingRevocationBlocker(for: deviceID)
     }
@@ -981,7 +985,7 @@ public actor ShaderRequestService {
     }
     private var revocationCheckoutBlocker: (requestID: UUID, message: String)? {
         preferredBlockingRequest { record in
-            guard record.detached != true,
+            guard record.detached != true, !record.status.isLocal,
                   approvalInspectionBlocker != nil || pendingRevocationBlocker(for: record.status.deviceID) != nil else { return false }
             return record.cleanupPending == true || record.dispatch?.launched == true ||
                 (!record.status.stage.terminal && ![.queued, .awaitingActivation].contains(record.status.stage))
@@ -3893,6 +3897,7 @@ public actor ShaderRequestService {
         }
     }
     public func revoke(_ deviceID: String) async throws {
+        guard deviceID != ShaderRequestStatus.localOwnerID else { throw ShaderRequestError.notFound }
         try await load()
         try admitMetadataMutation()
         if let activeID, records[activeID]?.status.deviceID == deviceID { execution?.interrupted = true; activeProcess?.stop() }
@@ -3937,17 +3942,31 @@ public actor ShaderRequestService {
         guard request.purpose == .performance else { return nil }
         return records.values.first {
             $0.status.deviceID == deviceID && !$0.status.stage.terminal && $0.status.request.purpose == .performance &&
-            $0.status.request.context.shaderID == request.context.shaderID && $0.status.request.context.sourceHash == request.context.sourceHash
+            $0.status.request.context?.shaderID == request.context?.shaderID && $0.status.request.context?.sourceHash == request.context?.sourceHash
         }?.status.id
     }
 
+    public func submitLocalCreation(id: UUID, prompt: String, reference: ShaderRequestContext?) async throws {
+        let request = ShaderRequest(id: id, prompt: prompt, context: reference, intent: .createNew)
+        _ = try await performControl(operation: "requestSubmit", payload: .init(request: request),
+                                     deviceID: ShaderRequestStatus.localOwnerID, authorization: nil)
+    }
+
+    public func answerLocalClarification(id: UUID, sequence: UInt64, answer: String) async throws {
+        _ = try await performControl(operation: "requestAnswer", payload: .init(requestID: id, answer: answer, clarificationSequence: sequence),
+                                     deviceID: ShaderRequestStatus.localOwnerID, authorization: nil)
+    }
+
     public func control(operation: String, payload: ShaderRequestControl, deviceID: String) async throws -> ShaderRequestControlReply {
-        try await performControl(operation: operation, payload: payload, deviceID: deviceID, authorization: nil)
+        guard deviceID != ShaderRequestStatus.localOwnerID else { throw ShaderRequestError.notFound }
+        return try await performControl(operation: operation, payload: payload, deviceID: deviceID, authorization: nil)
     }
     func control(operation: String, payload: ShaderRequestControl, deviceID: String, authorization: TrustedRequestAuthorization) async throws -> ShaderRequestControlReply {
-        try await performControl(operation: operation, payload: payload, deviceID: deviceID, authorization: authorization)
+        guard deviceID != ShaderRequestStatus.localOwnerID else { throw ShaderRequestError.notFound }
+        return try await performControl(operation: operation, payload: payload, deviceID: deviceID, authorization: authorization)
     }
     private func checkControlAdmission(deviceID: String, scope: ControlScope, coordinator: UUID?, authorization: TrustedRequestAuthorization?) throws {
+        if deviceID == ShaderRequestStatus.localOwnerID { return }
         guard controlScopes[deviceID]?.id == scope.id, coordinator == revocationCoordinatorID,
               authorization.map({ $0.coordinator == revocationCoordinatorID && $0.deviceID == deviceID && $0.isCurrent }) ?? true else {
             throw ShaderRequestError.unavailable("TV access changed before this request was accepted. Reconnect before submitting again.")
@@ -4022,7 +4041,10 @@ public actor ShaderRequestService {
         }
         guard record.status.stage == .awaitingClarification else { throw ShaderRequestError.invalidRequest }
         if let sequence = payload.clarificationSequence ?? legacySequence, sequence != record.status.sequence {
-            throw ShaderRequestError.unavailable("This clarification has changed. Answer the latest question on this TV.")
+            let message = record.status.isLocal
+                ? "This clarification has changed. Answer the latest question."
+                : "This clarification has changed. Answer the latest question on this TV."
+            throw ShaderRequestError.unavailable(message)
         }
         return payload.clarificationSequence == nil ? nil : answer
     }
@@ -4033,7 +4055,8 @@ public actor ShaderRequestService {
         if operation == "requestSubmit" {
             guard configuration.enabled else { throw ShaderRequestError.unavailable(setupMessage) }
             if let blocker = requestAcceptanceBlocker { throw ShaderRequestError.unavailable(blocker) }
-            guard let request = payload.request else { throw ShaderRequestError.invalidRequest }
+            let isLocal = deviceID == ShaderRequestStatus.localOwnerID
+            guard let request = payload.request, isLocal == (request.intent == .createNew) else { throw ShaderRequestError.invalidRequest }
             try request.validate()
             if let existing = records[request.id] {
                 guard existing.status.deviceID == deviceID else { throw ShaderRequestError.notFound }
@@ -4043,9 +4066,9 @@ public actor ShaderRequestService {
             }
             if acceptedPerformanceID(request, deviceID: deviceID) != nil { return StorageProposal() }
             if request.purpose == .creative, records.values.contains(where: { $0.status.deviceID == deviceID && $0.status.blocksBrowsing }) {
-                throw ShaderRequestError.unavailable("This TV already has a manual request in progress.")
+                throw ShaderRequestError.unavailable(isLocal ? "This Mac already has a request in progress." : "This TV already has a manual request in progress.")
             }
-            var lightweight = request; lightweight.context.source = ""; lightweight.context.screenshot = Data()
+            var lightweight = request; lightweight.context?.source = ""; lightweight.context?.screenshot = Data()
             let record = Record(status: ShaderRequestStatus(request: lightweight, deviceID: deviceID), configuration: configuration)
             return StorageProposal(records: [request.id: record], files: [.init(url: folder(request.id).appendingPathComponent("request.json"), value: request)])
         }
@@ -4382,6 +4405,9 @@ public actor ShaderRequestService {
                     guard let result = event.result, ShaderRequest.validID(result.shaderID), let preparedID, preparedAttemptID == attempt else {
                         throw ShaderRequestError.invalidRequest
                     }
+                    if record.status.isLocal, result.outputKind != .new || !result.changed {
+                        throw ShaderRequestError.invalidRequest
+                    }
                     try await update(id, stage: .publishing, message: "Installing the committed library")
                     let span = UUID()
                     timings.record(.stageBegan(id: span, run: attempt, stage: .catalogInstall, pass: nil), for: id)
@@ -4398,11 +4424,13 @@ public actor ShaderRequestService {
                     let previous = records[id]?.status.result
                     let previouslyPublished = replayRun == attempt && previous?.commitSHA == result.commitSHA && previous?.shaderID == result.shaderID
                     timings.record(.stageEnded(id: span, run: attempt, seconds: nil, outcome: .completed), for: id, at: installed)
-                    timings.record(.installed(run: attempt, deliverable: output != nil && records[id]?.revoked != true,
+                    timings.record(.installed(run: attempt, deliverable: output != nil && records[id]?.revoked != true && !record.status.isLocal,
                                               previouslyPublished: previouslyPublished), for: id, at: installed)
                     self.preparedID = nil
                     published(publication)
-                    _ = try await appliedRecord(id, .result(result), execution: operation)
+                    if !record.status.isLocal {
+                        _ = try await appliedRecord(id, .result(result), execution: operation)
+                    }
                     if let commit = result.commitSHA { deliveredCommits.insert(commit) }
                     if records[id]?.revoked == true {
                         try await update(id, stage: .failed, message: "Pushed successfully; TV access was revoked")
@@ -4410,13 +4438,24 @@ public actor ShaderRequestService {
                     }
                     guard let output else {
                         let repair = RequestActivationRepair(shaderID: result.shaderID,
-                            diagnostic: "The committed output was removed before TV delivery. Recreate it under a fresh unused ID.")
+                            diagnostic: "The committed output was removed before delivery. Recreate it under a fresh unused ID.")
                         try await writeFile(to: job.appendingPathComponent(RequestActivationRepair.filename)) { service in
                             try service.checkExecution(operation)
                             return try repair.encoded()
                         }
                         timings.record(.repair(repair.attemptID.lowercased()), for: id)
                         try await update(id, stage: .repairing, message: "Recreating the output removed before delivery")
+                        return
+                    }
+                    if record.status.isLocal {
+                        try await commitProposal("complete Mac shader request") { service in
+                            try service.checkExecution(operation)
+                            guard var completed = service.records[id], completed.executionID == operation else { throw CancellationError() }
+                            completed.status.result = result
+                            completed.status.result?.deliveredSourceHash = output.sourceHash
+                            Self.setStatus(&completed, stage: .completed, message: result.summary)
+                            return StorageProposal(records: [id: completed])
+                        }
                         return
                     }
                     transitionRecord(id, .deliveredHash(output.sourceHash), execution: operation)
