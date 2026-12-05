@@ -9,7 +9,7 @@ struct RequestsView: View {
 
     var body: some View {
         NavigationSplitView {
-            List(model.jobs, selection: $selected) { job in
+            List(model.jobs, selection: $model.selectedJobID) { job in
                 VStack(alignment: .leading, spacing: 4) {
                     Text(job.request.prompt).lineLimit(2)
                     Text(job.stage.title).font(.caption).foregroundStyle(.secondary)
