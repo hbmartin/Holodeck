@@ -1,5 +1,4 @@
 import MetalKit
-import MetalPerformanceShaders
 import Dependencies
 import Foundation
 #if os(tvOS)
@@ -50,6 +49,7 @@ nonisolated public struct ShaderClock {
 
 @MainActor
 public final class Renderer: NSObject, MTKViewDelegate, SceneRendering {
+    typealias SnapshotResizePipelineFactory = @Sendable (any MTLDevice) async throws -> any MTLRenderPipelineState
     public let device: any MTLDevice
     private let commandQueue: any MTLCommandQueue
     private let compiler: any ShaderCompiling
@@ -75,6 +75,9 @@ public final class Renderer: NSObject, MTKViewDelegate, SceneRendering {
     private var completedFrame = false
     private var completedGPU: Double?
     #endif
+    private let makeSnapshotResizePipeline: SnapshotResizePipelineFactory
+    private var snapshotResizePipeline: (any MTLRenderPipelineState)?
+    private var preparingSnapshotResize = false
     private var snapshotEncodingID: UUID?
     private var snapshotRequest: (id: UUID, shader: ShaderDefinition, continuation: CheckedContinuation<ShaderRequestContext, Error>)?
 
@@ -114,26 +117,84 @@ public final class Renderer: NSObject, MTKViewDelegate, SceneRendering {
         request.continuation.resume(with: result)
     }
 
-    static func snapshotTexture(_ source: any MTLTexture, contentRect: CGRect,
-                                commandBuffer: any MTLCommandBuffer) -> (any MTLTexture)? {
-        if source.width * source.height <= RequestScreenshot.maximumReadbackPixels { return source }
-        let device = source.device
-        guard MPSSupportsMTLDevice(device) else { return nil }
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: source.pixelFormat,
-            width: Int(contentRect.width), height: Int(contentRect.height), mipmapped: false)
-        descriptor.storageMode = .private
-        descriptor.usage = [.shaderRead, .shaderWrite]
-        guard let destination = device.makeTexture(descriptor: descriptor) else { return nil }
-        let resize = MPSImageLanczosScale(device: device)
-        // Preserve the source color and opacity when the filter samples past an edge.
-        resize.edgeMode = .clamp
-        resize.encode(commandBuffer: commandBuffer, sourceTexture: source, destinationTexture: destination)
-        return destination
+    private func prepareSnapshotResize(for id: UUID) {
+        guard !preparingSnapshotResize else { return }
+        preparingSnapshotResize = true
+        Task { [weak self, device, makeSnapshotResizePipeline] in
+            defer { self?.preparingSnapshotResize = false }
+            do {
+                self?.snapshotResizePipeline = try await makeSnapshotResizePipeline(device)
+            } catch {
+                // The viewer may have shrunk enough to capture without the resize pass.
+                if let self, snapshotEncodingID != id {
+                    finishSnapshot(id, .failure(RequestScreenshotResizer.unavailable))
+                }
+            }
+        }
+    }
+
+    func encodeSnapshot(from source: any MTLTexture, animationTime: Float, commandBuffer: any MTLCommandBuffer) {
+        guard let request = snapshotRequest, snapshotEncodingID != request.id else { return }
+        guard request.shader.id == activeShader?.id, request.shader.sourceHash == activeShader?.sourceHash else {
+            finishSnapshot(request.id, .failure(ShaderRequestError.unavailable("The scene changed while capturing it. Try again.")))
+            return
+        }
+
+        let drawableWidth = source.width, drawableHeight = source.height
+        let contentRect = RequestScreenshot.fittedRect(width: drawableWidth, height: drawableHeight)
+        do {
+            let texture: any MTLTexture
+            if drawableWidth > Int(contentRect.width) || drawableHeight > Int(contentRect.height) {
+                guard let snapshotResizePipeline else {
+                    prepareSnapshotResize(for: request.id)
+                    return
+                }
+                texture = try RequestScreenshotResizer.encode(source, contentRect: contentRect,
+                    pipeline: snapshotResizePipeline, commandBuffer: commandBuffer)
+            } else {
+                texture = source
+            }
+
+            snapshotEncodingID = request.id
+            let width = texture.width, height = texture.height
+            let row = (width * 4 + 255) & ~255
+            guard let buffer = device.makeBuffer(length: row * height, options: .storageModeShared) else {
+                throw RequestScreenshotResizer.allocationFailed
+            }
+            guard let blit = commandBuffer.makeBlitCommandEncoder() else {
+                throw ShaderRequestError.unavailable("Frame capture failed.")
+            }
+            blit.copy(from: texture, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                      sourceSize: MTLSize(width: width, height: height, depth: 1), to: buffer,
+                      destinationOffset: 0, destinationBytesPerRow: row, destinationBytesPerImage: row * height)
+            blit.endEncoding()
+            let capturedBuffer = RequestMetalBuffer(buffer)
+            commandBuffer.addCompletedHandler { [weak self] command in
+                guard command.status == .completed else {
+                    Task { @MainActor in self?.finishSnapshot(request.id, .failure(ShaderRequestError.unavailable("Frame capture failed."))) }
+                    return
+                }
+                let pixels = Data(bytes: capturedBuffer.value.contents(), count: row * height)
+                Task.detached {
+                    do {
+                        let png = try RequestScreenshot.encode(pixels: pixels, width: width, height: height,
+                                                               bytesPerRow: row, contentRect: contentRect)
+                        let context = ShaderRequestContext(shader: request.shader, screenshot: png, animationTime: animationTime,
+                                                           width: drawableWidth, height: drawableHeight)
+                        await self?.finishSnapshot(request.id, .success(context))
+                    } catch { await self?.finishSnapshot(request.id, .failure(error)) }
+                }
+            }
+        } catch { finishSnapshot(request.id, .failure(error)) }
     }
 
     public var animationTime: Float { clock.elapsed(at: now()) }
 
-    public init?(metalKitView: MTKView) {
+    public convenience init?(metalKitView: MTKView) {
+        self.init(metalKitView: metalKitView, makeSnapshotResizePipeline: RequestScreenshotResizer.makePipeline)
+    }
+
+    init?(metalKitView: MTKView, makeSnapshotResizePipeline: @escaping SnapshotResizePipelineFactory) {
         guard let device = metalKitView.device, let queue = device.makeCommandQueue() else { return nil }
         @Dependency(\.shaderCompilerFactory) var compilerFactory
         @Dependency(\.monotonicTime) var monotonicTime
@@ -141,10 +202,10 @@ public final class Renderer: NSObject, MTKViewDelegate, SceneRendering {
         commandQueue = queue
         compiler = compilerFactory(device, .bgra8Unorm_srgb)
         now = monotonicTime
+        self.makeSnapshotResizePipeline = makeSnapshotResizePipeline
         view = metalKitView
         super.init()
         bind(to: metalKitView)
-
     }
 
     /// False means a newer selection superseded this result, including its errors.
@@ -189,43 +250,7 @@ public final class Renderer: NSObject, MTKViewDelegate, SceneRendering {
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<ShaderUniforms>.stride, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
-        if let request = snapshotRequest, snapshotEncodingID != request.id {
-            snapshotEncodingID = request.id
-            if request.shader.id != activeShader?.id || request.shader.sourceHash != activeShader?.sourceHash {
-                finishSnapshot(request.id, .failure(ShaderRequestError.unavailable("The scene changed while capturing it. Try again.")))
-            } else {
-                let drawableWidth = drawable.texture.width, drawableHeight = drawable.texture.height
-                let contentRect = RequestScreenshot.fittedRect(width: drawableWidth, height: drawableHeight)
-                if let texture = Self.snapshotTexture(drawable.texture, contentRect: contentRect, commandBuffer: commandBuffer),
-                   let buffer = device.makeBuffer(length: ((texture.width * 4 + 255) & ~255) * texture.height, options: .storageModeShared),
-                   let blit = commandBuffer.makeBlitCommandEncoder() {
-                    let width = texture.width, height = texture.height
-                    let row = (width * 4 + 255) & ~255
-                    blit.copy(from: texture, sourceSlice: 0, sourceLevel: 0,
-                              sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0), sourceSize: MTLSize(width: width, height: height, depth: 1),
-                              to: buffer, destinationOffset: 0, destinationBytesPerRow: row, destinationBytesPerImage: row * height)
-                    blit.endEncoding()
-                    let capturedBuffer = RequestMetalBuffer(buffer)
-                    let time = uniforms.time
-                    commandBuffer.addCompletedHandler { [weak self] command in
-                        guard command.status == .completed else {
-                            Task { @MainActor in self?.finishSnapshot(request.id, .failure(ShaderRequestError.unavailable("Frame capture failed."))) }
-                            return
-                        }
-                        let pixels = Data(bytes: capturedBuffer.value.contents(), count: row * height)
-                        Task.detached {
-                            do {
-                                let png = try RequestScreenshot.encode(pixels: pixels, width: width, height: height,
-                                                                       bytesPerRow: row, contentRect: contentRect)
-                                let context = ShaderRequestContext(shader: request.shader, screenshot: png, animationTime: time,
-                                                                   width: drawableWidth, height: drawableHeight)
-                                await self?.finishSnapshot(request.id, .success(context))
-                            } catch { await self?.finishSnapshot(request.id, .failure(error)) }
-                        }
-                    }
-                } else { finishSnapshot(request.id, .failure(ShaderRequestError.unavailable("Unable to allocate frame capture."))) }
-            }
-        }
+        encodeSnapshot(from: drawable.texture, animationTime: uniforms.time, commandBuffer: commandBuffer)
         let generation = timingGeneration
         #if os(tvOS)
         // tvOS omits MTLDrawable's presentation callback. Consume completed frames on
