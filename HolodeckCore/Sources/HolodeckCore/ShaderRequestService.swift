@@ -2130,7 +2130,7 @@ public actor ShaderRequestService {
                 guard let current = recoveryDiagnosticSaves[source], recoveryEntry(matching: source) != nil,
                       current.attemptGeneration == pending.attemptGeneration,
                       current.requiredReceiptGeneration == pending.requiredReceiptGeneration,
-                      current.failure != warning else { continue }
+                      !current.metadataAcknowledged, current.failure != warning else { continue }
                 recoveryDiagnosticSaves[source]?.failure = warning
                 changed = true
             }
@@ -2609,7 +2609,9 @@ public actor ShaderRequestService {
         catch {
             let message = Self.recoverySaveWarning(error, savingRequestMetadata: savingRequestMetadata)
             saveDetail = message
-            if recoveryDiagnosticSaves[source]?.attemptGeneration == generation { recoveryDiagnosticSaves[source]?.failure = message }
+            if let save = recoveryDiagnosticSaves[source], save.attemptGeneration == generation, !save.metadataAcknowledged {
+                recoveryDiagnosticSaves[source]?.failure = message
+            }
             if recoveryEntry(matching: source) == nil, reconciliationDiagnostic?.source == source {
                 refreshReconciliationFailure()
                 scheduleWakeup()
@@ -2620,8 +2622,12 @@ public actor ShaderRequestService {
         await beforeRecoveryDiagnosticLog?(detail)
         _ = try? await persistence.perform { try RequestJournalWriter.appendDiagnostic(diagnostic, to: log) }
         if let save = recoveryDiagnosticSaves[source], save.attemptGeneration == generation {
-            if save.metadataAcknowledged { recoveryDiagnosticSaves[source] = nil }
-            else { recoveryDiagnosticSaves[source]?.inFlight = false }
+            if save.metadataAcknowledged {
+                recoveryDiagnosticSaves[source] = nil
+                if save.failure != nil { emitUpdates() }
+            } else {
+                recoveryDiagnosticSaves[source]?.inFlight = false
+            }
             if pendingPublication != nil || (!revokedCleanupAdmissions.isEmpty && scheduledReconciliationEntries != nil) {
                 scheduleWakeup()
             }

@@ -114,12 +114,12 @@ public final class Renderer: NSObject, MTKViewDelegate, SceneRendering {
         request.continuation.resume(with: result)
     }
 
-    private func snapshotTexture(_ source: any MTLTexture, commandBuffer: any MTLCommandBuffer) -> (any MTLTexture)? {
-        if source.width * source.height <= 16_777_216 { return source }
-        let scale = min(1280.0 / Double(source.width), 720.0 / Double(source.height))
+    static func snapshotTexture(_ source: any MTLTexture, contentRect: CGRect,
+                                commandBuffer: any MTLCommandBuffer) -> (any MTLTexture)? {
+        if source.width * source.height <= RequestScreenshot.maximumReadbackPixels { return source }
+        let device = source.device
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: source.pixelFormat,
-            width: max(1, Int(Double(source.width) * scale)),
-            height: max(1, Int(Double(source.height) * scale)), mipmapped: false)
+            width: Int(contentRect.width), height: Int(contentRect.height), mipmapped: false)
         descriptor.storageMode = .private
         descriptor.usage = [.shaderRead, .shaderWrite]
         guard let destination = device.makeTexture(descriptor: descriptor) else { return nil }
@@ -191,7 +191,8 @@ public final class Renderer: NSObject, MTKViewDelegate, SceneRendering {
                 finishSnapshot(request.id, .failure(ShaderRequestError.unavailable("The scene changed while capturing it. Try again.")))
             } else {
                 let drawableWidth = drawable.texture.width, drawableHeight = drawable.texture.height
-                if let texture = snapshotTexture(drawable.texture, commandBuffer: commandBuffer),
+                let contentRect = RequestScreenshot.fittedRect(width: drawableWidth, height: drawableHeight)
+                if let texture = Self.snapshotTexture(drawable.texture, contentRect: contentRect, commandBuffer: commandBuffer),
                    let buffer = device.makeBuffer(length: ((texture.width * 4 + 255) & ~255) * texture.height, options: .storageModeShared),
                    let blit = commandBuffer.makeBlitCommandEncoder() {
                     let width = texture.width, height = texture.height
@@ -210,7 +211,8 @@ public final class Renderer: NSObject, MTKViewDelegate, SceneRendering {
                         let pixels = Data(bytes: capturedBuffer.value.contents(), count: row * height)
                         Task.detached {
                             do {
-                                let png = try RequestScreenshot.encode(pixels: pixels, width: width, height: height, bytesPerRow: row)
+                                let png = try RequestScreenshot.encode(pixels: pixels, width: width, height: height,
+                                                                       bytesPerRow: row, contentRect: contentRect)
                                 let context = ShaderRequestContext(shader: request.shader, screenshot: png, animationTime: time,
                                                                    width: drawableWidth, height: drawableHeight)
                                 await self?.finishSnapshot(request.id, .success(context))
