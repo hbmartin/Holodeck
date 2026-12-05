@@ -2298,6 +2298,40 @@ final class ShaderRequestTests: XCTestCase {
         }
     }
 
+    func testReconciliationFailureKeepsItsSourceWhileAnotherJournalIsSaving() async throws {
+        let firstSave = RequestPreparationGate()
+        let otherWrite = HeldRecoveryWriter()
+        let f = try await publicationRecoveryFixture(reconcile: { journal in
+            if journal.lastPathComponent == "setup" { throw ShaderRequestError.unavailable("First checkout diagnosis") }
+            try RequestWorkerProcess.reconcileOrphan(in: journal)
+        }, recoveryWriter: { try otherWrite.write($0, $1) }, afterRecoveryDiagnosticSave: { await firstSave.hold() })
+        let owner = f.service.retainOwner()
+        addTeardownBlock { await firstSave.release(); otherWrite.release(); owner.release(); await f.service.suspend() }
+        let publication = Task { try await f.service.ensurePublication(force: true) }
+        defer { publication.cancel(); otherWrite.release() }
+        try await waitFor { await f.service.pendingPublicationWaiterCount == 1 }
+        await f.service.resume()
+        try await waitFor { await firstSave.entered }
+
+        let configuration = await f.service.configurationValue()
+        let other = f.root.appendingPathComponent("other")
+        otherWrite.arm()
+        let unrelatedSave = Task { await f.service.appendRecoveryFailure(journal: other, configuration: configuration,
+            error: ShaderRequestError.unavailable("Unrelated checkout diagnosis")) }
+        defer { unrelatedSave.cancel() }
+        try await waitFor { otherWrite.entered }
+        await firstSave.release()
+        try await waitFor { await f.service.pendingPublicationWaiterCount == 0 }
+
+        let failure = try await recoveryFailure(publication)
+        XCTAssertTrue(failure.message.contains("First checkout diagnosis"), failure.message)
+        XCTAssertFalse(failure.message.contains("Unrelated checkout diagnosis"), failure.message)
+        let log = try String(contentsOf: f.root.appendingPathComponent("setup/recovery-diagnostic.log"), encoding: .utf8)
+        XCTAssertTrue(log.contains("First checkout diagnosis"))
+        otherWrite.release()
+        await unrelatedSave.value
+    }
+
     func testRevokedCleanupWaitsForEachDiagnosticSaveToBeAcknowledged() async throws {
         let f = try await revokedCleanupFixture(includeSecondRevokedRequest: true)
         let first = f.revoked, second = try XCTUnwrap(f.unrelated)

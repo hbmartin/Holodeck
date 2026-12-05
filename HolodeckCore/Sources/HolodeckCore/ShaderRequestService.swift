@@ -619,7 +619,8 @@ public actor ShaderRequestService {
     private struct RecoveryEntryIdentity: Hashable {
         let journal: String
         let id: UUID
-        init(_ entry: RequestRecoveryStore.Entry) { journal = entry.journal; id = entry.id }
+        init(journal: String, id: UUID) { self.journal = journal; self.id = id }
+        init(_ entry: RequestRecoveryStore.Entry) { self.init(journal: entry.journal, id: entry.id) }
     }
     private struct RecoveryDiagnosticSave {
         let attemptGeneration: UInt64
@@ -681,6 +682,7 @@ public actor ShaderRequestService {
         var force: Bool
         var waiters: [PublicationWaiter]
         var ownsRetry = false
+        var deferredRecoverySource: RecoveryEntryIdentity?
     }
     // Independent of caller continuations; nil means no recovery-triggered retry.
     private var retryPublicationForce: Bool?
@@ -1814,6 +1816,28 @@ public actor ShaderRequestService {
         for waiter in request.waiters { waiter.continuation.resume(throwing: failure) }
         return true
     }
+    private func reportReconciliationFailure(for source: RecoveryEntryIdentity) {
+        if let persistenceFailure {
+            failPendingPublicationForRecovery(persistenceFailure)
+            return
+        }
+        guard recoveryEntry(matching: source) != nil, pendingPublication != nil else { return }
+        pendingPublication?.deferredRecoverySource = source
+        _ = settleDeferredReconciliationFailure()
+    }
+
+    /// The pending publication owns its recovery source even if another journal
+    /// has since supplied the diagnostic shown in Settings.
+    private func settleDeferredReconciliationFailure() -> Bool {
+        guard let source = pendingPublication?.deferredRecoverySource else { return false }
+        guard let entry = recoveryEntry(matching: source) else {
+            pendingPublication?.deferredRecoverySource = nil
+            return false
+        }
+        if recoveryDiagnosticSaves[source]?.inFlight == true { return true }
+        return failPendingPublicationForRecovery(recoveryMessage(entry), source: .recoveryEntry(source))
+    }
+
     nonisolated static func reconciliationAdmissionFailure(_ metadataFailure: String, checkoutFailure: String?) -> String {
         guard let checkoutFailure, checkoutFailure != metadataFailure else { return metadataFailure }
         return metadataFailure + " Checkout recovery also needs attention. " + checkoutFailure
@@ -1970,8 +1994,7 @@ public actor ShaderRequestService {
                 throw blocker
             }
             if let failure = error as? DetachRemovalFailure {
-                let entry = recovery.entries[failure.journal].flatMap { $0.id == failure.entryID ? $0 : nil }
-                failPendingPublicationForRecovery(entry?.message ?? failure.underlying.localizedDescription, source: entry.map(PublicationFailureSource.init))
+                reportReconciliationFailure(for: .init(journal: failure.journal, id: failure.entryID))
                 throw failure.underlying
             }
             let source: RecoveryEntryIdentity
@@ -1982,10 +2005,7 @@ public actor ShaderRequestService {
                     configuration: reconciliationConfiguration, error: error)
             }
             if reconciliationTask?.id == id, !detaching {
-                if let persistenceFailure { failPendingPublicationForRecovery(persistenceFailure) }
-                else if !hasInFlightRecoveryDiagnosticSave, let entry = recoveryEntry(matching: source) {
-                    failPendingPublicationForRecovery(entry.message, source: .init(entry))
-                }
+                reportReconciliationFailure(for: source)
             }
             throw error
         }
@@ -2579,12 +2599,12 @@ public actor ShaderRequestService {
             }
             emitUpdates()
         }
+        let diagnostic = [detail, saveDetail].compactMap { $0 }.joined(separator: "\n")
+        _ = try? await persistence.perform { try RequestJournalWriter.appendDiagnostic(diagnostic, to: log) }
         if recoveryDiagnosticSaves[source]?.attemptGeneration == generation {
             recoveryDiagnosticSaves[source]?.inFlight = false
             if pendingPublication != nil { scheduleWakeup() }
         }
-        let diagnostic = [detail, saveDetail].compactMap { $0 }.joined(separator: "\n")
-        _ = try? await persistence.perform { try RequestJournalWriter.appendDiagnostic(diagnostic, to: log) }
         await afterRecoveryDiagnosticSave?()
     }
     private func finalizeDetachment(_ entry: RequestRecoveryStore.Entry) async throws {
@@ -4137,6 +4157,7 @@ public actor ShaderRequestService {
             let earlierFailure = independentFailure ?? failedCleanup?.cleanupFailure
             let cleanupSource = independentFailure == nil ? failedCleanup.map { PublicationFailureSource.request($0.status.id) } : nil
             if let earlierFailure, failPendingPublicationForRecovery(earlierFailure, source: cleanupSource) { return }
+            if earlierFailure == nil, idle, settleDeferredReconciliationFailure() { return }
             if earlierFailure == nil, idle, !hasInFlightRecoveryDiagnosticSave {
                 let entry = reconciliationFailure == nil ? blockingRecoveryEntry : reconciliationRecoveryEntry
                 if let failure = reconciliationFailure ?? entry?.message,
@@ -4153,6 +4174,7 @@ public actor ShaderRequestService {
         if let authorityRecoveryFailure { failPendingPublicationForRecovery(authorityRecoveryFailure); return }
         guard !maintenanceBusy, activeID == nil, workerTask == nil else { return }
         guard reconciliationKickID == nil else { return }
+        if settleDeferredReconciliationFailure() { return }
         guard !hasInFlightRecoveryDiagnosticSave else { return }
         let scheduledEntries = scheduledReconciliationEntries
         if scheduledEntries == nil {
