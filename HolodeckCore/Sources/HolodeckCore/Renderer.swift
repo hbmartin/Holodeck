@@ -1,4 +1,5 @@
 import MetalKit
+import MetalPerformanceShaders
 import Dependencies
 import Foundation
 #if os(tvOS)
@@ -84,8 +85,11 @@ public final class Renderer: NSObject, MTKViewDelegate, SceneRendering {
     }
 
     public func captureSnapshot() async throws -> ShaderRequestContext {
-        guard isActive, let shader = activeShader, snapshotRequest == nil else {
+        guard isActive, let shader = activeShader else {
             throw ShaderRequestError.unavailable("A playing shader is required to capture context.")
+        }
+        guard snapshotRequest == nil else {
+            throw ShaderRequestError.unavailable("Another scene capture is finishing. Try again.")
         }
         let id = UUID()
         return try await withTaskCancellationHandler {
@@ -108,6 +112,19 @@ public final class Renderer: NSObject, MTKViewDelegate, SceneRendering {
         guard let request = snapshotRequest, request.id == id else { return }
         snapshotRequest = nil; snapshotEncodingID = nil
         request.continuation.resume(with: result)
+    }
+
+    private func snapshotTexture(_ source: any MTLTexture, commandBuffer: any MTLCommandBuffer) -> (any MTLTexture)? {
+        if source.width * source.height <= 16_777_216 { return source }
+        let scale = min(1280.0 / Double(source.width), 720.0 / Double(source.height))
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: source.pixelFormat,
+            width: max(1, Int(Double(source.width) * scale)),
+            height: max(1, Int(Double(source.height) * scale)), mipmapped: false)
+        descriptor.storageMode = .private
+        descriptor.usage = [.shaderRead, .shaderWrite]
+        guard let destination = device.makeTexture(descriptor: descriptor) else { return nil }
+        MPSImageBilinearScale(device: device).encode(commandBuffer: commandBuffer, sourceTexture: source, destinationTexture: destination)
+        return destination
     }
 
     public var animationTime: Float { clock.elapsed(at: now()) }
@@ -173,11 +190,13 @@ public final class Renderer: NSObject, MTKViewDelegate, SceneRendering {
             if request.shader.id != activeShader?.id || request.shader.sourceHash != activeShader?.sourceHash {
                 finishSnapshot(request.id, .failure(ShaderRequestError.unavailable("The scene changed while capturing it. Try again.")))
             } else {
-                let width = drawable.texture.width, height = drawable.texture.height
-                let row = (width * 4 + 255) & ~255
-                if width * height <= 16_777_216, let buffer = device.makeBuffer(length: row * height, options: .storageModeShared),
+                let drawableWidth = drawable.texture.width, drawableHeight = drawable.texture.height
+                if let texture = snapshotTexture(drawable.texture, commandBuffer: commandBuffer),
+                   let buffer = device.makeBuffer(length: ((texture.width * 4 + 255) & ~255) * texture.height, options: .storageModeShared),
                    let blit = commandBuffer.makeBlitCommandEncoder() {
-                    blit.copy(from: drawable.texture, sourceSlice: 0, sourceLevel: 0,
+                    let width = texture.width, height = texture.height
+                    let row = (width * 4 + 255) & ~255
+                    blit.copy(from: texture, sourceSlice: 0, sourceLevel: 0,
                               sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0), sourceSize: MTLSize(width: width, height: height, depth: 1),
                               to: buffer, destinationOffset: 0, destinationBytesPerRow: row, destinationBytesPerImage: row * height)
                     blit.endEncoding()
@@ -192,7 +211,8 @@ public final class Renderer: NSObject, MTKViewDelegate, SceneRendering {
                         Task.detached {
                             do {
                                 let png = try RequestScreenshot.encode(pixels: pixels, width: width, height: height, bytesPerRow: row)
-                                let context = ShaderRequestContext(shader: request.shader, screenshot: png, animationTime: time, width: width, height: height)
+                                let context = ShaderRequestContext(shader: request.shader, screenshot: png, animationTime: time,
+                                                                   width: drawableWidth, height: drawableHeight)
                                 await self?.finishSnapshot(request.id, .success(context))
                             } catch { await self?.finishSnapshot(request.id, .failure(error)) }
                         }

@@ -120,6 +120,9 @@ nonisolated public struct ShaderRequestResult: Codable, Sendable, Equatable {
 }
 
 nonisolated public struct ShaderClarification: Codable, Sendable, Equatable {
+    public static let answerByteLimit = 16 * 1024
+    public static let answerLengthMessage = "Shorten the answer to 16 KiB or less."
+
     public var question: String
     public var options: [String]
     public init(question: String, options: [String] = []) { self.question = question; self.options = options }

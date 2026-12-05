@@ -762,6 +762,72 @@ final class ShaderRequestTests: XCTestCase {
         try await waitFor { await restarted.canDisableRequests() }
     }
 
+    func testMacClarificationCanBeCancelledWithItsDraftAndRejectsOversizeAnswer() async throws {
+        let f = try await publicationRecoveryFixture()
+        let owner = f.service.retainOwner()
+        addTeardownBlock { owner.release(); await f.service.suspend() }
+        try """
+        import json, sys
+        from pathlib import Path
+        job = Path(sys.argv[3])
+        if sys.argv[1] == 'run':
+            assert not (job / 'answer.json').exists()
+            draft = job / 'candidate-draft'
+            assert not draft.exists(), 'The cancelled draft was dispatched again'
+            draft.write_text('parked draft')
+            print(json.dumps(dict(event='clarification', question='Which color?')), flush=True)
+        else:
+            raise AssertionError('Unexpected worker mode: ' + sys.argv[1])
+        """.write(to: f.script, atomically: true, encoding: .utf8)
+
+        let id = UUID()
+        try await f.service.submitLocalCreation(id: id, prompt: "Create a blue shader", reference: nil)
+        await f.service.activateScheduling()
+        await f.service.resume()
+        try await waitFor { await f.service.allJobs().first?.stage == .awaitingClarification }
+        let jobs = await f.service.allJobs()
+        let sequence = try XCTUnwrap(jobs.first?.sequence)
+        let answer = String(repeating: "é", count: ShaderClarification.answerByteLimit / 2 + 1)
+        do {
+            try await f.service.answerLocalClarification(id: id, sequence: sequence, answer: answer)
+            XCTFail("Accepted an answer over the byte limit")
+        } catch ShaderRequestError.unavailable(let message) {
+            XCTAssertEqual(message, ShaderClarification.answerLengthMessage)
+        }
+        try await f.service.cancelLocalClarification(id: id, sequence: sequence)
+        do {
+            try await f.service.answerLocalClarification(id: id, sequence: sequence, answer: "Blue")
+            XCTFail("Accepted an answer after cancellation")
+        } catch ShaderRequestError.invalidRequest {}
+
+        let cancelled = await f.service.allJobs().first
+        XCTAssertEqual(cancelled?.stage, .cancelled)
+        XCTAssertNil(cancelled?.clarification)
+        let journal = f.root.appendingPathComponent(id.uuidString)
+        XCTAssertEqual(try String(contentsOf: journal.appendingPathComponent("candidate-draft"), encoding: .utf8), "parked draft")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: journal.appendingPathComponent("answer.json").path))
+        try await waitFor { await f.service.canDisableRequests() }
+
+        let nextID = UUID()
+        try await f.service.submitLocalCreation(id: nextID, prompt: "Create another shader", reference: nil)
+        try await waitFor {
+            await f.service.allJobs().contains { $0.id == nextID && $0.stage == .awaitingClarification }
+        }
+        try await waitFor { !RequestProcessIdentity.evidenceExists(f.root.appendingPathComponent("active.json")) }
+        await f.service.suspend()
+        let next = await f.service.allJobs().first { $0.id == nextID }
+        let nextSequence = try XCTUnwrap(next?.sequence)
+        let answerTask = Task { try await f.service.answerLocalClarification(id: nextID, sequence: nextSequence, answer: "Blue") }
+        let cancelTask = Task { try await f.service.cancelLocalClarification(id: nextID, sequence: nextSequence) }
+        let outcomes = await (answerTask.result, cancelTask.result)
+        let stage = await f.service.allJobs().first { $0.id == nextID }?.stage
+        switch outcomes {
+        case (.success, .failure): XCTAssertEqual(stage, .queued)
+        case (.failure, .success): XCTAssertEqual(stage, .cancelled)
+        default: XCTFail("Exactly one clarification action should succeed")
+        }
+    }
+
     func testInterruptedPreparationDiscardsCandidateWithoutFailingRequest() async throws {
         let (root, script) = try recoveryFixture()
         var source = try String(contentsOf: script, encoding: .utf8)
@@ -2298,6 +2364,82 @@ final class ShaderRequestTests: XCTestCase {
         }
     }
 
+    func testReconciliationFailureKeepsItsSourceWhileAnotherJournalIsSaving() async throws {
+        let firstSave = RequestPreparationGate()
+        let otherWrite = HeldRecoveryWriter()
+        let f = try await publicationRecoveryFixture(reconcile: { journal in
+            if journal.lastPathComponent == "setup" { throw ShaderRequestError.unavailable("First checkout diagnosis") }
+            try RequestWorkerProcess.reconcileOrphan(in: journal)
+        }, recoveryWriter: { try otherWrite.write($0, $1) }, afterRecoveryDiagnosticSave: { await firstSave.hold() })
+        let owner = f.service.retainOwner()
+        addTeardownBlock { await firstSave.release(); otherWrite.release(); owner.release(); await f.service.suspend() }
+        let publication = Task { try await f.service.ensurePublication(force: true) }
+        defer { publication.cancel(); otherWrite.release() }
+        try await waitFor { await f.service.pendingPublicationWaiterCount == 1 }
+        await f.service.resume()
+        try await waitFor { await firstSave.entered }
+
+        let configuration = await f.service.configurationValue()
+        let other = f.root.appendingPathComponent("other")
+        otherWrite.arm()
+        let unrelatedSave = Task { await f.service.appendRecoveryFailure(journal: other, configuration: configuration,
+            error: ShaderRequestError.unavailable("Unrelated checkout diagnosis")) }
+        defer { unrelatedSave.cancel() }
+        try await waitFor { otherWrite.entered }
+        await firstSave.release()
+        try await waitFor { await f.service.pendingPublicationWaiterCount == 0 }
+
+        let failure = try await recoveryFailure(publication)
+        XCTAssertTrue(failure.message.contains("First checkout diagnosis"), failure.message)
+        XCTAssertFalse(failure.message.contains("Unrelated checkout diagnosis"), failure.message)
+        let log = try String(contentsOf: f.root.appendingPathComponent("setup/recovery-diagnostic.log"), encoding: .utf8)
+        XCTAssertTrue(log.contains("First checkout diagnosis"))
+        otherWrite.release()
+        await unrelatedSave.value
+    }
+
+    func testPublicationWaitsForTheSameEntriesDiagnosticLogAttempt() async throws {
+        for obstructLog in [false, true] {
+            let firstSave = RequestPreparationGate(), append = RequestPreparationGate()
+            let newerMessage = "Newer setup diagnosis"
+            let f = try await publicationRecoveryFixture(reconcile: { journal in
+                if journal.lastPathComponent == "setup" { throw ShaderRequestError.unavailable("First checkout diagnosis") }
+                try RequestWorkerProcess.reconcileOrphan(in: journal)
+            }, beforeRecoveryDiagnosticLog: { detail in
+                if detail == newerMessage { await append.hold() }
+            }, afterRecoveryDiagnosticSave: { await firstSave.hold() })
+            let owner = f.service.retainOwner()
+            addTeardownBlock { await firstSave.release(); await append.release(); owner.release(); await f.service.suspend() }
+            let publication = Task { try await f.service.ensurePublication(force: true) }
+            defer { publication.cancel() }
+            try await waitFor { await f.service.pendingPublicationWaiterCount == 1 }
+            await f.service.resume()
+            try await waitFor { await firstSave.entered }
+
+            let setup = f.root.appendingPathComponent("setup")
+            let log = setup.appendingPathComponent("recovery-diagnostic.log")
+            let configuration = await f.service.configurationValue()
+            let save = Task { await f.service.appendRecoveryFailure(journal: setup, configuration: configuration,
+                error: ShaderRequestError.unavailable(newerMessage)) }
+            defer { save.cancel() }
+            try await waitFor { await append.entered }
+            if obstructLog {
+                try FileManager.default.removeItem(at: log)
+                try FileManager.default.createDirectory(at: log, withIntermediateDirectories: false)
+            }
+            await firstSave.release()
+            try await waitFor { await f.service.recoveryStatuses().contains { $0.kind == .reconciliation && !$0.isRunning } }
+            let pending = await f.service.pendingPublicationWaiterCount
+            XCTAssertEqual(pending, 1)
+            await append.release()
+            try await waitFor { await f.service.pendingPublicationWaiterCount == 0 }
+            let failure = try await recoveryFailure(publication)
+            XCTAssertTrue(failure.message.contains(newerMessage), failure.message)
+            if !obstructLog { XCTAssertTrue(try String(contentsOf: log, encoding: .utf8).contains(newerMessage)) }
+            await save.value
+        }
+    }
+
     func testRevokedCleanupWaitsForEachDiagnosticSaveToBeAcknowledged() async throws {
         let f = try await revokedCleanupFixture(includeSecondRevokedRequest: true)
         let first = f.revoked, second = try XCTUnwrap(f.unrelated)
@@ -3094,6 +3236,7 @@ final class ShaderRequestTests: XCTestCase {
     private func publicationRecoveryFixture(gate: RequestPreparationGate? = nil,
         reconcile: @escaping @Sendable (URL) async throws -> Void = { try RequestWorkerProcess.reconcileOrphan(in: $0) },
         recoveryWriter: @escaping @Sendable (Data, URL) throws -> Void = { try RequestJournalWriter.write($0, to: $1) },
+        beforeRecoveryDiagnosticLog: (@Sendable (String) async -> Void)? = nil,
         afterRecoveryDiagnosticSave: (@Sendable () async -> Void)? = nil
     ) async throws -> (root: URL, script: URL, authoring: URL, catalog: DirectoryCatalog, service: ShaderRequestService) {
         let (root, script) = try recoveryFixture()
@@ -3124,7 +3267,8 @@ final class ShaderRequestTests: XCTestCase {
         }
         let catalog = DirectoryCatalog(directory: root.appendingPathComponent("catalog"), previewGenerator: previews)
         let service = ShaderRequestService(catalog: catalog, directory: root, workerScript: script, reconcileWorker: reconcile,
-            recoveryWriter: recoveryWriter, afterRecoveryDiagnosticSave: afterRecoveryDiagnosticSave)
+            recoveryWriter: recoveryWriter, beforeRecoveryDiagnosticLog: beforeRecoveryDiagnosticLog,
+            afterRecoveryDiagnosticSave: afterRecoveryDiagnosticSave)
         await service.suspend()
         try await service.initialize(configuration: .init(repository: authoring.path, shaderTool: NativeShaderToolFixture.executable.path, enabled: true))
         return (root, script, authoring, catalog, service)
@@ -6639,6 +6783,12 @@ extension ShaderRequestTests {
             let seed = try await recoveryService(root, script: script)
             let request = ShaderRequest(prompt: "Dispatch after an earlier completed run", context: try context())
             _ = try await seed.control(operation: "requestSubmit", payload: .init(request: request), deviceID: "TV")
+            var originalTimings = await seed.requestTimings(for: request.id).makeAsyncIterator()
+            _ = await originalTimings.next()
+            let recorder = RequestTimingRecorder(directory: root)
+            recorder.record(.dispatched, for: request.id)
+            var dispatchedTimings = recorder.updates(for: request.id).makeAsyncIterator()
+            _ = await dispatchedTimings.next()
             let job = root.appendingPathComponent(request.id.uuidString)
             var old = try RequestWorkerOperation.begin(mode: "run", configuration: config, in: job)
             old.phase = .complete; try old.save(in: job)
@@ -6657,6 +6807,17 @@ extension ShaderRequestTests {
             let stage = await restarted.allJobs().first?.stage
             let expected: ShaderRequestStatus.Stage = evidence == "matching-id" ? .failed : (evidence == "process-marker" ? .repairing : .queued)
             XCTAssertEqual(stage, expected, evidence)
+
+            var recoveredTimings = await restarted.requestTimings(for: request.id).makeAsyncIterator()
+            let history = await recoveredTimings.next()
+            let attempt = try XCTUnwrap(history?.attempts.first)
+            if expected == .failed {
+                XCTAssertEqual(attempt.publish.outcome, .failed)
+                XCTAssertNotNil(attempt.publish.end)
+            } else if expected == .queued {
+                XCTAssertEqual(attempt.stages.filter { $0.name == .queue }.count, 2)
+                XCTAssertNil(attempt.stages.last?.interval.outcome)
+            }
         }
     }
 
@@ -6683,6 +6844,33 @@ extension ShaderRequestTests {
         let patch = root.appendingPathComponent(request.id.uuidString).appendingPathComponent("owned-patch")
         XCTAssertEqual(try Data(contentsOf: patch), Data([0,255,13,10]))
         await service.suspend()
+    }
+
+    func testWorkerStartupFailureTimingStopsBeforeProcessSettlement() async throws {
+        let (root, script) = try recoveryFixture(), settlement = RequestPreparationGate()
+        let service = ShaderRequestService(catalog: DirectoryCatalog(directory: root.appendingPathComponent("catalog")),
+            directory: root, workerScript: script, waitForWorker: { process in
+                try await process.waitForExit()
+                await settlement.hold()
+            })
+        addTeardownBlock { await settlement.release(); await service.suspend() }
+        await service.suspend()
+        try await service.start(configuration: .init(repository: root.path,
+            python: root.appendingPathComponent("missing-python").path, enabled: true))
+        let request = ShaderRequest(prompt: "Measure launch failure", context: try context())
+        _ = try await service.control(operation: "requestSubmit", payload: .init(request: request), deviceID: "TV")
+        await service.resume()
+
+        try await waitFor { await settlement.entered }
+        let beforeSettlement = RequestTimingStamp.now()
+        await settlement.release()
+        try await waitFor { await service.allJobs().first?.stage == .failed }
+        var updates = await service.requestTimings(for: request.id).makeAsyncIterator()
+        let timing = await updates.next()
+        let startup = try XCTUnwrap(timing?.attempts.first?.stages.first { $0.name == .workerStartup }?.interval)
+        XCTAssertEqual(startup.outcome, .failed)
+        let end = try XCTUnwrap(startup.end)
+        XCTAssertLessThan(end.elapsed, beforeSettlement.elapsed)
     }
 
     func testFirstPrelaunchFailureDoesNotBecomeVerifiedLaunch() async throws {

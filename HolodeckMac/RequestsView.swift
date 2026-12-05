@@ -9,7 +9,7 @@ struct RequestsView: View {
 
     var body: some View {
         NavigationSplitView {
-            List(model.jobs, selection: $selected) { job in
+            List(model.jobs, selection: $model.selectedJobID) { job in
                 VStack(alignment: .leading, spacing: 4) {
                     Text(job.request.prompt).lineLimit(2)
                     Text(job.stage.title).font(.caption).foregroundStyle(.secondary)
@@ -40,6 +40,8 @@ struct RequestsView: View {
                             if job.isLocal, job.stage == .awaitingClarification {
                                 LocalClarificationView(clarification: clarification) { text in
                                     try await model.answer(job, text: text)
+                                } cancel: {
+                                    try await model.cancelClarification(job)
                                 }
                                 .id(job.sequence)
                             } else {
@@ -101,8 +103,9 @@ struct RequestsView: View {
 private struct LocalClarificationView: View {
     let clarification: ShaderClarification
     let send: (String) async throws -> Void
+    let cancel: () async throws -> Void
     @State private var answer = ""
-    @State private var sending = false
+    @State private var working = false
     @State private var error: String?
 
     var body: some View {
@@ -116,22 +119,34 @@ private struct LocalClarificationView: View {
                     .accessibilityIdentifier("shader-clarification-answer")
                     .onSubmit { submit(answer) }
                 Button("Send Answer") { submit(answer) }
-                    .disabled(answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                              answer.utf8.count > ShaderClarification.answerByteLimit)
                     .accessibilityIdentifier("send-shader-clarification")
             }
-            if sending { ProgressView().controlSize(.small) }
+            if answer.utf8.count > ShaderClarification.answerByteLimit {
+                Text(ShaderClarification.answerLengthMessage).foregroundStyle(.red)
+            }
+            Button("Cancel Request", role: .destructive) { perform(cancel) }
+                .accessibilityIdentifier("cancel-shader-clarification")
+            if working { ProgressView().controlSize(.small) }
             if let error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
         }
-        .disabled(sending)
+        .disabled(working)
     }
 
     private func submit(_ text: String) {
-        guard !sending, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        sending = true
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              text.utf8.count <= ShaderClarification.answerByteLimit else { return }
+        perform { try await send(text) }
+    }
+
+    private func perform(_ operation: @escaping () async throws -> Void) {
+        guard !working else { return }
+        working = true
         error = nil
         Task {
-            defer { sending = false }
-            do { try await send(text) }
+            defer { working = false }
+            do { try await operation() }
             catch { self.error = error.localizedDescription }
         }
     }
