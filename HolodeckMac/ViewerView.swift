@@ -82,10 +82,23 @@ struct ViewerView: View {
             }
         }
         .background(WindowBridge(model: model).frame(width: 0, height: 0))
+        .sheet(isPresented: $model.showsRequestComposer) {
+            if let requests = model.library?.requests {
+                RequestComposerView(viewer: model, requests: requests)
+            }
+        }
         .toolbar {
             ToolbarItem(placement: .navigation) {
                 Button { model.sidebarVisible.toggle() } label: { Image(systemName: "sidebar.left") }
                     .help("Toggle Sidebar").accessibilityLabel("Toggle Sidebar").accessibilityIdentifier("toggle-sidebar")
+            }
+            ToolbarItem {
+                if model.library?.requests != nil {
+                    Button { model.showsRequestComposer = true } label: {
+                        Label("Request New Shader…", systemImage: "sparkles")
+                    }
+                    .help("Request New Shader").accessibilityIdentifier("request-new-shader")
+                }
             }
             ToolbarItem {
                 Button { if let library = model.library { library.reload() } else { session.refresh(force: true) } } label: { Image(systemName: "arrow.clockwise") }

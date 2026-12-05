@@ -4,19 +4,21 @@ import HolodeckCore
 
 struct RequestsView: View {
     @Bindable var model: MacRequestsModel
-    @State private var selected: UUID?
+    let viewer: MacModel
+    @Environment(\.openWindow) private var openWindow
+
     var body: some View {
         NavigationSplitView {
             List(model.jobs, selection: $selected) { job in
                 VStack(alignment: .leading, spacing: 4) {
                     Text(job.request.prompt).lineLimit(2)
-                    Text("\(job.stage.title) · \(job.request.context.name)").font(.caption).foregroundStyle(.secondary)
-                    Text(job.request.purpose == .creative ? "Manual request" : job.request.origin == .manual ? "Performance retry" : "Automatic optimization")
+                    Text(job.stage.title).font(.caption).foregroundStyle(.secondary)
+                    Text(job.isLocal ? "Mac request" : job.request.purpose == .creative ? "TV request" : job.request.origin == .manual ? "Performance retry" : "Automatic optimization")
                         .font(.caption2).foregroundStyle(.secondary)
                 }.tag(job.id).accessibilityIdentifier("shader-request-\(job.id.uuidString)")
             }.navigationTitle("Requests").accessibilityIdentifier("shader-requests-list")
         } detail: {
-            if let job = model.jobs.first(where: { $0.id == selected }) {
+            if let job = model.jobs.first(where: { $0.id == model.selectedJobID }) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         Text(job.request.prompt).font(.title2).textSelection(.enabled)
@@ -25,13 +27,43 @@ struct RequestsView: View {
                             Text("\(job.stage.title) · \(Int((job.stage.terminal ? job.updatedAt : timeline.date).timeIntervalSince(job.createdAt))) seconds")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
-                        Text("Context: \(job.request.context.name) (\(job.request.context.shaderID))").textSelection(.enabled)
+                        if let context = job.request.context {
+                            LabeledContent(job.isLocal ? "Reference" : "Context", value: "\(context.name) (\(context.shaderID))")
+                                .textSelection(.enabled)
+                        }
                         if let result = job.result {
                             Text(result.changed ? "\(result.outputKind == .new ? "Created" : "Edited") \(result.shaderID)" : "Already matches: \(result.shaderID)")
                             ForEach(result.approximations, id: \.self) { Text($0) }
                             if let commit = result.commitSHA { Text("Commit: \(commit)").font(.caption.monospaced()).textSelection(.enabled) }
                         }
-                        if let clarification = job.clarification { Text(clarification.question).bold() }
+                        if let clarification = job.clarification {
+                            if job.isLocal, job.stage == .awaitingClarification {
+                                LocalClarificationView(clarification: clarification) { text in
+                                    try await model.answer(job, text: text)
+                                }
+                                .id(job.sequence)
+                            } else {
+                                Text(clarification.question).bold()
+                            }
+                        }
+                        if job.isLocal, job.stage == .completed {
+                            if let shader = viewer.publishedResult(for: job) {
+                                HStack {
+                                    Button("Play Result") {
+                                        openWindow(id: "viewer")
+                                        viewer.session.select(shader)
+                                    }
+                                    .accessibilityIdentifier("play-shader-result")
+                                    Button("Export Shader Source…") { viewer.exportSource(shader) }
+                                        .disabled(viewer.isExportingSource)
+                                        .accessibilityIdentifier("export-shader-result")
+                                }
+                            } else if viewer.session.isRefreshing {
+                                ProgressView("Loading the published shader…")
+                            } else {
+                                Text("This shader revision is no longer available in the library.").foregroundStyle(.secondary)
+                            }
+                        }
                         HStack {
                             Button("Open Logs and Evidence") { model.openArtifacts(job.id) }
                             if job.stage == .queued { Button("Cancel Queued Request") { model.cancel(job.id) } }
@@ -66,12 +98,51 @@ struct RequestsView: View {
     }
 }
 
+private struct LocalClarificationView: View {
+    let clarification: ShaderClarification
+    let send: (String) async throws -> Void
+    @State private var answer = ""
+    @State private var sending = false
+    @State private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(clarification.question).bold()
+            ForEach(Array(clarification.options.enumerated()), id: \.offset) { _, option in
+                Button(option) { submit(option) }
+            }
+            HStack {
+                TextField("Your answer", text: $answer)
+                    .accessibilityIdentifier("shader-clarification-answer")
+                    .onSubmit { submit(answer) }
+                Button("Send Answer") { submit(answer) }
+                    .disabled(answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .accessibilityIdentifier("send-shader-clarification")
+            }
+            if sending { ProgressView().controlSize(.small) }
+            if let error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
+        }
+        .disabled(sending)
+    }
+
+    private func submit(_ text: String) {
+        guard !sending, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        sending = true
+        error = nil
+        Task {
+            defer { sending = false }
+            do { try await send(text) }
+            catch { self.error = error.localizedDescription }
+        }
+    }
+}
+
 struct RequestSettingsView: View {
     @Bindable var model: MacRequestsModel
     @Environment(\.openWindow) private var openWindow
     var body: some View {
         Section("Codex Shader Requests") {
-            Text("The app manages the selected checkout. Enable only with a clean repository; all paired TVs may request changes.")
+            Text("The app manages the selected checkout. Use a clean repository. This Mac and all paired TVs can submit requests after setup.")
                 .font(.caption).foregroundStyle(.secondary)
             TextField("Codex executable", text: $model.configuration.codex).accessibilityIdentifier("request-codex-path")
             TextField("Python executable", text: $model.configuration.python)

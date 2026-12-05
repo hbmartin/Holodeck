@@ -34,7 +34,20 @@ struct HolodeckMacApp: App {
         }
         .defaultSize(width: 1100, height: 720)
         .commands {
-            CommandGroup(replacing: .newItem) { }
+            CommandGroup(replacing: .newItem) {
+                if let model, model.library?.requests != nil {
+                    Button("Request New Shader…") {
+                        openWindow(id: "viewer")
+                        model.showsRequestComposer = true
+                    }
+                }
+                if let model {
+                    Button("Export Shader Source…") {
+                        if let shader = model.session.activeShader { model.exportSource(shader) }
+                    }
+                    .disabled(model.session.activeShader == nil || model.isExportingSource)
+                }
+            }
             CommandGroup(after: .sidebar) {
                 if let model {
                     Button(model.sidebarVisible ? "Hide Sidebar" : "Show Sidebar") { model.sidebarVisible.toggle() }
@@ -55,7 +68,7 @@ struct HolodeckMacApp: App {
         }
         #if !HOLODECK_MAC_TESTFLIGHT
         Window("Shader Requests", id: "requests") {
-            if let requests = model?.library?.requests { RequestsView(model: requests) }
+            if let model, let requests = model.library?.requests { RequestsView(model: requests, viewer: model) }
         }
         #endif
         Settings {

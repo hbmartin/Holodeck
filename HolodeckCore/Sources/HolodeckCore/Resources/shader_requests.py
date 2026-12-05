@@ -704,7 +704,7 @@ class Worker:
             if self.active_repair_attempt() and previous:
                 target = previous["shaderID"]
             elif self.request.get("purpose") == "performance":
-                target = self.request.get("context", {}).get("shaderID")
+                target = (self.request.get("context") or {}).get("shaderID")
             if target not in self.baseline_ids():
                 target = None
             conflicts[TRACKED_PATCH_CONFLICT] = {
@@ -1242,6 +1242,7 @@ class Worker:
             raise CandidateError("A request may change only one primary shader")
         if outcome:
             shader_id = outcome["shaderID"]
+            context_id = (self.request.get("context") or {}).get("shaderID")
             if len(shader_id) > 100 or re.fullmatch(SHADER_ID_PATTERN, shader_id) is None:
                 raise CandidateError("Output ID must be a valid catalog ID")
             if primary and primary != {shader_id}:
@@ -1249,16 +1250,18 @@ class Worker:
             existing = shader_id in self.baseline_ids()
             if not existing:
                 reserved = {name.split("/")[1] for name in self.git("ls-tree", "-r", "--name-only", base).splitlines() if name.startswith("shaders/") and len(name.split("/")) >= 3}
-                if shader_id in reserved or shader_id == self.request["context"]["shaderID"]:
+                if shader_id in reserved or shader_id == context_id:
                     raise CandidateError("New shaders and removed-context recreations require a fresh unused ID")
             previous = self.previous_publication()
             created_by_request = previous and previous["outputKind"] == "new" and previous["shaderID"] == shader_id
             expected_kind = "new" if not existing or created_by_request else "edited"
+            if self.request.get("intent") == "createNew" and expected_kind != "new":
+                raise CandidateError("This request must create a new shader under a fresh unused ID")
             if outcome["outputKind"] != expected_kind:
                 raise CandidateError("Output kind disagrees with stable shader identity")
             if not existing and not outcome["changed"]:
                 raise CandidateError("A new shader must change the repository")
-            if self.request["purpose"] == "performance" and self.request["context"]["shaderID"] in self.baseline_ids() and shader_id != self.request["context"]["shaderID"]:
+            if self.request["purpose"] == "performance" and context_id in self.baseline_ids() and shader_id != context_id:
                 raise CandidateError("Performance requests must improve their existing shader ID")
             repair_path = self.directory / "repair.json"
             if repair_path.exists():
@@ -1267,7 +1270,7 @@ class Worker:
                     raise CandidateError("Activation repair must retain the existing output ID")
                 if failed_id not in self.baseline_ids() and existing:
                     raise CandidateError("A removed output must be recreated under a fresh ID")
-            if self.request["purpose"] == "performance" and self.request["context"]["shaderID"] not in self.baseline_ids() and existing and not created_by_request:
+            if self.request["purpose"] == "performance" and context_id not in self.baseline_ids() and existing and not created_by_request:
                 raise CandidateError("A removed performance target must be recreated under a fresh ID")
             old = json.loads(self.git("show", f"{base}:index.json"))
             new = json.loads((self.root / "index.json").read_text())
@@ -1602,8 +1605,9 @@ class Worker:
                    for text in [item.get("answer", ""), item.get("question") or "", *item.get("options", [])])
 
     def prompt(self, feedback, verification_repair=None, conflicts=None, *, clarifications, reply_diagnostic=None):
-        context = dict(self.request["context"])
-        context.pop("screenshot", None)
+        reference = self.request.get("context")
+        context = {key: value for key, value in reference.items() if key != "screenshot"} if reference else None
+        creation_only = self.request.get("intent") == "createNew"
         latest = clarifications[-1] if clarifications else {}
         clarification = {"question": latest["question"], "options": latest.get("options", [])} if latest.get("question") is not None else None
         repair_path = self.directory / "repair.json"
@@ -1625,15 +1629,19 @@ If main advanced or checkpoint reapply conflicted, reconcile the current checkou
         elif reply_diagnostic:
             action = "Continue from the saved candidate. Preserve its edits and correct the structured reply.\n"
         else:
-            action = """Implement one Holodeck shader request. Search assets with file search and direct reads, and scaffold from templates.
-Choose any ONE existing shader ID to EDIT, retaining its ID, or create ONE unused ID.
-"""
+            action = "Implement one Holodeck shader request. Search assets with file search and direct reads, and scaffold from templates.\n"
+            if not creation_only:
+                action += "Choose any ONE existing shader ID to EDIT, retaining its ID, or create ONE unused ID.\n"
+        if creation_only:
+            action += ("Create ONE new shader with a fresh unused ID. During repairs keep the ID of an output "
+                       "already published by this request if it still exists. Any captured scene is a reference for the new shader.\n")
+        elif reference:
+            action += ("The user is viewing the captured source below; the checkout is latest origin/main and may differ. "
+                       "Preserve intervening edits. If the context was deleted, recreate under a fresh ID.\n")
         if (len(clarifications) >= CLARIFICATION_ROUNDS or self.clarification_text_bytes(clarifications)
                 + CLARIFICATION_QUESTION_BYTES + CLARIFICATION_ANSWER_BYTES > CLARIFICATION_TEXT_BYTES):
             action += "The clarification budget is nearly used. Complete the request from the existing answers if possible.\n"
-        return action + """Read AGENTS.md, skills/holodeck-authoring/SKILL.md and the authoring/library docs. Preserve attribution.
-The user is viewing the captured source below; the checkout is latest origin/main and may differ. Preserve intervening edits.
-If the context was deleted, recreate under a fresh ID.
+        instructions = """Read AGENTS.md, skills/holodeck-authoring/SKILL.md and the authoring/library docs. Preserve attribution.
 Ask a concise clarification only if intent is ambiguous. Unsupported audio/textures/multipass/app capabilities must be approximated using this runtime and disclosed.
 Use the ordered clarifications and answers to preserve the user's decisions from earlier rounds.
 If implementationReplyDiagnostic is present, correct the reply while preserving the verification context.
@@ -1646,8 +1654,10 @@ For PERFORMANCE purpose: optimize the context ID (unless deleted), preserve comp
 For activation repair: repair the failed OUTPUT ID from the diagnostic, preserving the creative intent. Recreate it if deleted. Classification belongs to the logical request: retain "new" for an output this request already created and published. The changed flag describes only this candidate diff; the host records earlier changes too.
 GPU access can be unavailable inside the implementation sandbox. Do not render or run GPU/Xcode tests yourself; the unsandboxed host performs all technical/GPU/image checks independently.
 Make one candidate and return the schema. A host independently verifies and reviews it. Shader verification repairs have no attempt or time budget.
-An unchanged existing shader may be successful if it already satisfies the prompt. Do not fabricate an empty change.
-""" + json.dumps({"request": {k: v for k, v in self.request.items() if k != "context"},
+"""
+        if not creation_only:
+            instructions += "An unchanged existing shader may be successful if it already satisfies the prompt. Do not fabricate an empty change.\n"
+        return action + instructions + json.dumps({"request": {k: v for k, v in self.request.items() if k != "context"},
                           "capturedContext": context, "answer": latest.get("answer"), "clarification": clarification,
                           "clarifications": clarifications, "activationRepair": repair,
                           "previousOutput": self.checkpoint.get("outcome"), "previousPublication": self.previous_publication(),
@@ -1847,8 +1857,9 @@ An unchanged existing shader may be successful if it already satisfies the promp
         before = self.source(shader_id, self.checkpoint["base"]) if shader_id in before_ids else None
         if before == after and shader_id != outcome["shaderID"]:
             return None
-        if before is None and shader_id == self.request["context"]["shaderID"]:
-            before = self.request["context"]["source"]
+        context = self.request.get("context")
+        if before is None and context and shader_id == context["shaderID"]:
+            before = context["source"]
         return {"before": before, "after": after}
 
     def render_sample(self, evidence_root, evidence, shader_id, variant, source, time):
@@ -1906,25 +1917,29 @@ An unchanged existing shader may be successful if it already satisfies the promp
             images = [self.render_sample(evidence_root, evidence, shader_id, variant, source, time)
                       for variant, source in sources.items() if source is not None for time in SAMPLE_TIMES]
         hashes = {variant: digest(source) for variant, source in sources.items() if source is not None}
-        captured = self.directory / "captured.png"
+        context = self.request.get("context")
+        captured = self.directory / "captured.png" if context else None
         diff = self.git("diff", self.checkpoint["base"])
         stamp = digest(json.dumps({"requestID": self.request["id"], "shaderID": shader_id,
                                     "prompt": self.request["prompt"], "outcome": outcome,
-                                    "capturedImage": digest(captured.read_bytes()), "captureTime": self.request["context"].get("animationTime"),
+                                    "capturedImage": digest(captured.read_bytes()) if captured else None,
+                                    "captureTime": context.get("animationTime") if context else None,
                                     "diffHash": digest(self.git("diff", self.checkpoint["base"], raw=True)),
                                     "sources": hashes, "images": [digest(p.read_bytes()) for p in images],
                                     "size": [1280, 720], "times": SAMPLE_TIMES, "tool": tool_hash}, sort_keys=True))
         schema = {"type": "object", "properties": {"passed": {"type": "boolean"}, "reason": {"type": "string"},
                   "evidenceDigest": {"type": "string", "enum": [stamp]}},
                   "required": ["passed", "reason", "evidenceDigest"], "additionalProperties": False}
-        prompt = "Independently review the attached ACTUAL timed images (before then after, each at 0,3,10 seconds). Do not modify files. "
+        prompt = "Independently review the attached ACTUAL timed images (before if available, then after, each at 0,3,10 seconds). Do not modify files. "
         prompt += "Check rendering, visual coherence and requested intent. For performance requests preserve composition, colors, motion and detail. "
         prompt += "For other affected shaders reject unintended visual regressions. Approximations are allowed only for unsupported runtime capabilities and must be disclosed. "
         prompt += "You may inspect source/diff; no physical TV or frame-rate success is claimed. "
         prompt += json.dumps({"shaderID": shader_id, "primary": shader_id == outcome["shaderID"], "request": self.request["prompt"],
-                              "purpose": self.request["purpose"], "outcome": outcome, "capturedContext": {k: v for k, v in self.request["context"].items() if k != "screenshot"},
+                              "purpose": self.request["purpose"], "outcome": outcome,
+                              "capturedContext": {k: v for k, v in context.items() if k != "screenshot"} if context else None,
                               "sourceHashes": hashes, "evidenceDigest": stamp, "diff": diff})
-        images.append(captured)
+        if captured:
+            images.append(captured)
         retry_key = digest(self.checkpoint["attemptID"] + ":" + stamp)
         review_state = self.directory / "evidence" / "review-retries" / (retry_key + ".json")
         saved = self.read_record(review_state, limit=4096) or {}
@@ -2203,8 +2218,12 @@ An unchanged existing shader may be successful if it already satisfies the promp
 
     def perform(self):
         self.request = json.loads((self.directory / "request.json").read_text())
-        screenshot = self.directory / "captured.png"
-        screenshot.write_bytes(base64.b64decode(self.request["context"]["screenshot"]))
+        context = self.request.get("context")
+        images = []
+        if context:
+            screenshot = self.directory / "captured.png"
+            screenshot.write_bytes(base64.b64decode(context["screenshot"]))
+            images.append(screenshot)
         with (self.gitdir / "holodeck-requests.lock").open("w") as lease:
             fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.recoverable_owner()
@@ -2313,7 +2332,7 @@ An unchanged existing shader may be successful if it already satisfies the promp
                     try:
                         prompt = self.prompt(feedback, active_repair, conflicts, clarifications=clarifications,
                                              reply_diagnostic=reply_failures.get("diagnostic") if malformed_count else None)
-                        outcome = self.codex_candidate_turn(prompt, reply_schema, "implementation", [screenshot], resume=True)
+                        outcome = self.codex_candidate_turn(prompt, reply_schema, "implementation", images, resume=True)
                         self.validate_implementation_reply(outcome, conflicts)
                     except MalformedImplementationReply as error:
                         malformed_count += 1

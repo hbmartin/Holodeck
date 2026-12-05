@@ -76,7 +76,9 @@ For authoring requirements, see [the workflow guide](shader-catalog-workflow.md)
 
 ## Request a shader change
 
-Choose **Input** from Select during playback. Enter a change or describe a new scene, then Submit. The TV captures the scene as it looked when Input opened. A clarification may ask you to choose an answer or enter more detail. The completion message says whether the output is new or edited and discloses any runtime approximations.
+In the local Mac build, choose **File → Request New Shader…**. Describe the scene and optionally attach the one currently playing as a reference. Follow the job and answer clarifications in **Shader Requests**. After publication, choose **Play Result** or **Export Shader Source…**. From the viewer, **File → Export Shader Source…** saves the playing shader as one assembled `.metal` file in either Mac build.
+
+On Apple TV, choose **Input** from Select during playback. Enter a change or describe a new scene, then Submit. The TV captures the scene as it looked when Input opened. A clarification may ask you to choose an answer or enter more detail. The completion message says whether the output is new or edited and discloses any runtime approximations.
 
 First enable **Codex Shader Requests** in Mac Settings. Select an explicit model and verify setup. Codex must be logged in; Git must have credentials and identity; Python 3.9 or later and Xcode's macOS/tvOS Metal compilers must work. The selected checkout must be clean, with its existing work on `origin/main` and the native shader-tool/preview migration completed. Requests are disabled until this setup succeeds. The app manages that checkout and pushes verified results directly to main.
 

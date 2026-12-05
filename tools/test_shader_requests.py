@@ -427,6 +427,33 @@ if check:
         self.assertEqual(self.git(self.root, 'show', 'origin/main:shaders/gamma/body.metal'), 'NEW\n')
         self.assertTrue(any(f'Dropped {colors[2]}' in event.get('text', '') for event in events))
 
+    def test_mac_creation_without_reference_verifies_and_publishes(self):
+        self.request['prompt'] = 'new'
+        self.request['intent'] = 'createNew'
+        del self.request['context']
+        self.save_request()
+
+        code, events = self.run_worker()
+
+        self.assertEqual(code, 0, events)
+        self.assertEqual(self.result(events)['shaderID'], 'gamma')
+        self.assertEqual(self.result(events)['outputKind'], 'new')
+        self.assertFalse((self.job/'captured.png').exists())
+        implementation, review = self.invocations()
+        self.assertEqual(implementation['args'].count('--image'), 0)
+        self.assertEqual(review['args'].count('--image'), 3)
+        self.assertIn('"capturedContext": null', review['prompt'])
+
+    def test_mac_creation_cannot_edit_its_reference(self):
+        self.request['intent'] = 'createNew'
+        worker = worker_module.Worker(self.config, self.job)
+        worker.request = self.request
+        worker.save(base=self.base_sha)
+        (self.root/'shaders/alpha/body.metal').write_text('EDIT\n')
+
+        with self.assertRaisesRegex(worker_module.CandidateError, 'must create a new shader'):
+            worker.scope({'shaderID': 'alpha', 'outputKind': 'edited', 'changed': True})
+
     def test_new_shader_invalid_palette_repairs_after_pristine_baseline(self):
         colors = [[1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 1]]
         self.new_shader_color_fixture(colors)

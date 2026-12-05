@@ -645,7 +645,7 @@ private final class OutcomeBackend: @unchecked Sendable {
             for operation in ["requestSubmit", "requestAnswer", "requestActivated", "requestDelivery"] {
                 do {
                     _ = try await f.service.control(operation: operation,
-                        payload: .init(request: request, requestID: job, answer: UUID().uuidString, sourceHash: request.context.sourceHash),
+                        payload: .init(request: request, requestID: job, answer: UUID().uuidString, sourceHash: request.context?.sourceHash),
                         deviceID: "TV", authorization: authorization)
                     XCTFail("Uncertain revocation admitted " + operation)
                 } catch { XCTAssertTrue(error.localizedDescription.contains("TV approval inspection requires recovery"), operation + ": " + error.localizedDescription) }

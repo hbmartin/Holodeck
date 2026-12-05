@@ -786,6 +786,68 @@ final class HolodeckMacUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts["No Scenes Yet"].exists)
     }
 
+    func testNewShaderComposerIsAvailableWithoutAPlayingScene() throws {
+        let app = try app(arguments: ["--ui-test-local-library"])
+        app.launch()
+        let compose = element("request-new-shader", in: app)
+        XCTAssertTrue(compose.waitForExistence(timeout: 10))
+        XCTAssertFalse(element("active-scene-title", in: app).exists)
+        compose.click()
+        let prompt = element("new-shader-prompt", in: app)
+        XCTAssertTrue(prompt.waitForExistence(timeout: 10))
+        prompt.typeText("Blue waves under a dark sky")
+        XCTAssertFalse(element("capture-shader-reference", in: app).isEnabled)
+        XCTAssertFalse(element("submit-new-shader", in: app).isEnabled)
+        XCTAssertTrue(app.staticTexts["Enable Codex Shader Requests in Settings to submit."].exists)
+        app.buttons["Cancel"].click()
+    }
+
+    func testExportSavesThePlayingShaderSourceVerbatim() throws {
+        let exports = FileManager.default.temporaryDirectory.appendingPathComponent("HolodeckExports-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: exports, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: exports) }
+        let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "CatalogFixture", withExtension: "json", subdirectory: "TestSupport"))
+        let catalog = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: fixture)) as? [String: Any])
+        let sources = try XCTUnwrap(catalog["sources"] as? [String: String])
+        let expected = try XCTUnwrap(sources["plasma"])
+        let app = try app(suite: nil)
+        try launch(app)
+        // The signed TestFlight configuration opens a real folder; Debug can use the injected catalog.
+        let choose = element("choose-shader-folder", in: app)
+        if choose.exists {
+            let authoring = try authoringFolderWithInvalidShader()
+            try Data(expected.utf8).write(to: authoring.appendingPathComponent("shaders/plasma/body.metal"))
+            choose.click()
+            app.typeKey("g", modifierFlags: [.command, .shift])
+            app.typeText(authoring.path)
+            app.typeKey(.return, modifierFlags: [])
+            let confirm = app.windows["open-panel"].buttons["OKButton"].firstMatch
+            XCTAssertTrue(confirm.waitForExistence(timeout: 10))
+            confirm.click()
+        }
+        waitForTitle("Plasma", in: app)
+
+        let fileMenu = app.menuBars.menuBarItems["File"]
+        try waitForMenuElement(fileMenu, named: "File")
+        fileMenu.click()
+        let export = app.menuItems["Export Shader Source…"]
+        try waitForMenuElement(export, named: "Export Shader Source")
+        export.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).click()
+        let save = app.buttons["Save"].firstMatch
+        XCTAssertTrue(save.waitForExistence(timeout: 10))
+        app.typeKey("g", modifierFlags: [.command, .shift])
+        app.typeText(exports.path)
+        app.typeKey(.return, modifierFlags: [])
+        save.click()
+
+        let file = exports.appendingPathComponent("plasma.metal")
+        let saved = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            FileManager.default.fileExists(atPath: file.path)
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [saved], timeout: 10), .completed)
+        XCTAssertEqual(try Data(contentsOf: file), Data(expected.utf8))
+    }
+
     func testEverySceneAndArrowSelection() throws {
         let app = try app()
         try launch(app)
