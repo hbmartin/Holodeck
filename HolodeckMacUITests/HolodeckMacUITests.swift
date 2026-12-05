@@ -94,7 +94,8 @@ final class HolodeckMacUITests: XCTestCase {
         XCTAssertTrue(row.waitForExistence(timeout: 10)); row.click()
         XCTAssertTrue(app.staticTexts["Timings"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.disclosureTriangles["request-timing-attempt-1"].waitForExistence(timeout: 10))
-        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "value == %@", "Starts after publication")).firstMatch.exists)
+        let activationPending = app.staticTexts.matching(NSPredicate(format: "value == %@", "Starts after publication")).firstMatch
+        XCTAssertTrue(activationPending.waitForExistence(timeout: 5))
         let initial = app.disclosureTriangles["request-timing-attempt-0"]
         XCTAssertTrue(initial.exists)
         initial.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0.5))
@@ -110,6 +111,44 @@ final class HolodeckMacUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Choose a request to inspect its progress, logs and visual evidence."].waitForExistence(timeout: 10))
         XCTAssertFalse(element("shader-request-" + id, in: app).exists)
         XCTAssertFalse(FileManager.default.fileExists(atPath: jobDirectory.appendingPathComponent("timings.jsonl").path))
+    }
+
+    func testCancelMacRequestWaitingForClarificationKeepsItsDraft() throws {
+        let suite = "HolodeckMacUITests-" + UUID().uuidString, id = UUID().uuidString
+        let directory = requestDirectory(suite: suite)
+        let job = directory.appendingPathComponent(id)
+        try FileManager.default.createDirectory(at: job, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let draft = job.appendingPathComponent("candidate-draft")
+        try Data("parked draft".utf8).write(to: draft)
+        let request: [String: Any] = ["id": id, "purpose": "creative", "origin": "manual", "intent": "createNew",
+                                      "prompt": "Create a blue shader"]
+        let status: [String: Any] = ["id": id, "request": request, "deviceID": "local-mac",
+            "createdAt": Date().timeIntervalSinceReferenceDate, "updatedAt": Date().timeIntervalSinceReferenceDate,
+            "stage": "awaitingClarification", "message": "Waiting for your answer", "sequence": 2,
+            "clarification": ["question": "Which shade of blue?", "options": ["Cobalt"]]]
+        let config: [String: Any] = ["repository": "", "codex": "/opt/homebrew/bin/codex", "python": "/usr/bin/python3",
+            "git": "/usr/bin/git", "shaderTool": "", "model": "", "reasoning": "high", "enabled": false]
+        let journal = try JSONSerialization.data(withJSONObject: [["status": status, "configuration": config, "revoked": false]])
+        let app = try app(suite: suite, arguments: ["--ui-test-local-library"])
+        app.launchEnvironment["HOLODECK_UI_TEST_REQUEST_JOURNAL"] = String(decoding: journal, as: UTF8.self)
+        app.launch()
+        app.activate()
+
+        let settings = element("shader-library-settings", in: app)
+        XCTAssertTrue(settings.waitForExistence(timeout: 15)); settings.click()
+        let openRequests = app.buttons["Open Requests"].firstMatch
+        XCTAssertTrue(openRequests.waitForExistence(timeout: 10)); openRequests.click()
+        let row = element("shader-request-" + id, in: app)
+        XCTAssertTrue(row.waitForExistence(timeout: 10)); row.click()
+
+        let cancel = element("cancel-shader-clarification", in: app)
+        XCTAssertTrue(cancel.waitForExistence(timeout: 10))
+        XCTAssertTrue(element("shader-clarification-answer", in: app).exists)
+        cancel.click()
+        XCTAssertTrue(app.buttons["Delete Record"].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertFalse(element("shader-clarification-answer", in: app).exists)
+        XCTAssertEqual(try String(contentsOf: draft, encoding: .utf8), "parked draft")
     }
 
     func testCheckoutRecoveryPathsAndDetachKeepEvidence() throws {

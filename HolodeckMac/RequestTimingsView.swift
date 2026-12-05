@@ -158,6 +158,7 @@ private extension ShaderRequestTiming.Stage.Name {
         case .commit: "Git commit"
         case .push: "Git push"
         case .pushConfirmation: "Confirm remote commit"
+        case .remoteCommitProbe: "Check if commit is on main"
         case .catalogInstall: "Install catalog"
         case .deliveryRefresh: "Refresh for TV delivery"
         }

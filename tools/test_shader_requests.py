@@ -252,6 +252,22 @@ if check:
         self.assertEqual(next(event["timing"] for event in replay if event["event"] == "timing"),
                          {"kind": "attempt", "attempt": "initial", "replay": True})
 
+    def test_absent_remote_commit_is_a_successful_recovery_probe(self):
+        self.git(self.root, "commit", "--allow-empty", "-m", "Unpublished commit")
+        sha = self.git(self.root, "rev-parse", "HEAD").strip()
+        worker = worker_module.Worker(self.config, self.job)
+        worker.timing_enabled = True
+        trace = io.StringIO()
+
+        with contextlib.redirect_stdout(trace):
+            self.assertFalse(worker.confirm_publication(sha, expecting_publication=False))
+            self.assertFalse(worker.confirm_publication(sha))
+
+        events = [json.loads(line)["timing"] for line in trace.getvalue().splitlines()]
+        stages = {event["id"]: event["stage"] for event in events if event["kind"] == "begin"}
+        self.assertEqual({stages[event["id"]]: event["outcome"] for event in events if event["kind"] == "end"},
+                         {"remoteCommitProbe": "completed", "pushConfirmation": "failed"})
+
     def test_lost_result_journal_after_push_does_not_duplicate_commit(self):
         code,events=self.run_worker();self.assertEqual(code,0,events)
         journal = self.job/'worker-result.json'

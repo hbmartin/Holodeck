@@ -27,7 +27,7 @@ public struct ShaderRequestTiming: Sendable {
         public enum Name: String, Codable, Sendable {
             case queue, workerStartup, checkout, baselineCompile, baselineGPU, baselineRender
             case implementation, repair, clarification, candidateCompile, candidateGPU, sampleRender, review
-            case catalogPreparation, commit, push, pushConfirmation, catalogInstall, deliveryRefresh
+            case catalogPreparation, commit, push, pushConfirmation, remoteCommitProbe, catalogInstall, deliveryRefresh
         }
 
         public let id: UUID
@@ -99,7 +99,9 @@ struct RequestTimingEntry: Codable, Sendable {
         case workerEnded(UUID)
         case installed(run: UUID, deliverable: Bool, previouslyPublished: Bool)
         case activated(Outcome)
+        case revoked(workerActive: Bool)
         case ended(Outcome)
+        case missingData
     }
 
     var version = 1
@@ -132,7 +134,9 @@ struct RequestTimingHistory: Sendable {
         case .queued:
             let index = current ?? select("initial")
             finish(.clarification, at: at, in: index)
-            begin(.queue, at: at, in: index)
+            if !value.attempts[index].stages.contains(where: { $0.name == .queue && $0.interval.outcome == nil }) {
+                begin(.queue, at: at, in: index)
+            }
         case .deliveryRefresh:
             if let current { begin(.deliveryRefresh, at: at, in: current) }
         case .repair(let id):
@@ -169,26 +173,29 @@ struct RequestTimingHistory: Sendable {
         case .installed(let run, let deliverable, let previouslyPublished):
             guard let index = runs[run]?.attempt else { return }
             finish(.deliveryRefresh, at: at, in: index)
-            guard value.attempts[index].publish.outcome == nil else { return }
-            if previouslyPublished, value.attempts[index].publish.start == nil || value.attempts[index].id == "initial" {
+            let outcome = value.attempts[index].publish.outcome
+            // Old sidecars may have ended publication as soon as TV access was revoked.
+            guard outcome == nil || outcome == .endedEarly else { return }
+            value.attempts[index].publish.outcome = nil
+            if previouslyPublished {
                 value.hasMissingData = true
                 value.attempts[index].publish = .init(outcome: .completed)
             } else {
                 finishPublish(.completed, at: at, in: index)
-                if deliverable { value.attempts[index].activation.start = at }
+                if deliverable, value.attempts[index].activation.outcome == nil { value.attempts[index].activation.start = at }
             }
-            if !deliverable { value.attempts[index].activation.outcome = .endedEarly }
+            if !deliverable { finishActivation(.endedEarly, at: at, in: index) }
         case .activated(let outcome):
             if let current { finishActivation(outcome, at: at, in: current) }
-        case .ended(let outcome):
+        case .revoked(let workerActive):
             guard let current else { return }
-            finishPublish(outcome, at: at, in: current)
-            if value.attempts[current].publish.outcome == .completed {
-                finishActivation(.endedEarly, at: at, in: current)
-            }
-            for name: Stage.Name in [.queue, .clarification, .deliveryRefresh] {
-                finish(name, at: at, in: current, outcome: outcome)
-            }
+            finishActivation(.endedEarly, at: at, in: current)
+            finish(.deliveryRefresh, at: at, in: current, outcome: .endedEarly)
+            if !workerActive { endAttempt(.endedEarly, at: at, in: current) }
+        case .ended(let outcome):
+            if let current { endAttempt(outcome, at: at, in: current) }
+        case .missingData:
+            value.hasMissingData = true
         }
     }
 
@@ -237,6 +244,14 @@ struct RequestTimingHistory: Sendable {
         }
     }
 
+    private mutating func endAttempt(_ outcome: Interval.Outcome, at: RequestTimingStamp, in index: Int) {
+        finishPublish(outcome, at: at, in: index)
+        if value.attempts[index].publish.outcome == .completed { finishActivation(.endedEarly, at: at, in: index) }
+        for name: Stage.Name in [.queue, .clarification, .deliveryRefresh] {
+            finish(name, at: at, in: index, outcome: outcome)
+        }
+    }
+
     private mutating func finishPublish(_ outcome: Interval.Outcome, at: RequestTimingStamp, in index: Int) {
         guard value.attempts[index].publish.outcome == nil else { return }
         value.attempts[index].publish.end = at
@@ -259,16 +274,20 @@ final class RequestTimingRecorder: @unchecked Sendable {
         var listeners: [UUID: AsyncStream<ShaderRequestTiming>.Continuation] = [:]
     }
     private var observations: [UUID: Observation] = [:]
+    private var pendingGaps: Set<UUID> = []
 
     init(directory: URL) { self.directory = directory }
 
     func record(_ change: RequestTimingEntry.Change, for request: UUID, at: RequestTimingStamp = .now()) {
         let entry = RequestTimingEntry(at: at, change: change)
         queue.async { [self] in
-            let stored = append(entry, for: request)
+            if pendingGaps.contains(request), append(.init(at: at, change: .missingData), for: request) {
+                pendingGaps.remove(request)
+            }
+            if !append(entry, for: request) { pendingGaps.insert(request) }
             guard observations[request] != nil else { return }
             observations[request]?.history.apply(entry)
-            if !stored { observations[request]?.history.value.hasMissingData = true }
+            if pendingGaps.contains(request) { observations[request]?.history.value.hasMissingData = true }
             if let observation = observations[request] {
                 let snapshot = observation.history.snapshot()
                 for listener in observation.listeners.values { listener.yield(snapshot) }
@@ -280,12 +299,20 @@ final class RequestTimingRecorder: @unchecked Sendable {
         let id = UUID()
         return AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
             queue.async { [self] in
-                if observations[request] == nil { observations[request] = .init(history: load(request)) }
+                if observations[request] == nil {
+                    var history = load(request)
+                    if pendingGaps.contains(request) { history.value.hasMissingData = true }
+                    observations[request] = .init(history: history)
+                }
                 observations[request]?.listeners[id] = continuation
                 if let history = observations[request]?.history { continuation.yield(history.snapshot()) }
             }
             continuation.onTermination = { [weak self] _ in self?.removeObserver(id, request: request) }
         }
+    }
+
+    func forget(_ request: UUID) {
+        queue.async { [self] in pendingGaps.remove(request) }
     }
 
     private func removeObserver(_ id: UUID, request: UUID) {

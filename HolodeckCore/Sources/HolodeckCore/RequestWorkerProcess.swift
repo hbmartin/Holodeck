@@ -333,6 +333,8 @@ nonisolated final class RequestWorkerProcess: @unchecked Sendable {
     var checkoutLaunched: Bool { lock.withLock { gateReleased } }
     var recordedFailure: Error? { lock.withLock { initiatingFailure ?? firstError.map(Self.supervisionFailure) ?? parsedFailure } }
     private var firstError: Error?
+    private var failureStamp: RequestTimingStamp?
+    var earlyFailureAt: RequestTimingStamp? { lock.withLock { failureStamp } }
     private var logFailed = false
     private var nextObservation: TimeInterval = 0
     private var observationFailures = 0
@@ -508,7 +510,11 @@ nonisolated final class RequestWorkerProcess: @unchecked Sendable {
         signalPending()
     }
     private func record(_ error: Error) {
-        lock.withLock { firstError = firstError ?? error; initiatingFailure = initiatingFailure ?? Self.supervisionFailure(error) }
+        lock.withLock {
+            firstError = firstError ?? error
+            initiatingFailure = initiatingFailure ?? Self.supervisionFailure(error)
+            if failureStamp == nil { failureStamp = .now() }
+        }
         beginTeardown(cancelled: false)
     }
 
@@ -641,6 +647,7 @@ nonisolated final class RequestWorkerProcess: @unchecked Sendable {
                     }
                     continuation.finish()
                 } catch {
+                    lock.withLock { if failureStamp == nil { failureStamp = .now() } }
                     // Diagnostic priority and recovery classification are independent.
                     // A worker's ordinary failure cannot certify damaged ownership evidence.
                     let caught = error

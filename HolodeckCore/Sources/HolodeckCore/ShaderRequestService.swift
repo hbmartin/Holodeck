@@ -1421,8 +1421,6 @@ public actor ShaderRequestService {
                 timings.record(.accepted, for: key)
             case "dispatch request" where value.status.stage == .implementing:
                 timings.record(.dispatched, for: key)
-            case "requestAnswer" where value.status.stage == .queued:
-                timings.record(.queued, for: key)
             case "requestDelivery" where previous?.deliveryNonce != value.deliveryNonce:
                 timings.record(.deliveryRefresh, for: key)
             case "requestActivated":
@@ -2443,7 +2441,8 @@ public actor ShaderRequestService {
                                            launchEvidence: Set<UUID>, paths: [String: String], preserving changed: Set<UUID> = []) {
         if recoveryID.map({ !changed.contains($0) }) ?? true { recoveryID = nil }
         for id in records.keys where !changed.contains(id) {
-            guard var record = records[id] else { continue }
+            guard let original = records[id] else { continue }
+            var record = original
             if let dispatch = record.dispatch {
                 if !dispatch.launched && !launchEvidence.contains(id) {
                     if !record.status.stage.terminal && ![.awaitingActivation, .awaitingClarification].contains(record.status.stage) { record.status.stage = dispatch.priorStage }
@@ -2475,7 +2474,9 @@ public actor ShaderRequestService {
                 record.status.stage = .failed; record.status.message = "TV access was revoked; checkout cleanup is pending"
             }
             if record.detached == true, recoveryID == id { recoveryID = nil }
-            record.cleanupFailure = nil; records[id] = record
+            record.cleanupFailure = nil
+            observeTimingTransition(id, from: original, to: record)
+            records[id] = record
         }
         if detachedOwners.contains(where: { Self.matchesDetachedCheckout(configuration, acknowledgement: $0, paths: paths) }) { configuration.enabled = false }
     }
@@ -3582,13 +3583,15 @@ public actor ShaderRequestService {
             let startup = RequestTimingStamp.now()
             let startupID = UUID()
             var observedWorker = false
+            var startupFailureAt: RequestTimingStamp?
             defer {
                 if let id = timingRequest {
                     if !observedWorker {
                         timings.record(.bind(run: attemptID, attempt: nil), for: id, at: startup)
                         timings.record(.stageBegan(id: startupID, run: attemptID, stage: .workerStartup, pass: nil), for: id, at: startup)
                         timings.record(.stageEnded(id: startupID, run: attemptID, seconds: nil,
-                                                  outcome: execution?.interrupted == true ? .interrupted : .failed), for: id)
+                                                  outcome: execution?.interrupted == true ? .interrupted : .failed), for: id,
+                                       at: process.earlyFailureAt ?? startupFailureAt ?? .now())
                     }
                     timings.record(.workerEnded(attemptID), for: id)
                 }
@@ -3628,6 +3631,7 @@ public actor ShaderRequestService {
                     }
                     if terminal { completion = event }
                 }
+                if !observedWorker { startupFailureAt = .now() }
                 try await settleProcess(process)
                 if completion != nil, let persistenceFailure {
                     var finished = attempt; finished.phase = .complete; finished.replyLimitMessage = nil
@@ -3640,6 +3644,7 @@ public actor ShaderRequestService {
                 try await finishWorkerOperation(attempt, journal: journal)
                 return WorkerOutcome(attemptID: attemptID, completion: completion)
             } catch {
+                if !observedWorker, startupFailureAt == nil { startupFailureAt = .now() }
                 let recorded = process.recordedFailure
                 let hostFault = recorded.map(Self.requiresCheckoutRecovery) ?? false
                 var error = error is CancellationError || (error is ShaderRequestError && hostFault) ? (recorded ?? error) : error
@@ -3763,14 +3768,17 @@ public actor ShaderRequestService {
 
     private func observeTimingTransition(_ id: UUID, from previous: Record?, to record: Record) {
         if record.revoked, previous?.revoked != true {
-            timings.record(.ended(.endedEarly), for: id)
-        } else if record.status.stage != previous?.status.stage {
-            switch record.status.stage {
-            case .awaitingClarification: timings.record(.clarification, for: id)
-            case .failed: timings.record(.ended(.failed), for: id)
-            case .cancelled: timings.record(.ended(.cancelled), for: id)
-            default: break
-            }
+            timings.record(.revoked(workerActive: activeID == id), for: id)
+        }
+        guard record.status.stage != previous?.status.stage else { return }
+        switch record.status.stage {
+        case .awaitingClarification: timings.record(.clarification, for: id)
+        case .queued where previous?.status.stage == .awaitingClarification ||
+            (previous?.dispatch?.priorStage == .queued && previous?.dispatch?.launched == false):
+            timings.record(.queued, for: id)
+        case .failed: timings.record(.ended(record.revoked ? .endedEarly : .failed), for: id)
+        case .cancelled: timings.record(.ended(.cancelled), for: id)
+        default: break
         }
     }
     public func updates() -> AsyncStream<[ShaderRequestStatus]> {
@@ -3953,6 +3961,7 @@ public actor ShaderRequestService {
             try await waitForStorageChange(cancellable: false)
             records[id] = nil
             try await persist(operation: "finish accepted record deletion")
+            timings.forget(id)
         } catch {
             try? await waitForStorageChange(cancellable: false)
             records[id] = tombstone; records[id]?.deletionFailure = error.localizedDescription
@@ -4490,11 +4499,10 @@ public actor ShaderRequestService {
                     }
                     let installed = RequestTimingStamp.now()
                     let output = publication.catalog.shaders.first(where: { $0.id == result.shaderID })
-                    let previous = records[id]?.status.result
-                    let previouslyPublished = replayRun == attempt && previous?.commitSHA == result.commitSHA && previous?.shaderID == result.shaderID
+                    let publicationReplay = replayRun == attempt
                     timings.record(.stageEnded(id: span, run: attempt, seconds: nil, outcome: .completed), for: id, at: installed)
                     timings.record(.installed(run: attempt, deliverable: output != nil && records[id]?.revoked != true && !record.status.isLocal,
-                                              previouslyPublished: previouslyPublished), for: id, at: installed)
+                                              previouslyPublished: publicationReplay), for: id, at: installed)
                     self.preparedID = nil
                     published(publication)
                     if !record.status.isLocal {

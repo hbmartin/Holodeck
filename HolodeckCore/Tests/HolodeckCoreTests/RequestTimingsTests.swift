@@ -107,6 +107,86 @@ final class RequestTimingsTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent(oldID.uuidString).path))
     }
 
+    func testRevocationStillAllowsAnActiveWorkerToFinishPublishing() throws {
+        for revokedBeforeInstall in [true, false] {
+            var history = RequestTimingHistory()
+            let run = UUID()
+            history.apply(.init(at: stamp(1), change: .accepted))
+            history.apply(.init(at: stamp(2), change: .bind(run: run, attempt: "initial")))
+            if revokedBeforeInstall {
+                history.apply(.init(at: stamp(3), change: .revoked(workerActive: true)))
+                XCTAssertNil(history.value.attempts[0].publish.outcome)
+            }
+            history.apply(.init(at: stamp(4), change: .installed(run: run, deliverable: !revokedBeforeInstall, previouslyPublished: false)))
+            if !revokedBeforeInstall {
+                history.apply(.init(at: stamp(6), change: .revoked(workerActive: false)))
+            }
+            history.apply(.init(at: stamp(8), change: .ended(.endedEarly)))
+            let attempt = try XCTUnwrap(history.value.attempts.first)
+            XCTAssertEqual(attempt.publish.outcome, .completed)
+            XCTAssertEqual(attempt.publish.elapsed, 3)
+            XCTAssertEqual(attempt.activation.outcome, .endedEarly)
+            XCTAssertEqual(attempt.activation.elapsed, revokedBeforeInstall ? nil : 2)
+        }
+    }
+
+    func testRepairReplayWithoutAnOriginalInstallationHasNoHeadlineDurations() throws {
+        for session in [RequestTimingStamp.sessionID, UUID()] {
+            var history = RequestTimingHistory()
+            let repair = UUID().uuidString.lowercased(), run = UUID()
+            history.apply(.init(at: stamp(1), change: .accepted))
+            history.apply(.init(at: stamp(3), change: .repair(repair)))
+            history.apply(.init(at: stamp(10, session: session), change: .bind(run: run, attempt: repair)))
+            history.apply(.init(at: stamp(12, session: session), change: .installed(run: run, deliverable: true, previouslyPublished: true)))
+            history.apply(.init(at: stamp(14, session: session), change: .activated(.activated)))
+            let attempt = try XCTUnwrap(history.value.attempts.last)
+            XCTAssertTrue(history.value.hasMissingData)
+            XCTAssertEqual(attempt.publish.outcome, .completed)
+            XCTAssertNil(attempt.publish.elapsed)
+            XCTAssertEqual(attempt.activation.outcome, .activated)
+            XCTAssertNil(attempt.activation.elapsed)
+        }
+    }
+
+    func testRequeueOpensOneNewStageAndPreservesThePublishStart() throws {
+        let run = UUID()
+        var history = RequestTimingHistory()
+        history.apply(.init(at: stamp(1), change: .accepted))
+        history.apply(.init(at: stamp(2), change: .dispatched))
+        history.apply(.init(at: stamp(3), change: .queued))
+        history.apply(.init(at: stamp(4), change: .queued))
+        history.apply(.init(at: stamp(7), change: .dispatched))
+        history.apply(.init(at: stamp(8), change: .bind(run: run, attempt: "initial")))
+        history.apply(.init(at: stamp(10), change: .installed(run: run, deliverable: false, previouslyPublished: false)))
+        let attempt = try XCTUnwrap(history.value.attempts.first)
+        XCTAssertEqual(attempt.stages.map(\.name), [.queue, .queue])
+        XCTAssertEqual(attempt.stages.map(\.interval.elapsed), [1, 4])
+        XCTAssertEqual(attempt.publish.elapsed, 9)
+    }
+
+    func testWriteLossBeforeSubscriptionIsRetainedAfterTheNextWrite() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let request = UUID()
+        let file = root.appendingPathComponent(request.uuidString).appendingPathComponent("timings.jsonl")
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let recorder = RequestTimingRecorder(directory: root)
+        recorder.record(.accepted, for: request)
+        var first = recorder.updates(for: request).makeAsyncIterator()
+        let failed = await first.next()
+        XCTAssertTrue(failed?.hasMissingData == true)
+
+        try FileManager.default.removeItem(at: file)
+        recorder.record(.accepted, for: request)
+        let recovered = await first.next()
+        XCTAssertTrue(recovered?.hasMissingData == true)
+        let restarted = RequestTimingRecorder(directory: root)
+        var reopened = restarted.updates(for: request).makeAsyncIterator()
+        let history = await reopened.next()
+        XCTAssertTrue(history?.hasMissingData == true)
+        XCTAssertEqual(history?.attempts.map(\.id), ["initial"])
+    }
+
     func testLegacyPublicationReplayKeepsTimingPartial() throws {
         let run = UUID()
         var history = RequestTimingHistory()

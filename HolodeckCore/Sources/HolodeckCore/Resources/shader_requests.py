@@ -2069,14 +2069,15 @@ Make one candidate and return the schema. A host independently verifies and revi
             self.verify_commit(head, self.checkpoint["commitManifest"], check_workspace=False)
             self.save(commitSHA=head, publicationCommitPending=False, durable=True)
 
-    def confirm_publication(self, sha):
+    def confirm_publication(self, sha, *, expecting_publication=True):
         try:
-            with self.timed("pushConfirmation") as timing:
+            stage = "pushConfirmation" if expecting_publication else "remoteCommitProbe"
+            with self.timed(stage) as timing:
                 self.git("fetch", "origin", "main")
                 result = self.git("merge-base", "--is-ancestor", sha, "origin/main", check=False)
                 if result.returncode not in (0, 1):
                     raise OperationalError("Cannot check commit ancestry: " + result.stderr[-4000:])
-                if result.returncode:
+                if result.returncode and expecting_publication:
                     timing["outcome"] = "failed"
                 return result.returncode == 0
         except (CleanupError, SupervisionError):
@@ -2241,7 +2242,7 @@ Make one candidate and return the schema. A host independently verifies and revi
             if retained_failure.get("attemptID") == self.active_attempt:
                 failed_sha = retained_failure.get("unpublishedSHA")
                 if not (failed_sha and replay and result["commitSHA"] == failed_sha):
-                    if failed_sha and self.confirm_publication(failed_sha):
+                    if failed_sha and self.confirm_publication(failed_sha, expecting_publication=False):
                         if not self.checkpoint.get("commitManifest"):
                             self.finish_retained_failure(retained_failure, published_without_manifest=True)
                         owner = self.recoverable_owner()
@@ -2265,7 +2266,7 @@ Make one candidate and return the schema. A host independently verifies and revi
             self.begin_attempt(repair_attempt)
             self.recover_pending_commit()
             if sha := self.pending_publication_sha(result):
-                published = self.confirm_publication(sha)
+                published = self.confirm_publication(sha, expecting_publication=False)
                 manifest = self.checkpoint.get("commitManifest")
                 if not published:
                     push = self.checkpoint.get("pushResult") or {}

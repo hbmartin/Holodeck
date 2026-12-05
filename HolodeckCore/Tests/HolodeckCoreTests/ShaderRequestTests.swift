@@ -808,8 +808,24 @@ final class ShaderRequestTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: journal.appendingPathComponent("answer.json").path))
         try await waitFor { await f.service.canDisableRequests() }
 
+        let nextID = UUID()
+        try await f.service.submitLocalCreation(id: nextID, prompt: "Create another shader", reference: nil)
+        try await waitFor {
+            await f.service.allJobs().contains { $0.id == nextID && $0.stage == .awaitingClarification }
+        }
+        try await waitFor { !RequestProcessIdentity.evidenceExists(f.root.appendingPathComponent("active.json")) }
         await f.service.suspend()
-        try await f.service.submitLocalCreation(id: UUID(), prompt: "Create another shader", reference: nil)
+        let next = await f.service.allJobs().first { $0.id == nextID }
+        let nextSequence = try XCTUnwrap(next?.sequence)
+        let answerTask = Task { try await f.service.answerLocalClarification(id: nextID, sequence: nextSequence, answer: "Blue") }
+        let cancelTask = Task { try await f.service.cancelLocalClarification(id: nextID, sequence: nextSequence) }
+        let outcomes = await (answerTask.result, cancelTask.result)
+        let stage = await f.service.allJobs().first { $0.id == nextID }?.stage
+        switch outcomes {
+        case (.success, .failure): XCTAssertEqual(stage, .queued)
+        case (.failure, .success): XCTAssertEqual(stage, .cancelled)
+        default: XCTFail("Exactly one clarification action should succeed")
+        }
     }
 
     func testInterruptedPreparationDiscardsCandidateWithoutFailingRequest() async throws {
@@ -6767,6 +6783,12 @@ extension ShaderRequestTests {
             let seed = try await recoveryService(root, script: script)
             let request = ShaderRequest(prompt: "Dispatch after an earlier completed run", context: try context())
             _ = try await seed.control(operation: "requestSubmit", payload: .init(request: request), deviceID: "TV")
+            var originalTimings = await seed.requestTimings(for: request.id).makeAsyncIterator()
+            _ = await originalTimings.next()
+            let recorder = RequestTimingRecorder(directory: root)
+            recorder.record(.dispatched, for: request.id)
+            var dispatchedTimings = recorder.updates(for: request.id).makeAsyncIterator()
+            _ = await dispatchedTimings.next()
             let job = root.appendingPathComponent(request.id.uuidString)
             var old = try RequestWorkerOperation.begin(mode: "run", configuration: config, in: job)
             old.phase = .complete; try old.save(in: job)
@@ -6785,6 +6807,17 @@ extension ShaderRequestTests {
             let stage = await restarted.allJobs().first?.stage
             let expected: ShaderRequestStatus.Stage = evidence == "matching-id" ? .failed : (evidence == "process-marker" ? .repairing : .queued)
             XCTAssertEqual(stage, expected, evidence)
+
+            var recoveredTimings = await restarted.requestTimings(for: request.id).makeAsyncIterator()
+            let history = await recoveredTimings.next()
+            let attempt = try XCTUnwrap(history?.attempts.first)
+            if expected == .failed {
+                XCTAssertEqual(attempt.publish.outcome, .failed)
+                XCTAssertNotNil(attempt.publish.end)
+            } else if expected == .queued {
+                XCTAssertEqual(attempt.stages.filter { $0.name == .queue }.count, 2)
+                XCTAssertNil(attempt.stages.last?.interval.outcome)
+            }
         }
     }
 
@@ -6811,6 +6844,33 @@ extension ShaderRequestTests {
         let patch = root.appendingPathComponent(request.id.uuidString).appendingPathComponent("owned-patch")
         XCTAssertEqual(try Data(contentsOf: patch), Data([0,255,13,10]))
         await service.suspend()
+    }
+
+    func testWorkerStartupFailureTimingStopsBeforeProcessSettlement() async throws {
+        let (root, script) = try recoveryFixture(), settlement = RequestPreparationGate()
+        let service = ShaderRequestService(catalog: DirectoryCatalog(directory: root.appendingPathComponent("catalog")),
+            directory: root, workerScript: script, waitForWorker: { process in
+                try await process.waitForExit()
+                await settlement.hold()
+            })
+        addTeardownBlock { await settlement.release(); await service.suspend() }
+        await service.suspend()
+        try await service.start(configuration: .init(repository: root.path,
+            python: root.appendingPathComponent("missing-python").path, enabled: true))
+        let request = ShaderRequest(prompt: "Measure launch failure", context: try context())
+        _ = try await service.control(operation: "requestSubmit", payload: .init(request: request), deviceID: "TV")
+        await service.resume()
+
+        try await waitFor { await settlement.entered }
+        let beforeSettlement = RequestTimingStamp.now()
+        await settlement.release()
+        try await waitFor { await service.allJobs().first?.stage == .failed }
+        var updates = await service.requestTimings(for: request.id).makeAsyncIterator()
+        let timing = await updates.next()
+        let startup = try XCTUnwrap(timing?.attempts.first?.stages.first { $0.name == .workerStartup }?.interval)
+        XCTAssertEqual(startup.outcome, .failed)
+        let end = try XCTUnwrap(startup.end)
+        XCTAssertLessThan(end.elapsed, beforeSettlement.elapsed)
     }
 
     func testFirstPrelaunchFailureDoesNotBecomeVerifiedLaunch() async throws {
