@@ -622,6 +622,75 @@ final class ShaderRequestTests: XCTestCase {
         return root
     }
 
+    func testRequestTimingsFollowAcceptedTVActivationAndRepairAfterRefresh() async throws {
+        let (root, script) = try recoveryFixture()
+        let authoring = try requestAuthoringFixture(root.appendingPathComponent("authoring"))
+        try """
+        import json, sys, uuid
+        from pathlib import Path
+        def emit(event, **data): print(json.dumps(dict(event=event, **data)), flush=True)
+        job = Path(sys.argv[3])
+        repair = job / 'repair.json'
+        attempt = json.loads(repair.read_text())['attemptID'] if repair.exists() else 'initial'
+        seen = job / 'fixture-attempt'
+        replay = seen.exists() and seen.read_text() == attempt
+        seen.write_text(attempt)
+        emit('timing', timing={'kind':'attempt', 'attempt':attempt, 'replay':replay})
+        if not replay:
+            span = str(uuid.uuid4())
+            emit('timing', timing={'kind':'begin', 'id':span, 'stage':'candidateCompile', 'pass':1})
+            emit('timing', timing={'kind':'end', 'id':span, 'seconds':0.125, 'outcome':'completed'})
+        emit('preparePublication', requiredPreviewShaderIDs=['plasma'])
+        assert json.loads(sys.stdin.readline())['ok']
+        emit('result', result={'outputKind':'edited','shaderID':'plasma','changed':True,
+            'summary':'Updated plasma','approximations':[],'commitSHA':('a' if attempt=='initial' else 'b')*40})
+        """.write(to: script, atomically: true, encoding: .utf8)
+        let previews = ShaderPreviewGenerator(directory: root.appendingPathComponent("previews")) { _ in
+            try ShaderPNG.gradient(colors: [[0,0,0],[1,1,1]])
+        }
+        let catalog = DirectoryCatalog(directory: root.appendingPathComponent("catalog"), previewGenerator: previews)
+        let service = ShaderRequestService(catalog: catalog, directory: root, workerScript: script)
+        await service.suspend()
+        try await service.start(configuration: .init(repository: authoring.path, shaderTool: NativeShaderToolFixture.executable.path, enabled: true))
+        addTeardownBlock { await service.suspend() }
+        let request = ShaderRequest(prompt: "Adjust the palette", context: try context())
+        _ = try await service.control(operation: "requestSubmit", payload: .init(request: request), deviceID: "TV")
+        await service.resume()
+        try await waitFor { await service.allJobs().first?.stage == .awaitingActivation }
+        var first = await service.requestTimings(for: request.id).makeAsyncIterator()
+        let firstHistory = await first.next()
+        let initial = try XCTUnwrap(firstHistory?.attempts.first)
+        XCTAssertEqual(initial.publish.outcome, .completed)
+        XCTAssertEqual(initial.stages.first { $0.name == .candidateCompile }?.interval.elapsed, 0.125)
+        XCTAssertNil(initial.activation.outcome)
+
+        _ = try await service.control(operation: "requestDelivery",
+            payload: .init(requestID: request.id, answer: UUID().uuidString), deviceID: "TV")
+        try await waitFor { await service.allJobs().first?.stage == .awaitingActivation }
+        _ = try await service.control(operation: "requestActivated",
+            payload: .init(requestID: request.id, diagnostic: "First frame failed"), deviceID: "TV")
+        try await waitFor {
+            let job = await service.allJobs().first
+            return job?.stage == .awaitingActivation && job?.result?.commitSHA == String(repeating: "b", count: 40)
+        }
+        let result = await service.allJobs().first?.result
+        XCTAssertEqual(result?.commitSHA, String(repeating: "b", count: 40))
+        let hash = try XCTUnwrap(result?.deliveredSourceHash)
+        _ = try await service.control(operation: "requestActivated",
+            payload: .init(requestID: request.id, sourceHash: hash), deviceID: "TV")
+        _ = try await service.control(operation: "requestActivated",
+            payload: .init(requestID: request.id, sourceHash: hash), deviceID: "TV")
+
+        var last = await service.requestTimings(for: request.id).makeAsyncIterator()
+        let history = await last.next()
+        let attempts = try XCTUnwrap(history?.attempts)
+        XCTAssertEqual(attempts.count, 2)
+        XCTAssertEqual(attempts.first?.publish.elapsed, initial.publish.elapsed)
+        XCTAssertEqual(attempts.first?.stages.filter { $0.name == .deliveryRefresh }.count, 1)
+        XCTAssertEqual(attempts.map(\.activation.outcome), [.repairRequested, .activated])
+        XCTAssertTrue(attempts.allSatisfy { $0.publish.outcome == .completed && $0.activation.elapsed != nil })
+    }
+
     func testInterruptedPreparationDiscardsCandidateWithoutFailingRequest() async throws {
         let (root, script) = try recoveryFixture()
         var source = try String(contentsOf: script, encoding: .utf8)

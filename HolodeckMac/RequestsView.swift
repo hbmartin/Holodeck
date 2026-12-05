@@ -37,6 +37,8 @@ struct RequestsView: View {
                             if job.stage == .queued { Button("Cancel Queued Request") { model.cancel(job.id) } }
                             if job.stage.terminal { Button("Delete Record", role: .destructive) { model.delete(job.id) } }
                         }
+                        RequestTimingsView(service: model.service, job: job)
+                            .id(job.id)
                         TimelineView(.periodic(from: .now, by: 2)) { _ in
                             DisclosureGroup("Worker Log") {
                                 ScrollView { Text(model.logs(job.id)).font(.caption.monospaced()).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }

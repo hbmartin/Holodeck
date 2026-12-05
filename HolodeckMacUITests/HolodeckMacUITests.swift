@@ -52,8 +52,25 @@ final class HolodeckMacUITests: XCTestCase {
         let suite = "HolodeckMacUITests-" + UUID().uuidString
         let directory = requestDirectory(suite: suite)
         let id = UUID().uuidString
-        try FileManager.default.createDirectory(at: directory.appendingPathComponent(id), withIntermediateDirectories: true)
+        let jobDirectory = directory.appendingPathComponent(id)
+        try FileManager.default.createDirectory(at: jobDirectory, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let session = UUID().uuidString, run = UUID().uuidString, repair = UUID().uuidString.lowercased()
+        let wall = Date().timeIntervalSinceReferenceDate - 60
+        func timing(_ seconds: Double, _ change: [String: Any]) throws -> Data {
+            let record: [String: Any] = ["version": 1, "at": ["wall": wall + seconds, "session": session, "elapsed": seconds], "change": change]
+            return try JSONSerialization.data(withJSONObject: record)
+        }
+        let timingRecords = try [
+            timing(0, ["accepted": [:]]),
+            timing(1, ["dispatched": [:]]),
+            timing(1, ["bind": ["run": run, "attempt": "initial"]]),
+            timing(5, ["installed": ["run": run, "deliverable": true, "previouslyPublished": false]]),
+            timing(7, ["repair": ["_0": repair]])
+        ]
+        var evidence = Data()
+        for record in timingRecords { evidence.append(record); evidence.append(10) }
+        try evidence.write(to: jobDirectory.appendingPathComponent("timings.jsonl"))
         let request: [String: Any] = ["id": id, "purpose": "creative", "origin": "manual", "prompt": "UI request fixture", "context": [
             "shaderID": "plasma", "name": "Plasma", "category": "PROCEDURAL", "description": "Captured scene", "colors": [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]],
             "source": "", "sourceHash": String(repeating: "0", count: 64), "screenshot": "", "animationTime": 3.0, "drawableWidth": 1920, "drawableHeight": 1080]]
@@ -75,6 +92,15 @@ final class HolodeckMacUITests: XCTestCase {
         XCTAssertTrue(requests.waitForExistence(timeout: 10))
         let row = element("shader-request-" + id, in: app)
         XCTAssertTrue(row.waitForExistence(timeout: 10)); row.click()
+        XCTAssertTrue(app.staticTexts["Timings"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.disclosureTriangles["request-timing-attempt-1"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "value == %@", "Starts after publication")).firstMatch.exists)
+        let initial = app.disclosureTriangles["request-timing-attempt-0"]
+        XCTAssertTrue(initial.exists)
+        initial.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0.5))
+            .withOffset(CGVector(dx: 25, dy: 0)).click()
+        let activation = app.staticTexts.matching(NSPredicate(format: "value CONTAINS %@", "Repair requested")).firstMatch
+        XCTAssertTrue(activation.waitForExistence(timeout: 5))
         let cancel = app.buttons["Cancel Queued Request"].firstMatch
         XCTAssertTrue(cancel.waitForExistence(timeout: 10)); cancel.click()
         XCTAssertTrue(app.buttons["Delete Record"].firstMatch.waitForExistence(timeout: 10))
@@ -83,6 +109,7 @@ final class HolodeckMacUITests: XCTestCase {
         app.buttons["Delete Record"].firstMatch.click()
         XCTAssertTrue(app.staticTexts["Choose a request to inspect its progress, logs and visual evidence."].waitForExistence(timeout: 10))
         XCTAssertFalse(element("shader-request-" + id, in: app).exists)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: jobDirectory.appendingPathComponent("timings.jsonl").path))
     }
 
     func testCheckoutRecoveryPathsAndDetachKeepEvidence() throws {
