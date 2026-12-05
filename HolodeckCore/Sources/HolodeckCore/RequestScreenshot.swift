@@ -12,8 +12,13 @@ nonisolated enum RequestScreenshot {
         let scale = min(Double(canvasWidth) / Double(width), Double(canvasHeight) / Double(height))
         let fittedWidth = max(1, Int((Double(width) * scale).rounded()))
         let fittedHeight = max(1, Int((Double(height) * scale).rounded()))
-        return CGRect(x: (canvasWidth - fittedWidth) / 2, y: (canvasHeight - fittedHeight) / 2,
-                      width: fittedWidth, height: fittedHeight)
+        let horizontalPadding = canvasWidth - fittedWidth
+        let verticalPadding = canvasHeight - fittedHeight
+        // Fill the canvas when rounding would leave a single pixel of padding.
+        if horizontalPadding + verticalPadding == 1 {
+            return CGRect(x: 0, y: 0, width: canvasWidth, height: canvasHeight)
+        }
+        return CGRect(x: horizontalPadding / 2, y: verticalPadding / 2, width: fittedWidth, height: fittedHeight)
     }
 
     static func encode(pixels: Data, width: Int, height: Int, bytesPerRow: Int, contentRect: CGRect? = nil) throws -> Data {

@@ -118,12 +118,16 @@ public final class Renderer: NSObject, MTKViewDelegate, SceneRendering {
                                 commandBuffer: any MTLCommandBuffer) -> (any MTLTexture)? {
         if source.width * source.height <= RequestScreenshot.maximumReadbackPixels { return source }
         let device = source.device
+        guard MPSSupportsMTLDevice(device) else { return nil }
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: source.pixelFormat,
             width: Int(contentRect.width), height: Int(contentRect.height), mipmapped: false)
         descriptor.storageMode = .private
         descriptor.usage = [.shaderRead, .shaderWrite]
         guard let destination = device.makeTexture(descriptor: descriptor) else { return nil }
-        MPSImageBilinearScale(device: device).encode(commandBuffer: commandBuffer, sourceTexture: source, destinationTexture: destination)
+        let resize = MPSImageLanczosScale(device: device)
+        // Preserve the source color and opacity when the filter samples past an edge.
+        resize.edgeMode = .clamp
+        resize.encode(commandBuffer: commandBuffer, sourceTexture: source, destinationTexture: destination)
         return destination
     }
 
