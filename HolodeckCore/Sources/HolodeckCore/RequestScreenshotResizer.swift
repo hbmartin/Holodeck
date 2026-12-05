@@ -4,7 +4,9 @@ import Metal
 nonisolated enum RequestScreenshotResizer {
     static let unavailable = ShaderRequestError.unavailable("This graphics device couldn’t resize the scene capture.")
     static let allocationFailed = ShaderRequestError.unavailable("Unable to allocate frame capture.")
-    private static let pixelFormat: MTLPixelFormat = .bgra8Unorm_srgb
+    static let preparationTimedOut = ShaderRequestError.unavailable("Scene capture resize setup timed out. Try again.")
+    static let frameCaptureFailed = ShaderRequestError.unavailable("Frame capture failed.")
+    static let pixelFormat: MTLPixelFormat = .bgra8Unorm_srgb
 
     static func makePipeline(device: any MTLDevice) async throws -> any MTLRenderPipelineState {
         let library = try await device.makeLibrary(source: shaderSource, options: nil)
@@ -19,7 +21,10 @@ nonisolated enum RequestScreenshotResizer {
     }
 
     static func encode(_ source: any MTLTexture, contentRect: CGRect, pipeline: any MTLRenderPipelineState,
-                       commandBuffer: any MTLCommandBuffer) throws -> any MTLTexture {
+                       commandBuffer: any MTLCommandBuffer,
+                       makeEncoder: (any MTLCommandBuffer, MTLRenderPassDescriptor) -> (any MTLRenderCommandEncoder)? = {
+                           $0.makeRenderCommandEncoder(descriptor: $1)
+                       }) throws -> any MTLTexture {
         let width = Int(contentRect.width), height = Int(contentRect.height)
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: pixelFormat,
             width: width, height: height, mipmapped: false)
@@ -31,7 +36,7 @@ nonisolated enum RequestScreenshotResizer {
         pass.colorAttachments[0].texture = destination
         pass.colorAttachments[0].loadAction = .dontCare
         pass.colorAttachments[0].storeAction = .store
-        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { throw unavailable }
+        guard let encoder = makeEncoder(commandBuffer, pass) else { throw frameCaptureFailed }
         encoder.setRenderPipelineState(pipeline)
         encoder.setFragmentTexture(source, index: 0)
         var destinationSize = SIMD2(Float(width), Float(height))
