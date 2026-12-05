@@ -278,6 +278,10 @@ final class MacRequestsModel {
         try await service.answerLocalClarification(id: job.id, sequence: job.sequence, answer: text)
     }
 
+    func cancelClarification(_ job: ShaderRequestStatus) async throws {
+        try await service.cancelLocalClarification(id: job.id, sequence: job.sequence)
+    }
+
     func cancel(_ id: UUID) { Task { do { try await service.cancelQueued(id) } catch { self.error = error.localizedDescription } } }
     func delete(_ id: UUID) { Task { do { try await service.deleteFinished(id) } catch { self.error = error.localizedDescription } } }
     func openArtifacts(_ id: UUID) { NSWorkspace.shared.open(directory.appendingPathComponent(id.uuidString)) }

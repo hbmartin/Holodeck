@@ -10,13 +10,13 @@ struct RequestComposerView: View {
     @State private var prompt = ""
     @State private var requestID = UUID()
     @State private var reference: ShaderRequestContext?
-    @State private var captureAttempt: UUID?
+    @State private var captureTask: Task<Void, Never>?
     @State private var submitting = false
     @State private var captureError: String?
     @State private var submitError: String?
 
     private var canSubmit: Bool {
-        requests.configuration.enabled && !requests.hasUnfinishedLocalJob && !submitting && captureAttempt == nil &&
+        requests.configuration.enabled && !requests.hasUnfinishedLocalJob && !submitting && captureTask == nil &&
             !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && prompt.utf8.count <= 16_384
     }
 
@@ -43,14 +43,14 @@ struct RequestComposerView: View {
                     Button("Remove Reference") { self.reference = nil }
                 } else {
                     Button(captureError == nil ? "Use Current Scene as Reference" : "Retry Scene Capture") {
-                        captureAttempt = UUID()
+                        captureTask = Task { await captureReference() }
                     }
-                    .disabled(captureAttempt != nil || viewer.session.activeShader == nil || viewer.renderer == nil)
+                    .disabled(captureTask != nil || viewer.session.activeShader == nil || viewer.renderer == nil)
                     .accessibilityIdentifier("capture-shader-reference")
                 }
-                if captureAttempt != nil {
+                if let captureTask {
                     ProgressView().controlSize(.small)
-                    Button("Cancel Capture") { captureAttempt = nil }
+                    Button("Cancel Capture") { captureTask.cancel() }
                 }
             }
             .disabled(submitting)
@@ -86,26 +86,22 @@ struct RequestComposerView: View {
         .frame(width: 480)
         .interactiveDismissDisabled(submitting)
         .onAppear { promptFocused = true }
-        .task(id: captureAttempt) { [captureAttempt] in
-            guard let attempt = captureAttempt else { return }
-            await captureReference(attempt)
-        }
+        .onDisappear { captureTask?.cancel() }
     }
 
-    private func captureReference(_ attempt: UUID) async {
+    private func captureReference() async {
         captureError = nil
-        defer { if captureAttempt == attempt { captureAttempt = nil } }
+        defer { captureTask = nil }
         do {
             guard let renderer = viewer.renderer else {
                 throw ShaderRequestError.unavailable("The shader viewer is unavailable.")
             }
             let captured = try await renderer.captureSnapshot()
             try Task.checkCancellation()
-            guard captureAttempt == attempt else { return }
             try captured.validate()
             reference = captured
         } catch {
-            if captureAttempt == attempt, !Task.isCancelled { captureError = error.localizedDescription }
+            if !Task.isCancelled { captureError = error.localizedDescription }
         }
     }
 

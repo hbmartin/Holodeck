@@ -454,6 +454,17 @@ if check:
         with self.assertRaisesRegex(worker_module.CandidateError, 'must create a new shader'):
             worker.scope({'shaderID': 'alpha', 'outputKind': 'edited', 'changed': True})
 
+    def test_mac_restore_conflict_prompt_preserves_create_intent(self):
+        self.request['intent'] = 'createNew'
+        worker = worker_module.Worker(self.config, self.job)
+        worker.request = self.request
+        worker.save(base=self.base_sha)
+
+        prompt = worker.prompt("", conflicts={"shaders/alpha/body.metal": {"retainedShaderID": "alpha"}},
+                               clarifications=[])
+        self.assertIn("Discard unrelated additions and continue creating the requested new shader", prompt)
+        self.assertNotIn("edit the requested shader", prompt)
+
     def test_new_shader_invalid_palette_repairs_after_pristine_baseline(self):
         colors = [[1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 1]]
         self.new_shader_color_fixture(colors)

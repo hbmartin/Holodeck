@@ -762,6 +762,56 @@ final class ShaderRequestTests: XCTestCase {
         try await waitFor { await restarted.canDisableRequests() }
     }
 
+    func testMacClarificationCanBeCancelledWithItsDraftAndRejectsOversizeAnswer() async throws {
+        let f = try await publicationRecoveryFixture()
+        let owner = f.service.retainOwner()
+        addTeardownBlock { owner.release(); await f.service.suspend() }
+        try """
+        import json, sys
+        from pathlib import Path
+        job = Path(sys.argv[3])
+        if sys.argv[1] == 'run':
+            assert not (job / 'answer.json').exists()
+            draft = job / 'candidate-draft'
+            assert not draft.exists(), 'The cancelled draft was dispatched again'
+            draft.write_text('parked draft')
+            print(json.dumps(dict(event='clarification', question='Which color?')), flush=True)
+        else:
+            raise AssertionError('Unexpected worker mode: ' + sys.argv[1])
+        """.write(to: f.script, atomically: true, encoding: .utf8)
+
+        let id = UUID()
+        try await f.service.submitLocalCreation(id: id, prompt: "Create a blue shader", reference: nil)
+        await f.service.activateScheduling()
+        await f.service.resume()
+        try await waitFor { await f.service.allJobs().first?.stage == .awaitingClarification }
+        let jobs = await f.service.allJobs()
+        let sequence = try XCTUnwrap(jobs.first?.sequence)
+        let answer = String(repeating: "é", count: ShaderClarification.answerByteLimit / 2 + 1)
+        do {
+            try await f.service.answerLocalClarification(id: id, sequence: sequence, answer: answer)
+            XCTFail("Accepted an answer over the byte limit")
+        } catch ShaderRequestError.unavailable(let message) {
+            XCTAssertEqual(message, ShaderClarification.answerLengthMessage)
+        }
+        try await f.service.cancelLocalClarification(id: id, sequence: sequence)
+        do {
+            try await f.service.answerLocalClarification(id: id, sequence: sequence, answer: "Blue")
+            XCTFail("Accepted an answer after cancellation")
+        } catch ShaderRequestError.invalidRequest {}
+
+        let cancelled = await f.service.allJobs().first
+        XCTAssertEqual(cancelled?.stage, .cancelled)
+        XCTAssertNil(cancelled?.clarification)
+        let journal = f.root.appendingPathComponent(id.uuidString)
+        XCTAssertEqual(try String(contentsOf: journal.appendingPathComponent("candidate-draft"), encoding: .utf8), "parked draft")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: journal.appendingPathComponent("answer.json").path))
+        try await waitFor { await f.service.canDisableRequests() }
+
+        await f.service.suspend()
+        try await f.service.submitLocalCreation(id: UUID(), prompt: "Create another shader", reference: nil)
+    }
+
     func testInterruptedPreparationDiscardsCandidateWithoutFailingRequest() async throws {
         let (root, script) = try recoveryFixture()
         var source = try String(contentsOf: script, encoding: .utf8)

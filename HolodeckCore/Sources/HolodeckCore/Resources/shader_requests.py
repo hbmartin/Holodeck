@@ -1616,11 +1616,15 @@ class Worker:
             action = """Reconcile the saved Holodeck candidate with the current checkout. Inspect every restoreConflicts entry.
 The checkout contains upstream files. The evidence JSON contains candidate additions as base64 in files[path].candidate and the saved tracked diff as base64 in patch.
 Use files[path].candidateMode when present to reproduce the candidate's Git executable bit.
-If a conflict lists retainedShaderID, preserve the upstream shader. If it was the proposed new output, recreate it under one fresh ID. If it was an unrelated addition, discard that addition and edit the requested shader.
+If a conflict lists retainedShaderID, preserve the upstream shader. If it was the proposed new output, recreate it under one fresh ID.
 If this request already published the existing activation output, retain its ID and reconcile the repair with upstream edits to that shader.
 Reconcile index and attribution records with upstream.
 Resolve every listed conflict and include its path in resolvedRestoreConflicts when returning a completed candidate.
 """
+            if creation_only:
+                action += "Discard unrelated additions and continue creating the requested new shader.\n"
+            else:
+                action += "If the conflicting shader was an unrelated addition, discard it and edit the requested shader.\n"
         elif verification_repair or self.checkpoint.get("scopeRecovery"):
             action = """Repair the existing Holodeck shader candidate. Start with the failed check in verificationRepair and make the smallest edit that addresses it while preserving the request's intent.
 Inspect the restored files for context, including any newly created shader files listed in changedPaths. The diagnostic and diff are evidence about the failure.

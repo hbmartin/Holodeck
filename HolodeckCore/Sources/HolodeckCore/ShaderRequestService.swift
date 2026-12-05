@@ -327,7 +327,6 @@ public actor ShaderRequestService {
         static let roundsLimit = 8
         static let textLimit = 48 * 1024
         static let questionLimit = 4 * 1024
-        static let answerLimit = 16 * 1024
         static let optionsLimit = 8
         static let fileLimit = 512 * 1024
         static let limitMessage = "The clarification limit was reached. Submit a narrower shader request."
@@ -346,7 +345,7 @@ public actor ShaderRequestService {
             var questionBytes: Int { (question?.utf8.count ?? 0) + options.reduce(0) { $0 + $1.utf8.count } }
             var fitsBudget: Bool {
                 options.count <= ClarificationHistory.optionsLimit && questionBytes <= ClarificationHistory.questionLimit &&
-                    answer.utf8.count <= ClarificationHistory.answerLimit
+                    answer.utf8.count <= ShaderClarification.answerByteLimit
             }
         }
 
@@ -3885,6 +3884,30 @@ public actor ShaderRequestService {
         }
         kick()
     }
+    public func cancelLocalClarification(id: UUID, sequence: UInt64) async throws {
+        try await load()
+        if activeID == id, records[id]?.status.stage == .awaitingClarification { await workerTask?.value }
+        try await commitProposal("cancel Mac clarification") { service in
+            guard var record = service.records[id], record.status.isLocal, record.deletionPending != true else {
+                throw ShaderRequestError.notFound
+            }
+            guard record.status.stage == .awaitingClarification, record.status.sequence == sequence else {
+                throw ShaderRequestError.unavailable("This request is no longer waiting for that answer.")
+            }
+            let journal = service.folder(id)
+            guard service.activeID != id, record.cleanupPending != true, record.detached != true,
+                  service.recovery.entries[RequestPaths.canonical(journal)] == nil, !Self.hasProcessEvidence(journal) else {
+                throw ShaderRequestError.unavailable("Finish checkout recovery before cancelling this request.")
+            }
+            // The worker parks the draft and releases checkout ownership before asking.
+            // Leave the checkpoint and logs in this request's evidence directory.
+            record.status.clarification = nil
+            Self.setStatus(&record, stage: .cancelled, message: "Cancelled on the Mac")
+            return StorageProposal(records: [id: record])
+        }
+        kick()
+    }
+
     public func deleteFinished(_ id: UUID) async throws {
         try await commitProposal("delete record") { service in
             guard !service.recovery.entries.values.contains(where: { $0.configurationRepair?.requestIDs.contains(id) == true }) else { throw ShaderRequestError.unavailable("Finish the pending configuration repair before deleting this record.") }
@@ -4054,8 +4077,11 @@ public actor ShaderRequestService {
     private static func clarificationAnswer(_ payload: ShaderRequestControl, for record: Record,
                                             legacySequence: UInt64? = nil) throws -> String? {
         guard let answer = payload.answer,
-              !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              answer.utf8.count <= ClarificationHistory.answerLimit else { throw ShaderRequestError.invalidRequest }
+              !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw ShaderRequestError.invalidRequest }
+        guard answer.utf8.count <= ShaderClarification.answerByteLimit else {
+            if record.status.isLocal { throw ShaderRequestError.unavailable(ShaderClarification.answerLengthMessage) }
+            throw ShaderRequestError.invalidRequest
+        }
         if payload.clarificationSequence == nil, record.status.stage == .failed, record.status.message == legacyClarificationMessage {
             throw ShaderRequestError.unavailable(legacyClarificationMessage)
         }
