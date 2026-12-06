@@ -324,6 +324,54 @@ final class RequestScreenshotTests: XCTestCase {
         XCTAssertEqual(factory.attempts, 2)
     }
 
+    func testInheritedCompileFailureLetsRetryStartItsOwnCompile() async throws {
+        let device = try metalDevice()
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let source = try renderedFixture(queue: queue, width: 2560, height: 800, stripePeriod: 2, whitePixels: 1)
+        let pipeline = try await RequestScreenshotResizer.makePipeline(device: device)
+
+        for freshAttemptSucceeds in [true, false] {
+            let clock = SnapshotTestClock()
+            let factory = ControlledResizePipeline()
+            defer { factory.close() }
+            let renderer = try await activeRenderer(device: device, makePipeline: factory.make, clock: clock)
+            try await waitUntil { factory.attempts == 1 }
+            try factory.resolve(1, with: .failure(InjectedResizeFailure()))
+            try await waitForPreparation(1, factory: factory, clock: clock)
+
+            await assertCaptureFailure("Scene capture timed out while waiting for resize setup. Try again.") {
+                try await self.capture(renderer, source: nil, queue: queue) {
+                    try await self.waitUntil { clock.sleepers == 1 }
+                    await clock.clock.advance(by: .milliseconds(200))
+                    try self.submitFrame(source, to: renderer, queue: queue)
+                    try await self.waitUntil { factory.attempts == 2 }
+                    await clock.clock.advance(by: .milliseconds(9800))
+                }
+            }
+
+            do {
+                let retry = try await capture(renderer, source: source, queue: queue) {
+                    try self.submitFrame(source, to: renderer, queue: queue)
+                    try await self.waitUntil { clock.sleepers == 1 }
+                    await clock.clock.advance(by: .milliseconds(200))
+                    XCTAssertEqual(factory.attempts, 2)
+                    try factory.resolve(2, with: .failure(InjectedResizeFailure()))
+                    try await self.waitForPreparation(2, factory: factory, clock: clock)
+                    try self.submitFrame(source, to: renderer, queue: queue)
+                    try await self.waitUntil { factory.attempts == 3 }
+                    await clock.clock.advance(by: .seconds(9))
+                    try factory.resolve(3, with: freshAttemptSucceeds ? .success(pipeline) : .failure(InjectedResizeFailure()))
+                }
+                try retry.validate()
+                XCTAssertTrue(freshAttemptSucceeds)
+            } catch {
+                XCTAssertFalse(freshAttemptSucceeds)
+                XCTAssertEqual(error.localizedDescription, "Couldn’t prepare resizing for this scene capture.")
+            }
+            XCTAssertEqual(factory.attempts, 3)
+        }
+    }
+
     func testCancellingCaptureLeavesWarmupForNextCapture() async throws {
         let device = try metalDevice()
         let queue = try XCTUnwrap(device.makeCommandQueue())
@@ -368,7 +416,7 @@ final class RequestScreenshotTests: XCTestCase {
             try await waitUntil { factory.attempts == 1 }
             await clock.clock.advance(by: .milliseconds(100))
 
-            await assertCaptureFailure("Scene capture resize setup timed out. Try again.") {
+            await assertCaptureFailure("Scene capture timed out while waiting for resize setup. Try again.") {
                 try await self.capture(renderer, source: nil, queue: queue) {
                     try self.submitFrame(source, to: renderer, queue: queue)
                     try await self.waitUntil { clock.sleepers == 1 }
@@ -383,38 +431,71 @@ final class RequestScreenshotTests: XCTestCase {
         }
     }
 
-    func testRepeatedCaptureTimeoutsLimitOverlappingCompiles() async throws {
+    func testStalledPairAllowsOneRecoveryCompile() async throws {
         let device = try metalDevice()
         let queue = try XCTUnwrap(device.makeCommandQueue())
-        let clock = SnapshotTestClock()
-        let factory = ControlledResizePipeline()
-        defer { factory.close() }
-        let renderer = try await activeRenderer(device: device, makePipeline: factory.make, clock: clock)
-        try await waitUntil { factory.attempts == 1 }
         let source = try renderedFixture(queue: queue, width: 2560, height: 800, stripePeriod: 2, whitePixels: 1)
-        await clock.clock.advance(by: .seconds(10))
+        let pipeline = try await RequestScreenshotResizer.makePipeline(device: device)
+        let resizeTimeout = "Scene capture timed out while waiting for resize setup. Try again."
+        let recoveryExhausted = "Scene capture resize setup is stalled. Quit and reopen Holodeck."
 
-        for _ in 1...3 {
-            await assertCaptureFailure("Scene capture resize setup timed out. Try again.") {
+        for recoveryFails in [true, false] {
+            let clock = SnapshotTestClock()
+            let factory = ControlledResizePipeline()
+            defer { factory.close() }
+            let renderer = try await activeRenderer(device: device, makePipeline: factory.make, clock: clock)
+            try await waitUntil { factory.attempts == 1 }
+            await clock.clock.advance(by: .seconds(10))
+
+            await assertCaptureFailure(resizeTimeout) {
                 try await self.capture(renderer, source: nil, queue: queue) {
+                    try await self.waitUntil { clock.sleepers == 1 }
+                    // The replacement starts on the first drawable and is younger than the capture at timeout.
+                    await clock.clock.advance(by: .milliseconds(16))
                     try self.submitFrame(source, to: renderer, queue: queue)
-                    try await self.waitUntil { clock.sleepers == 1 && factory.attempts >= 2 }
-                    await clock.clock.advance(by: .seconds(10))
+                    try await self.waitUntil { factory.attempts == 2 }
+                    await clock.clock.advance(by: .milliseconds(9984))
                 }
             }
-            XCTAssertEqual(factory.attempts, 2)
-        }
 
-        try factory.resolve(2, with: .failure(InjectedResizeFailure()))
-        try await waitForPreparation(2, factory: factory, clock: clock)
-        let pipeline = try await RequestScreenshotResizer.makePipeline(device: device)
-        let retry = try await capture(renderer, source: source, queue: queue) {
-            try self.submitFrame(source, to: renderer, queue: queue)
-            try await self.waitUntil { factory.attempts == 3 }
-            try factory.resolve(3, with: .success(pipeline))
+            await clock.clock.advance(by: .seconds(20))
+            await assertCaptureFailure(recoveryFails ? recoveryExhausted : resizeTimeout) {
+                try await self.capture(renderer, source: nil, queue: queue) {
+                    try await self.waitUntil { clock.sleepers == 1 }
+                    try self.submitFrame(source, to: renderer, queue: queue)
+                    await clock.clock.advance()
+                    XCTAssertEqual(factory.attempts, 2, "The younger attempt is still under 30 seconds old")
+                    await clock.clock.advance(by: .milliseconds(16))
+                    try self.submitFrame(source, to: renderer, queue: queue)
+                    try await self.waitUntil { factory.attempts == 3 }
+                    if recoveryFails {
+                        try factory.resolve(3, with: .failure(InjectedResizeFailure()))
+                        try await self.waitForPreparation(3, factory: factory, clock: clock)
+                    }
+                    await clock.clock.advance(by: .milliseconds(9984))
+                }
+            }
+
+            // Further captures cannot launch a fourth compile, even after the failed recovery job returns.
+            for _ in 0..<2 {
+                await assertCaptureFailure(recoveryExhausted) {
+                    try await self.capture(renderer, source: nil, queue: queue) {
+                        try await self.waitUntil { clock.sleepers == 1 }
+                        try self.submitFrame(source, to: renderer, queue: queue)
+                        await clock.clock.advance(by: .seconds(10))
+                    }
+                }
+                XCTAssertEqual(factory.attempts, 3)
+            }
+
+            let recovered = try await capture(renderer, source: source, queue: queue) {
+                try self.submitFrame(source, to: renderer, queue: queue)
+                try factory.resolve(1, with: .success(pipeline))
+            }
+            try recovered.validate()
+            XCTAssertFalse(factory.cancelled.contains(1))
+            XCTAssertEqual(factory.attempts, 3)
         }
-        try retry.validate()
-        XCTAssertEqual(factory.attempts, 3)
     }
 
     func testCaptureResumesAfterPauseAroundPrewarmExpiry() async throws {
@@ -448,7 +529,7 @@ final class RequestScreenshotTests: XCTestCase {
         }
     }
 
-    func testPausedCaptureDeadlineAsksViewerToResume() async throws {
+    func testPausedCaptureDeadlineDistinguishesReadyAndStalledResize() async throws {
         let device = try metalDevice()
         let queue = try XCTUnwrap(device.makeCommandQueue())
         let source = try renderedFixture(queue: queue, width: 2560, height: 800, stripePeriod: 2, whitePixels: 1)
@@ -462,7 +543,9 @@ final class RequestScreenshotTests: XCTestCase {
             try await waitUntil { factory.attempts == 1 }
             await clock.clock.advance(by: .seconds(1))
 
-            await assertCaptureFailure("Resume the viewer and try capturing again.") {
+            let timeout = setupSucceeds ? "Resume the viewer and try capturing again."
+                : "Scene capture timed out while waiting for resize setup. Try again."
+            await assertCaptureFailure(timeout) {
                 try await self.capture(renderer, source: nil, queue: queue) {
                     try self.submitFrame(source, to: renderer, queue: queue)
                     try await self.waitUntil { clock.sleepers == 1 }
@@ -535,6 +618,36 @@ final class RequestScreenshotTests: XCTestCase {
                                "Pause before the failure: \(pauseFirst)")
             }
         }
+    }
+
+    func testSubmittedReadbackStillHasTenSecondDeadline() async throws {
+        let device = try metalDevice()
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let clock = SnapshotTestClock()
+        let renderer = try await activeRenderer(device: device, clock: clock)
+        let source = try renderedFixture(queue: queue, width: 640, height: 360, stripePeriod: 2, whitePixels: 1)
+        let readbackAllowed = try XCTUnwrap(device.makeSharedEvent())
+        let command = try XCTUnwrap(queue.makeCommandBuffer())
+        defer { readbackAllowed.signaledValue = 1 }
+
+        await assertCaptureFailure("Couldn’t capture the playing shader. Try again.") {
+            try await self.capture(renderer, source: nil, queue: queue) {
+                try await self.waitUntil { clock.sleepers == 1 }
+                await clock.clock.advance(by: .milliseconds(9900))
+                command.encodeWaitForEvent(readbackAllowed, value: 1)
+                renderer.encodeSnapshot(from: source, animationTime: 3, commandBuffer: command)
+                command.commit()
+                await clock.clock.advance(by: .milliseconds(100))
+            }
+        }
+        XCTAssertNotEqual(command.status, .completed)
+
+        let retry = try await capture(renderer, source: source, queue: queue) {
+            readbackAllowed.signaledValue = 1
+            try await self.waitUntil { command.status == .completed }
+        }
+        try retry.validate()
+        XCTAssertEqual(retry.animationTime, 1)
     }
 
     func testCaptureRejectsUnsupportedPixelFormatAtBothSizes() async throws {
