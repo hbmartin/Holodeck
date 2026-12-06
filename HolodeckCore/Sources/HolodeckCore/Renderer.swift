@@ -54,30 +54,36 @@ public final class Renderer: NSObject, MTKViewDelegate, SceneRendering {
     private struct SnapshotRequest {
         enum Resize {
             case unchecked
-            case waiting(UUID)
-            case expired
+            case waiting
             case failed
-
-            var error: ShaderRequestError? {
-                switch self {
-                case .expired: RequestScreenshotResizer.preparationTimedOut
-                case .failed: RequestScreenshotResizer.preparationFailed
-                case .unchecked, .waiting: nil
-                }
-            }
         }
 
         let id: UUID
         let shader: ShaderDefinition
         let continuation: CheckedContinuation<ShaderRequestContext, Error>
+        let deadline: Duration
         var resize: Resize = .unchecked
     }
 
-    private struct SnapshotResizePreparation {
-        let id: UUID
-        let compilation: Task<Void, Never>
-        let deadline: Task<Void, Never>
+    private struct SnapshotClock {
+        let now: @Sendable () -> Duration
+        let sleepUntil: @Sendable (Duration) async throws -> Void
+
+        init<C: Clock>(_ clock: C) where C.Duration == Duration {
+            let origin = clock.now
+            now = { origin.duration(to: clock.now) }
+            sleepUntil = { try await clock.sleep(until: origin.advanced(by: $0), tolerance: nil) }
+        }
     }
+
+    private struct SnapshotResizePreparation {
+        let startedAt: Duration
+        let compilation: Task<Void, Never>
+    }
+
+    private static let snapshotTimeout = Duration.seconds(10)
+    private static let snapshotResizeStallAge = Duration.seconds(10)
+
     public let device: any MTLDevice
     private let commandQueue: any MTLCommandQueue
     private let compiler: any ShaderCompiling
@@ -104,16 +110,18 @@ public final class Renderer: NSObject, MTKViewDelegate, SceneRendering {
     private var completedGPU: Double?
     #endif
     private let makeSnapshotResizePipeline: SnapshotResizePipelineFactory
-    private let snapshotClock: any Clock<Duration>
+    private let snapshotClock: SnapshotClock
     private var snapshotResizePipeline: (any MTLRenderPipelineState)?
-    private var snapshotResizePreparation: SnapshotResizePreparation?
+    private var snapshotResizePreparations: [UUID: SnapshotResizePreparation] = [:]
+    private var lastSnapshotResizeStart: Duration?
     private var snapshotEncodingID: UUID?
     private var snapshotRequest: SnapshotRequest?
     private var snapshotDeadline: Task<Void, Never>?
 
     isolated deinit {
-        snapshotResizePreparation?.compilation.cancel()
-        snapshotResizePreparation?.deadline.cancel()
+        for preparation in snapshotResizePreparations.values {
+            preparation.compilation.cancel()
+        }
         #if os(tvOS)
         displayLink?.invalidate()
         #endif
@@ -130,9 +138,10 @@ public final class Renderer: NSObject, MTKViewDelegate, SceneRendering {
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
-                snapshotRequest = SnapshotRequest(id: id, shader: shader, continuation: continuation)
+                let deadline = snapshotClock.now() + Self.snapshotTimeout
+                snapshotRequest = SnapshotRequest(id: id, shader: shader, continuation: continuation, deadline: deadline)
                 snapshotDeadline = Task { [weak self, snapshotClock] in
-                    do { try await snapshotClock.sleep(for: .seconds(10)) }
+                    do { try await snapshotClock.sleepUntil(deadline) }
                     catch { return }
                     self?.timeOutSnapshot(id)
                 }
@@ -155,73 +164,71 @@ public final class Renderer: NSObject, MTKViewDelegate, SceneRendering {
 
     private func timeOutSnapshot(_ id: UUID) {
         guard let request = snapshotRequest, request.id == id else { return }
+        let now = snapshotClock.now()
         let error: ShaderRequestError
-        if case .waiting(let preparationID) = request.resize {
-            retireSnapshotResizePreparation(preparationID)
+        if request.resize == .failed {
+            error = RequestScreenshotResizer.preparationFailed
+        } else if !isActive, snapshotEncodingID != id {
+            error = .unavailable("Resume the viewer and try capturing again.")
+        } else if request.resize == .waiting, !snapshotResizePreparations.isEmpty,
+                  snapshotResizePreparations.values.allSatisfy({ now - $0.startedAt >= Self.snapshotResizeStallAge }) {
             error = RequestScreenshotResizer.preparationTimedOut
         } else {
-            error = request.resize.error ?? .unavailable("Couldn’t capture the playing shader. Try again.")
+            error = .unavailable("Couldn’t capture the playing shader. Try again.")
         }
         finishSnapshot(id, .failure(error))
     }
 
-    private func prepareSnapshotResize() -> UUID {
-        if let preparation = snapshotResizePreparation { return preparation.id }
+    private func prepareSnapshotResize(at now: Duration, captureDeadline: Duration) {
+        if !snapshotResizePreparations.isEmpty {
+            // Keep slow attempts available for reuse. A failed replacement still counts toward the launch interval.
+            guard snapshotResizePreparations.count < 2, let lastSnapshotResizeStart,
+                  now - lastSnapshotResizeStart >= Self.snapshotResizeStallAge,
+                  captureDeadline - now >= .seconds(1) else { return }
+        }
+        startSnapshotResizePreparation(at: now)
+    }
+
+    private func startSnapshotResizePreparation(at now: Duration) {
         let id = UUID()
         let compilation = Task { [weak self, device, makeSnapshotResizePipeline] in
-            do {
-                let pipeline = try await makeSnapshotResizePipeline(device)
-                self?.cacheSnapshotResizePipeline(pipeline)
-            } catch {
-                self?.endSnapshotResizePreparation(id, with: .failed)
-            }
+            let pipeline = try? await makeSnapshotResizePipeline(device)
+            self?.completeSnapshotResizePreparation(id, pipeline: pipeline)
         }
-        // The deadline frees the slot even if Metal continues running after cancellation.
-        let deadline = Task { [weak self, snapshotClock] in
-            do { try await snapshotClock.sleep(for: .seconds(10)) }
-            catch { return }
-            self?.endSnapshotResizePreparation(id, with: .expired)
-        }
-        snapshotResizePreparation = SnapshotResizePreparation(id: id, compilation: compilation, deadline: deadline)
-        return id
+        snapshotResizePreparations[id] = SnapshotResizePreparation(startedAt: now, compilation: compilation)
+        lastSnapshotResizeStart = now
     }
 
-    private func cacheSnapshotResizePipeline(_ pipeline: any MTLRenderPipelineState) {
-        // Late successes still work with this renderer's device and fixed resize shader.
+    private func completeSnapshotResizePreparation(_ id: UUID, pipeline: (any MTLRenderPipelineState)?) {
+        snapshotResizePreparations.removeValue(forKey: id)
         guard snapshotResizePipeline == nil else { return }
-        snapshotResizePipeline = pipeline
-        snapshotRequest?.resize = .unchecked
-        if let preparation = snapshotResizePreparation {
-            retireSnapshotResizePreparation(preparation.id)
+
+        if let pipeline {
+            snapshotResizePipeline = pipeline
+            snapshotRequest?.resize = .unchecked
+            for preparation in snapshotResizePreparations.values {
+                preparation.compilation.cancel()
+            }
+        } else if snapshotResizePreparations.isEmpty, snapshotRequest?.resize == .waiting {
+            // A smaller next drawable can still be captured without the resize pipeline.
+            snapshotRequest?.resize = .failed
+            finishFailedSnapshotIfInactive()
         }
-    }
-
-    @discardableResult
-    private func retireSnapshotResizePreparation(_ id: UUID) -> Bool {
-        guard let preparation = snapshotResizePreparation, preparation.id == id else { return false }
-        snapshotResizePreparation = nil
-        preparation.deadline.cancel()
-        preparation.compilation.cancel()
-        return true
-    }
-
-    private func endSnapshotResizePreparation(_ id: UUID, with resize: SnapshotRequest.Resize) {
-        guard retireSnapshotResizePreparation(id),
-              case .waiting(let preparationID) = snapshotRequest?.resize, preparationID == id else { return }
-
-        // The next drawable may fit directly or let an expired attempt be retried.
-        snapshotRequest?.resize = resize
-        finishFailedSnapshotIfInactive()
     }
 
     private func finishFailedSnapshotIfInactive() {
         guard !isActive, let request = snapshotRequest, snapshotEncodingID != request.id,
-              let error = request.resize.error else { return }
-        finishSnapshot(request.id, .failure(error))
+              request.resize == .failed else { return }
+        finishSnapshot(request.id, .failure(RequestScreenshotResizer.preparationFailed))
     }
 
     func encodeSnapshot(from source: any MTLTexture, animationTime: Float, commandBuffer: any MTLCommandBuffer) {
         guard let request = snapshotRequest, snapshotEncodingID != request.id else { return }
+        let now = snapshotClock.now()
+        guard now < request.deadline else {
+            timeOutSnapshot(request.id)
+            return
+        }
         guard request.shader.id == activeShader?.id, request.shader.sourceHash == activeShader?.sourceHash else {
             finishSnapshot(request.id, .failure(ShaderRequestError.unavailable("The scene changed while capturing it. Try again.")))
             return
@@ -238,9 +245,9 @@ public final class Renderer: NSObject, MTKViewDelegate, SceneRendering {
             let texture: any MTLTexture
             if drawableWidth > Int(contentRect.width) || drawableHeight > Int(contentRect.height) {
                 guard let snapshotResizePipeline else {
-                    if case .failed = request.resize { throw RequestScreenshotResizer.preparationFailed }
-                    let preparationID = prepareSnapshotResize()
-                    snapshotRequest?.resize = .waiting(preparationID)
+                    if request.resize == .failed { throw RequestScreenshotResizer.preparationFailed }
+                    prepareSnapshotResize(at: now, captureDeadline: request.deadline)
+                    snapshotRequest?.resize = .waiting
                     return
                 }
                 texture = try RequestScreenshotResizer.encode(source, contentRect: contentRect,
@@ -299,11 +306,11 @@ public final class Renderer: NSObject, MTKViewDelegate, SceneRendering {
         compiler = compilerFactory(device, RequestScreenshotResizer.pixelFormat)
         now = monotonicTime
         self.makeSnapshotResizePipeline = makeSnapshotResizePipeline
-        self.snapshotClock = snapshotClock
+        self.snapshotClock = SnapshotClock(snapshotClock)
         view = metalKitView
         super.init()
         bind(to: metalKitView)
-        _ = prepareSnapshotResize()
+        startSnapshotResizePreparation(at: self.snapshotClock.now())
     }
 
     /// False means a newer selection superseded this result, including its errors.

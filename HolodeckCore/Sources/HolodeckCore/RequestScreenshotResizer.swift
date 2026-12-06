@@ -2,7 +2,7 @@ import CoreGraphics
 import Metal
 
 nonisolated enum RequestScreenshotResizer {
-    static let preparationFailed = ShaderRequestError.unavailable("Couldn’t prepare the scene capture. Try again.")
+    static let preparationFailed = ShaderRequestError.unavailable("Couldn’t prepare resizing for this scene capture.")
     static let allocationFailed = ShaderRequestError.unavailable("Unable to allocate frame capture.")
     static let preparationTimedOut = ShaderRequestError.unavailable("Scene capture resize setup timed out. Try again.")
     static let frameCaptureFailed = ShaderRequestError.unavailable("Frame capture failed.")
