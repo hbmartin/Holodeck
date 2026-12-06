@@ -605,6 +605,49 @@ final class RequestScreenshotTests: XCTestCase {
         XCTAssertEqual(factory.attempts, 1)
     }
 
+    func testCancellationWinsOnEitherSideOfDeadlineSettlement() async throws {
+        let device = try metalDevice()
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let source = try renderedFixture(queue: queue, width: 2560, height: 800, stripePeriod: 2, whitePixels: 1)
+        let pipeline = try await RequestScreenshotResizer.makePipeline(device: device)
+
+        for settlesDeadlineFirst in [false, true] {
+            let clock = SnapshotTestClock()
+            let factory = ControlledResizePipeline()
+            defer { factory.close() }
+            let renderer = try await activeRenderer(device: device, makePipeline: factory.make, clock: clock)
+            try await waitUntil { factory.attempts == 1 }
+
+            var result: Result<ShaderRequestContext, Error>?
+            let request = Task {
+                do { result = .success(try await renderer.captureSnapshot()) }
+                catch { result = .failure(error) }
+            }
+            defer { request.cancel() }
+            try await waitUntil { clock.sleepers == 1 }
+            clock.advanceNowWithoutWakingSleepers(by: .milliseconds(9900))
+            request.cancel()
+            // Keep the main actor occupied until the capture deadline has passed.
+            clock.advanceNowWithoutWakingSleepers(by: .milliseconds(150))
+            if settlesDeadlineFirst {
+                renderer.setActive(false)
+                renderer.setActive(true)
+            }
+            try await waitUntil { result != nil }
+            XCTAssertThrowsError(try XCTUnwrap(result).get()) { error in
+                XCTAssertTrue(error is CancellationError, "Deadline settled first: \(settlesDeadlineFirst), got \(error)")
+            }
+
+            XCTAssertEqual(renderer.scheduledSnapshotResizePreparationCount, 1)
+            try factory.resolve(1, with: .success(pipeline))
+            try await waitUntil { renderer.scheduledSnapshotResizePreparationCount == 0 }
+            let next = try await capture(renderer, source: source, queue: queue)
+            try next.validate()
+            XCTAssertFalse(factory.cancelled.contains(1))
+            XCTAssertEqual(factory.attempts, 1)
+        }
+    }
+
     func testStalledPrewarmAtCaptureDeadlineDoesNotStartLastMomentReplacement() async throws {
         let device = try metalDevice()
         let queue = try XCTUnwrap(device.makeCommandQueue())
@@ -1131,8 +1174,8 @@ final class RequestScreenshotTests: XCTestCase {
         }
         defer { request.cancel() }
         for await _ in started {}
-        let deadline = ContinuousClock.now + .seconds(15)
         try await initialFrames()
+        let deadline = ContinuousClock.now + .seconds(15)
         while result == nil && ContinuousClock.now < deadline {
             if let source { try submitFrame(source, to: renderer, queue: queue) }
             try await Task.sleep(for: .milliseconds(5))
@@ -1332,19 +1375,27 @@ private final class SnapshotTestClock: Clock, @unchecked Sendable {
     let clock = TestClock<Duration>()
     private let lock = NSLock()
     private var pending = 0
+    private var reportedTimeOffset: Duration = .zero
     private let wakeDelay: Duration
 
     init(wakeDelay: Duration = .zero) {
         self.wakeDelay = wakeDelay
     }
 
-    var now: TestClock<Duration>.Instant { clock.now }
+    var now: TestClock<Duration>.Instant { clock.now.advanced(by: lock.withLock { reportedTimeOffset }) }
     var minimumResolution: Duration { clock.minimumResolution }
     var sleepers: Int { lock.withLock { pending } }
 
+    func advanceNowWithoutWakingSleepers(by duration: Duration) {
+        lock.withLock { reportedTimeOffset += duration }
+    }
+
     func sleep(until deadline: TestClock<Duration>.Instant, tolerance: Duration?) async throws {
-        lock.withLock { pending += 1 }
+        let offset = lock.withLock {
+            pending += 1
+            return reportedTimeOffset
+        }
         defer { lock.withLock { pending -= 1 } }
-        try await clock.sleep(until: deadline.advanced(by: wakeDelay), tolerance: tolerance)
+        try await clock.sleep(until: deadline.advanced(by: wakeDelay - offset), tolerance: tolerance)
     }
 }

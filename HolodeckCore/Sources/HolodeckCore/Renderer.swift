@@ -63,14 +63,15 @@ public final class Renderer: NSObject, MTKViewDelegate, SceneRendering {
 
         let id: UUID
         let shader: ShaderDefinition
-        let continuation: CheckedContinuation<ShaderRequestContext, Error>
+        let continuation: CheckedContinuation<Result<ShaderRequestContext, Error>, Never>
         let deadline: Duration
         var resize: Resize
         var startedResizePreparation = false
         private var elapsedActiveResizeWait: Duration = .zero
         private var activeResizeWaitStartedAt: Duration?
 
-        init(id: UUID, shader: ShaderDefinition, continuation: CheckedContinuation<ShaderRequestContext, Error>,
+        init(id: UUID, shader: ShaderDefinition,
+             continuation: CheckedContinuation<Result<ShaderRequestContext, Error>, Never>,
              deadline: Duration, preparationFailed: Bool) {
             self.id = id
             self.shader = shader
@@ -173,6 +174,7 @@ public final class Renderer: NSObject, MTKViewDelegate, SceneRendering {
     }
 
     public func captureSnapshot() async throws -> ShaderRequestContext {
+        try Task.checkCancellation()
         guard isActive, let shader = activeShader else {
             throw ShaderRequestError.unavailable("A playing shader is required to capture context.")
         }
@@ -181,9 +183,9 @@ public final class Renderer: NSObject, MTKViewDelegate, SceneRendering {
             throw ShaderRequestError.unavailable("Another scene capture is finishing. Try again.")
         }
         let id = UUID()
-        return try await withTaskCancellationHandler {
+        let result: Result<ShaderRequestContext, Error> = try await withTaskCancellationHandler {
             try Task.checkCancellation()
-            return try await withCheckedThrowingContinuation { continuation in
+            return await withCheckedContinuation { continuation in
                 let deadline = snapshotClock.now() + Self.snapshotTimeout
                 let preparationFailed = lastSnapshotResizeStart != nil &&
                     snapshotResizePipeline == nil && snapshotResizePreparations.isEmpty
@@ -197,9 +199,16 @@ public final class Renderer: NSObject, MTKViewDelegate, SceneRendering {
             }
         } onCancel: {
             Task { @MainActor [weak self] in
-                self?.finishSnapshot(id, .failure(CancellationError()))
+                self?.cancelSnapshot(id)
             }
         }
+        try Task.checkCancellation()
+        return try result.get()
+    }
+
+    private func cancelSnapshot(_ id: UUID) {
+        guard let request = snapshotRequest, request.id == id else { return }
+        resolveSnapshot(request, with: .failure(CancellationError()))
     }
 
     private func finishSnapshot(_ id: UUID, _ result: Result<ShaderRequestContext, Error>) {
@@ -216,7 +225,7 @@ public final class Renderer: NSObject, MTKViewDelegate, SceneRendering {
         snapshotEncodingID = nil
         snapshotDeadline?.cancel()
         snapshotDeadline = nil
-        request.continuation.resume(with: result)
+        request.continuation.resume(returning: result)
     }
 
     private func expireSnapshotIfOverdue(at now: Duration) {
