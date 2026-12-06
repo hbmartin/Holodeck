@@ -2,7 +2,7 @@ import CoreGraphics
 import Metal
 
 nonisolated enum RequestScreenshotResizer {
-    static let unavailable = ShaderRequestError.unavailable("This graphics device couldn’t resize the scene capture.")
+    static let preparationFailed = ShaderRequestError.unavailable("Couldn’t prepare the scene capture. Try again.")
     static let allocationFailed = ShaderRequestError.unavailable("Unable to allocate frame capture.")
     static let preparationTimedOut = ShaderRequestError.unavailable("Scene capture resize setup timed out. Try again.")
     static let frameCaptureFailed = ShaderRequestError.unavailable("Frame capture failed.")
@@ -11,7 +11,7 @@ nonisolated enum RequestScreenshotResizer {
     static func makePipeline(device: any MTLDevice) async throws -> any MTLRenderPipelineState {
         let library = try await device.makeLibrary(source: shaderSource, options: nil)
         guard let vertex = library.makeFunction(name: "captureVertex"),
-              let fragment = library.makeFunction(name: "resizeFragment") else { throw unavailable }
+              let fragment = library.makeFunction(name: "resizeFragment") else { throw preparationFailed }
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.label = "Downsample Shader Capture"
         descriptor.vertexFunction = vertex
