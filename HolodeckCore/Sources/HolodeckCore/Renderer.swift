@@ -52,9 +52,12 @@ public final class Renderer: NSObject, MTKViewDelegate, SceneRendering {
     typealias SnapshotResizePipelineFactory = @Sendable (any MTLDevice) async throws -> any MTLRenderPipelineState
 
     private struct SnapshotRequest {
+        private static let minimumResizeRetryBudget = Duration.seconds(1)
+
         enum Resize {
             case unchecked
-            case waiting(since: Duration)
+            case waiting
+            case retryPending
             case failed
         }
 
@@ -64,7 +67,39 @@ public final class Renderer: NSObject, MTKViewDelegate, SceneRendering {
         let deadline: Duration
         var resize: Resize = .unchecked
         var startedResizePreparation = false
-        var inheritedResizeFailure = false
+        private var elapsedActiveResizeWait: Duration = .zero
+        private var activeResizeWaitStartedAt: Duration?
+
+        init(id: UUID, shader: ShaderDefinition, continuation: CheckedContinuation<ShaderRequestContext, Error>,
+             deadline: Duration) {
+            self.id = id
+            self.shader = shader
+            self.continuation = continuation
+            self.deadline = deadline
+        }
+
+        func hasResizeRetryBudget(at now: Duration) -> Bool {
+            deadline - now >= Self.minimumResizeRetryBudget
+        }
+
+        func activeResizeWait(at now: Duration) -> Duration {
+            guard let start = activeResizeWaitStartedAt else { return elapsedActiveResizeWait }
+            return elapsedActiveResizeWait + max(.zero, min(now, deadline) - start)
+        }
+
+        mutating func setResizeWaitRunning(_ running: Bool, at now: Duration) {
+            switch resize {
+            case .waiting, .retryPending:
+                if running {
+                    if activeResizeWaitStartedAt == nil { activeResizeWaitStartedAt = now }
+                } else {
+                    elapsedActiveResizeWait = activeResizeWait(at: now)
+                    activeResizeWaitStartedAt = nil
+                }
+            case .unchecked, .failed:
+                break
+            }
+        }
     }
 
     private struct SnapshotClock {
@@ -87,7 +122,6 @@ public final class Renderer: NSObject, MTKViewDelegate, SceneRendering {
     private static let snapshotTimeout = Duration.seconds(10)
     private static let snapshotResizeStallAge = Duration.seconds(10)
     private static let snapshotResizeRecoveryAge = Duration.seconds(30)
-    private static let snapshotResizeMinimumRetryBudget = Duration.seconds(1)
     private static let snapshotResizeTimeoutWait = Duration.seconds(5)
 
     public let device: any MTLDevice
@@ -124,6 +158,8 @@ public final class Renderer: NSObject, MTKViewDelegate, SceneRendering {
     private var snapshotEncodingID: UUID?
     private var snapshotRequest: SnapshotRequest?
     private var snapshotDeadline: Task<Void, Never>?
+
+    var scheduledSnapshotResizePreparationCount: Int { snapshotResizePreparations.count }
 
     isolated deinit {
         for preparation in snapshotResizePreparations.values {
@@ -186,16 +222,21 @@ public final class Renderer: NSObject, MTKViewDelegate, SceneRendering {
         switch request.resize {
         case .unchecked:
             return nil
-        case .failed:
+        case .failed, .retryPending:
             return RequestScreenshotResizer.preparationFailed
-        case .waiting(let since):
+        case .waiting:
             let attempts = snapshotResizePreparations
             let stalled = !attempts.isEmpty &&
                 attempts.values.allSatisfy { now - $0.startedAt >= Self.snapshotResizeStallAge }
-            if stalled, attempts.count == 3 || snapshotResizeRecoveryPair == Set(attempts.keys) {
-                return RequestScreenshotResizer.recoveryExhausted
+            if stalled {
+                let recoveryFailed = snapshotResizeRecoveryPair == Set(attempts.keys)
+                let inheritedRecoveryStalled = attempts.count == 3 &&
+                    attempts.values.allSatisfy { $0.captureID != request.id }
+                if recoveryFailed || inheritedRecoveryStalled {
+                    return RequestScreenshotResizer.recoveryExhausted
+                }
             }
-            if now - since >= Self.snapshotResizeTimeoutWait, isActive || stalled {
+            if request.activeResizeWait(at: now) >= Self.snapshotResizeTimeoutWait, isActive || stalled {
                 return RequestScreenshotResizer.preparationTimedOut
             }
             return nil
@@ -205,10 +246,10 @@ public final class Renderer: NSObject, MTKViewDelegate, SceneRendering {
     private func prepareSnapshotResize(for request: SnapshotRequest, at now: Duration) {
         guard !request.startedResizePreparation else { return }
         let attempts = snapshotResizePreparations
-        let hasRetryBudget = request.deadline - now >= Self.snapshotResizeMinimumRetryBudget
+        let hasRetryBudget = request.hasResizeRetryBudget(at: now)
         switch attempts.count {
         case 0:
-            guard !request.inheritedResizeFailure || hasRetryBudget else { return }
+            break
         case 1:
             // A failed replacement still counts toward the launch interval.
             guard hasRetryBudget, let lastSnapshotResizeStart,
@@ -221,6 +262,7 @@ public final class Renderer: NSObject, MTKViewDelegate, SceneRendering {
         default:
             return
         }
+        snapshotRequest?.resize = .waiting
         snapshotRequest?.startedResizePreparation = true
         startSnapshotResizePreparation(at: now, captureID: request.id)
     }
@@ -237,7 +279,7 @@ public final class Renderer: NSObject, MTKViewDelegate, SceneRendering {
     }
 
     private func completeSnapshotResizePreparation(_ id: UUID, pipeline: (any MTLRenderPipelineState)?) {
-        guard let preparation = snapshotResizePreparations.removeValue(forKey: id),
+        guard snapshotResizePreparations.removeValue(forKey: id) != nil,
               snapshotResizePipeline == nil else { return }
 
         if let pipeline {
@@ -246,21 +288,29 @@ public final class Renderer: NSObject, MTKViewDelegate, SceneRendering {
             for preparation in snapshotResizePreparations.values {
                 preparation.compilation.cancel()
             }
-        } else if let request = snapshotRequest, case .waiting = request.resize {
-            let inheritedFailure = request.inheritedResizeFailure ||
-                (preparation.captureID != nil && preparation.captureID != request.id)
-            snapshotRequest?.inheritedResizeFailure = inheritedFailure
-            guard snapshotResizePreparations.isEmpty,
-                  request.startedResizePreparation || !inheritedFailure else { return }
-            // A smaller next drawable can still be captured without the resize pipeline.
-            snapshotRequest?.resize = .failed
-            finishFailedSnapshotIfInactive()
+        } else if snapshotResizePreparations.isEmpty, let request = snapshotRequest, case .waiting = request.resize {
+            let now = snapshotClock.now()
+            if !request.startedResizePreparation, request.hasResizeRetryBudget(at: now) {
+                // Every completed attempt belonged to another capture or to launch warm-up.
+                snapshotRequest?.resize = .retryPending
+            } else {
+                // A smaller next drawable can still be captured without the resize pipeline.
+                snapshotRequest?.resize = .failed
+                finishFailedSnapshotIfInactive(at: now)
+            }
         }
     }
 
-    private func finishFailedSnapshotIfInactive() {
-        guard !isActive, let request = snapshotRequest, snapshotEncodingID != request.id,
-              case .failed = request.resize else { return }
+    private func finishFailedSnapshotIfInactive(at now: Duration) {
+        guard !isActive, let request = snapshotRequest, snapshotEncodingID != request.id else { return }
+        switch request.resize {
+        case .failed:
+            break
+        case .retryPending where !request.hasResizeRetryBudget(at: now):
+            break
+        default:
+            return
+        }
         finishSnapshot(request.id, .failure(RequestScreenshotResizer.preparationFailed))
     }
 
@@ -291,7 +341,12 @@ public final class Renderer: NSObject, MTKViewDelegate, SceneRendering {
                     case .failed:
                         throw RequestScreenshotResizer.preparationFailed
                     case .unchecked:
-                        snapshotRequest?.resize = .waiting(since: now)
+                        snapshotRequest?.resize = .waiting
+                        snapshotRequest?.setResizeWaitRunning(isActive, at: now)
+                    case .retryPending:
+                        guard request.hasResizeRetryBudget(at: now) else {
+                            throw RequestScreenshotResizer.preparationFailed
+                        }
                     case .waiting:
                         break
                     }
@@ -383,11 +438,15 @@ public final class Renderer: NSObject, MTKViewDelegate, SceneRendering {
     public func cancelPendingSelection() { selectionRequest &+= 1 }
 
     public func setActive(_ active: Bool) {
-        if active != isActive { resetMeasurements() }
+        let snapshotNow = snapshotClock.now()
+        if active != isActive {
+            resetMeasurements()
+            snapshotRequest?.setResizeWaitRunning(active, at: snapshotNow)
+        }
         isActive = active
         clock.setRunning(active, at: now())
         view?.isPaused = !active
-        finishFailedSnapshotIfInactive()
+        finishFailedSnapshotIfInactive(at: snapshotNow)
     }
 
     public func draw(in view: MTKView) {
