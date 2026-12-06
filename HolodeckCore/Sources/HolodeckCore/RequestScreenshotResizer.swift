@@ -4,7 +4,8 @@ import Metal
 nonisolated enum RequestScreenshotResizer {
     static let preparationFailed = ShaderRequestError.unavailable("Couldn’t prepare resizing for this scene capture.")
     static let allocationFailed = ShaderRequestError.unavailable("Unable to allocate frame capture.")
-    static let preparationTimedOut = ShaderRequestError.unavailable("Scene capture resize setup timed out. Try again.")
+    static let preparationTimedOut = ShaderRequestError.unavailable("Scene capture timed out while waiting for resize setup. Try again.")
+    static let recoveryExhausted = ShaderRequestError.unavailable("Scene capture resize setup is stalled. Quit and reopen Holodeck.")
     static let frameCaptureFailed = ShaderRequestError.unavailable("Frame capture failed.")
     static let pixelFormat: MTLPixelFormat = .bgra8Unorm_srgb
 
