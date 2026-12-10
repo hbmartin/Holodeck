@@ -27,9 +27,9 @@ final class DirectoryReloadPerformanceTests: XCTestCase {
         }
         try JSONSerialization.data(withJSONObject: ["shaders": ids, "defaultShaderID": ids[0]])
             .write(to: root.appendingPathComponent("index.json"))
-        var png = try ShaderPNG.gradient(colors: [[0, 0, 0], [1, 1, 1]])
+        var png = try PreviewPNG.gradient(colors: [[0, 0, 0], [1, 1, 1]])
         png.append(Data(repeating: 0, count: max(0, 1_048_576 - png.count)))
-        XCTAssertTrue(ShaderPNG.isValid(png))
+        XCTAssertTrue(PreviewPNG.isValid(png))
         let preview = png
         let generator = ShaderPreviewGenerator(directory: base.appendingPathComponent("preview-cache")) { _ in preview }
         let store = DirectoryCatalog(directory: base.appendingPathComponent("publications"), previewGenerator: generator)

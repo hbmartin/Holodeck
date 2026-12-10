@@ -44,7 +44,7 @@ extension DirectoryCatalogTests {
         let finalSize = try JSONEncoder().encode(preparation.manifest).count - sourceRevisionField
         XCTAssertGreaterThan(finalSize, CatalogLimits.manifestBytes)
         await io.cleanup(preparation.stage)
-        let png = try ShaderPNG.gradient(colors: [[0, 0, 0], [1, 1, 1]])
+        let png = try PreviewPNG.gradient(colors: [[0, 0, 0], [1, 1, 1]])
         let generator = ShaderPreviewGenerator(directory: base.appendingPathComponent("size-previews")) { _ in png }
         let restarted = DirectoryCatalog(directory: directory, previewGenerator: generator)
         _ = try await restarted.cached()
@@ -74,7 +74,7 @@ extension DirectoryCatalogTests {
             let gate = DirectoryVerificationGate()
             defer { gate.release() }
             var files = DirectoryCatalogFileOperations(); files.beforeVerification = { gate.hold() }
-            let png = try ShaderPNG.gradient(colors: original.snapshot.manifest.shaders[0].colors)
+            let png = try PreviewPNG.gradient(colors: original.snapshot.manifest.shaders[0].colors)
             let generator = ShaderPreviewGenerator(directory: base.appendingPathComponent("worker-previews")) { _ in png }
             let restarted = DirectoryCatalog(directory: directory, files: files, previewGenerator: generator)
             _ = try await restarted.cached()
@@ -129,7 +129,7 @@ extension DirectoryCatalogTests {
     func testMaintenancePreservesActiveStageWhilePreviewGenerationWaits() async throws {
         let (root, _) = try fixture(), gate = DirectoryPreviewGate()
         let directory = root.deletingLastPathComponent().appendingPathComponent("active-publications")
-        let png = try ShaderPNG.gradient(colors: [[0, 0, 0], [1, 1, 1]])
+        let png = try PreviewPNG.gradient(colors: [[0, 0, 0], [1, 1, 1]])
         let generator = ShaderPreviewGenerator(directory: directory.appendingPathComponent("preview-cache")) { _ in
             await gate.hold(); return png
         }
@@ -151,7 +151,7 @@ extension DirectoryCatalogTests {
             defer { gate.release() }
             let base = root.deletingLastPathComponent(), directory = base.appendingPathComponent("restore-worker")
             var files = DirectoryCatalogFileOperations(); files.beforeVerification = { gate.hold() }
-            let png = try ShaderPNG.gradient(colors: [[0, 0, 0], [1, 1, 1]])
+            let png = try PreviewPNG.gradient(colors: [[0, 0, 0], [1, 1, 1]])
             let generator = ShaderPreviewGenerator(directory: base.appendingPathComponent("restore-previews")) { _ in png }
             let store = DirectoryCatalog(directory: directory, files: files, previewGenerator: generator)
             let original = try await store.reload(from: root).catalog
@@ -187,7 +187,7 @@ extension DirectoryCatalogTests {
         let real = base.appendingPathComponent("real-publications"), alias = base.appendingPathComponent("publication-alias")
         try FileManager.default.createDirectory(at: real, withIntermediateDirectories: true)
         try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: real)
-        let png = try ShaderPNG.gradient(colors: [[0, 0, 0], [1, 1, 1]])
+        let png = try PreviewPNG.gradient(colors: [[0, 0, 0], [1, 1, 1]])
         let generator = ShaderPreviewGenerator(directory: base.appendingPathComponent("stable-previews")) { _ in png }
         let store = DirectoryCatalog(directory: alias, previewGenerator: generator)
         let startup = await store.stageMaintenanceCounts(); XCTAssertEqual(startup.scans, 1)

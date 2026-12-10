@@ -72,6 +72,10 @@ nonisolated public struct ShaderDefinition: Identifiable, Sendable {
     }
 }
 
+extension ShaderDefinition: ShaderProgram {
+    public var label: String? { title }
+}
+
 nonisolated public struct ShaderPreview: Sendable, Equatable {
     public let path: String
     public let hash: String

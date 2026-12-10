@@ -35,7 +35,7 @@ nonisolated public enum ShaderCompilationError: LocalizedError {
 }
 
 public protocol ShaderCompiling: Sendable {
-    func pipeline(for shader: ShaderDefinition) async throws -> any MTLRenderPipelineState
+    func pipeline(for program: any ShaderProgram) async throws -> any MTLRenderPipelineState
 }
 
 /// Its actor executor keeps synchronous Metal compilation away from UIKit and drawing.
@@ -49,17 +49,17 @@ public actor ShaderCompiler: ShaderCompiling {
         self.pixelFormat = pixelFormat
     }
 
-    public func pipeline(for shader: ShaderDefinition) throws -> any MTLRenderPipelineState {
-        let cacheKey = shader.id + ":" + shader.sourceHash
+    public func pipeline(for program: any ShaderProgram) throws -> any MTLRenderPipelineState {
+        let cacheKey = program.id + ":" + program.sourceHash
         if let cached = pipelines[cacheKey] { return cached }
-        let library = try device.makeLibrary(source: shader.source, options: nil)
-        let pipeline = try makeShaderPipeline(device: device, library: library, pixelFormat: pixelFormat, label: shader.title)
+        let library = try device.makeLibrary(source: program.source, options: nil)
+        let pipeline = try makeShaderPipeline(device: device, library: library, pixelFormat: pixelFormat, label: program.label)
         pipelines[cacheKey] = pipeline
         return pipeline
     }
 }
 
-nonisolated func makeShaderPipeline(device: any MTLDevice, library: any MTLLibrary,
+nonisolated public func makeShaderPipeline(device: any MTLDevice, library: any MTLLibrary,
                                pixelFormat: MTLPixelFormat, label: String? = nil) throws -> any MTLRenderPipelineState {
     guard let vertex = library.makeFunction(name: "vertexShader") else {
         throw ShaderCompilationError.missingFunction("vertexShader")

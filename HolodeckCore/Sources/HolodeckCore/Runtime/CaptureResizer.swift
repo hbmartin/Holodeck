@@ -1,18 +1,18 @@
 import CoreGraphics
 import Metal
 
-nonisolated enum RequestScreenshotResizer {
-    static let preparationFailed = ShaderRequestError.unavailable("Couldn’t prepare resizing for this scene capture.")
-    static let allocationFailed = ShaderRequestError.unavailable("Unable to allocate frame capture.")
-    static let preparationTimedOut = ShaderRequestError.unavailable("Scene capture timed out while waiting for resize setup. Try again.")
-    static let recoveryExhausted = ShaderRequestError.unavailable("Scene capture resize setup is stalled. Quit and reopen Holodeck.")
-    static let frameCaptureFailed = ShaderRequestError.unavailable("Frame capture failed.")
-    static let pixelFormat: MTLPixelFormat = .bgra8Unorm_srgb
+/// Builds the GPU downsample pipeline used before reading back frames larger than the capture canvas.
+public typealias CaptureResizePipelineFactory = @Sendable (any MTLDevice) async throws -> any MTLRenderPipelineState
 
-    static func makePipeline(device: any MTLDevice) async throws -> any MTLRenderPipelineState {
+/// GPU downsampling of drawables larger than the capture canvas, using a tent filter.
+nonisolated public enum CaptureResizer {
+    /// The drawable pixel format the renderer and capture path use.
+    public static let pixelFormat: MTLPixelFormat = .bgra8Unorm_srgb
+
+    public static func makePipeline(device: any MTLDevice) async throws -> any MTLRenderPipelineState {
         let library = try await device.makeLibrary(source: shaderSource, options: nil)
         guard let vertex = library.makeFunction(name: "captureVertex"),
-              let fragment = library.makeFunction(name: "resizeFragment") else { throw preparationFailed }
+              let fragment = library.makeFunction(name: "resizeFragment") else { throw FrameCaptureError.resizePreparationFailed }
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.label = "Downsample Shader Capture"
         descriptor.vertexFunction = vertex
@@ -21,23 +21,23 @@ nonisolated enum RequestScreenshotResizer {
         return try await device.makeRenderPipelineState(descriptor: descriptor)
     }
 
-    static func encode(_ source: any MTLTexture, contentRect: CGRect, pipeline: any MTLRenderPipelineState,
-                       commandBuffer: any MTLCommandBuffer,
-                       makeEncoder: (any MTLCommandBuffer, MTLRenderPassDescriptor) -> (any MTLRenderCommandEncoder)? = {
-                           $0.makeRenderCommandEncoder(descriptor: $1)
-                       }) throws -> any MTLTexture {
+    public static func encode(_ source: any MTLTexture, contentRect: CGRect, pipeline: any MTLRenderPipelineState,
+                              commandBuffer: any MTLCommandBuffer,
+                              makeEncoder: (any MTLCommandBuffer, MTLRenderPassDescriptor) -> (any MTLRenderCommandEncoder)? = {
+                                  $0.makeRenderCommandEncoder(descriptor: $1)
+                              }) throws -> any MTLTexture {
         let width = Int(contentRect.width), height = Int(contentRect.height)
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: pixelFormat,
             width: width, height: height, mipmapped: false)
         descriptor.storageMode = .private
         descriptor.usage = .renderTarget
-        guard let destination = source.device.makeTexture(descriptor: descriptor) else { throw allocationFailed }
+        guard let destination = source.device.makeTexture(descriptor: descriptor) else { throw FrameCaptureError.allocationFailed }
 
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = destination
         pass.colorAttachments[0].loadAction = .dontCare
         pass.colorAttachments[0].storeAction = .store
-        guard let encoder = makeEncoder(commandBuffer, pass) else { throw frameCaptureFailed }
+        guard let encoder = makeEncoder(commandBuffer, pass) else { throw FrameCaptureError.frameCaptureFailed }
         encoder.setRenderPipelineState(pipeline)
         encoder.setFragmentTexture(source, index: 0)
         var destinationSize = SIMD2(Float(width), Float(height))

@@ -132,7 +132,7 @@ nonisolated public enum ShaderPreferencesKey: DependencyKey {
 }
 
 nonisolated private struct UnimplementedShaderCompiler: ShaderCompiling {
-    public func pipeline(for shader: ShaderDefinition) async throws -> any MTLRenderPipelineState {
+    public func pipeline(for program: any ShaderProgram) async throws -> any MTLRenderPipelineState {
         throw RendererStartupError.initializationFailed
     }
 }

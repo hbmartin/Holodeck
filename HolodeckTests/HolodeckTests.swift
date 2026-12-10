@@ -972,7 +972,7 @@ private actor ControlledCompiler: ShaderCompiling {
     private var waiters: [Request: [CheckedContinuation<Void, Never>]] = [:]
     private var canceled = false
 
-    func pipeline(for shader: ShaderDefinition) async throws -> any MTLRenderPipelineState {
+    func pipeline(for shader: any ShaderProgram) async throws -> any MTLRenderPipelineState {
         guard !canceled else { throw CancellationError() }
         counts[shader.id, default: 0] += 1
         let request = Request(id: shader.id, occurrence: counts[shader.id]!)

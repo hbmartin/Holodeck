@@ -51,8 +51,8 @@ nonisolated public struct AdaptiveQuality {
 nonisolated public struct RenderingPolicy: Sendable {
     public let framesPerSecond: Int
     public let adaptiveResolution: Bool
-    public static let tv = Self(framesPerSecond: 30, adaptiveResolution: false)
-    public static let mac = Self(framesPerSecond: 30, adaptiveResolution: true)
+    /// 30 fps at the view's native drawable size.
+    public static let standard = Self(framesPerSecond: 30, adaptiveResolution: false)
     public init(framesPerSecond: Int, adaptiveResolution: Bool) {
         self.framesPerSecond = framesPerSecond
         self.adaptiveResolution = adaptiveResolution

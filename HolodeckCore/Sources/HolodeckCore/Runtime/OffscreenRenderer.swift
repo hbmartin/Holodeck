@@ -2,20 +2,20 @@
 import Foundation
 import Metal
 
-public struct ShaderToolError: Error, CustomStringConvertible, LocalizedError {
+public struct ShaderRuntimeError: Error, CustomStringConvertible, LocalizedError {
     public let description: String
     public var errorDescription: String? { description }
     public init(_ description: String) { self.description = description }
 }
 
 public func validateRenderDimensions(width: Int, height: Int) throws {
-    guard (1...8192).contains(width) else { throw ShaderToolError("Invalid width") }
-    guard (1...8192).contains(height) else { throw ShaderToolError("Invalid height") }
-    guard width * height <= 16_777_216 else { throw ShaderToolError("Render exceeds 16 megapixels") }
+    guard (1...8192).contains(width) else { throw ShaderRuntimeError("Invalid width") }
+    guard (1...8192).contains(height) else { throw ShaderRuntimeError("Invalid height") }
+    guard width * height <= 16_777_216 else { throw ShaderRuntimeError("Render exceeds 16 megapixels") }
 }
 
 public func validateRenderTime(_ time: Float) throws {
-    guard time.isFinite, time >= 0 else { throw ShaderToolError("Invalid time") }
+    guard time.isFinite, time >= 0 else { throw ShaderRuntimeError("Invalid time") }
 }
 
 public final class MetalContext {
@@ -30,7 +30,7 @@ public final class MetalContext {
     public init(source: String) throws {
         try ShaderUniforms.validateLayout()
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
-            throw ShaderToolError("Metal device unavailable")
+            throw ShaderRuntimeError("Metal device unavailable")
         }
         self.device = device
         self.queue = queue
@@ -58,7 +58,7 @@ public final class OffscreenRenderer {
         switch pixelFormat {
         case .bgra8Unorm_srgb: bytesPerPixel = 4
         case .rgba32Float: bytesPerPixel = 16
-        default: throw ShaderToolError("Unsupported offscreen pixel format: \(pixelFormat)")
+        default: throw ShaderRuntimeError("Unsupported offscreen pixel format: \(pixelFormat)")
         }
         self.context = context
         self.width = width
@@ -69,7 +69,7 @@ public final class OffscreenRenderer {
         td.storageMode = .shared
         td.usage = [.renderTarget]
         guard let texture = context.device.makeTexture(descriptor: td) else {
-            throw ShaderToolError("Unable to allocate render target")
+            throw ShaderRuntimeError("Unable to allocate render target")
         }
         self.texture = texture
     }
@@ -82,7 +82,7 @@ public final class OffscreenRenderer {
         pass.colorAttachments[0].storeAction = .store
         guard let command = context.queue.makeCommandBuffer(),
               let encoder = command.makeRenderCommandEncoder(descriptor: pass) else {
-            throw ShaderToolError("Unable to create render command or encoder")
+            throw ShaderRuntimeError("Unable to create render command or encoder")
         }
         var uniforms = ShaderUniforms(resolution: SIMD2(Float(width), Float(height)), time: time)
         encoder.setRenderPipelineState(pipeline)
@@ -92,7 +92,7 @@ public final class OffscreenRenderer {
         command.commit()
         command.waitUntilCompleted()
         guard command.status == .completed else {
-            throw ShaderToolError(command.error?.localizedDescription ?? "Rendering failed")
+            throw ShaderRuntimeError(command.error?.localizedDescription ?? "Rendering failed")
         }
         var pixels = Data(count: bytesPerRow * height)
         pixels.withUnsafeMutableBytes {

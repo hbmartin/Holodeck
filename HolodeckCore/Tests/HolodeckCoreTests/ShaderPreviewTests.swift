@@ -14,8 +14,8 @@ private actor PreviewTestRenderer {
     func render(_ source: String) async throws -> Data {
         sources.append(source)
         if hold { waiting = true; await withCheckedContinuation { continuation = $0 }; waiting = false }
-        if fails { throw ShaderToolError("Test render failure") }
-        return try ShaderPNG.gradient(colors: [[0, 0, 0], [1, 1, 1]])
+        if fails { throw ShaderRuntimeError("Test render failure") }
+        return try PreviewPNG.gradient(colors: [[0, 0, 0], [1, 1, 1]])
     }
 }
 
@@ -53,7 +53,7 @@ final class ShaderPreviewTests: XCTestCase {
         let generator = ShaderPreviewGenerator(directory: directory, render: renderer.render)
         let first = try await generator.preview(source: "source", colors: colors)
         let changed = try await generator.preview(source: "source", colors: colors.reversed())
-        XCTAssertTrue(ShaderPNG.isValid(first.png))
+        XCTAssertTrue(PreviewPNG.isValid(first.png))
         XCTAssertEqual(first.diagnostic, "Test render failure")
         XCTAssertNotEqual(first.png, changed.png)
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))

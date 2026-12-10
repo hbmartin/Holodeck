@@ -303,7 +303,7 @@ final class DirectoryCatalogTests: XCTestCase {
         try JSONSerialization.data(withJSONObject: ["shaders": [entry.id], "defaultShaderID": entry.id]).write(to: root.appendingPathComponent("index.json"))
         let cache = base.appendingPathComponent("head/preview-cache")
         let previews = ShaderPreviewGenerator(directory: cache) { _ in
-            try ShaderPNG.gradient(colors: entry.colors)
+            try PreviewPNG.gradient(colors: entry.colors)
         }
         return (root, DirectoryCatalog(directory: base.appendingPathComponent("head"), previewGenerator: previews))
     }
@@ -391,7 +391,7 @@ final class DirectoryCatalogTests: XCTestCase {
             _ = try await compiler.pipeline(for: shader)
             let preview = try XCTUnwrap(shader.preview)
             let generated = try await store.get(.asset(revision: loaded.publicationRevision, path: preview.path), limit: 8_388_608)
-            XCTAssertTrue(ShaderPNG.isValid(generated))
+            XCTAssertTrue(PreviewPNG.isValid(generated))
             XCTAssertEqual(preview.hash, CatalogHash.sha256(generated))
         }
     }

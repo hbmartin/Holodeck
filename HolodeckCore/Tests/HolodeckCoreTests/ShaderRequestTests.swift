@@ -646,7 +646,7 @@ final class ShaderRequestTests: XCTestCase {
             'summary':'Updated plasma','approximations':[],'commitSHA':('a' if attempt=='initial' else 'b')*40})
         """.write(to: script, atomically: true, encoding: .utf8)
         let previews = ShaderPreviewGenerator(directory: root.appendingPathComponent("previews")) { _ in
-            try ShaderPNG.gradient(colors: [[0,0,0],[1,1,1]])
+            try PreviewPNG.gradient(colors: [[0,0,0],[1,1,1]])
         }
         let catalog = DirectoryCatalog(directory: root.appendingPathComponent("catalog"), previewGenerator: previews)
         let service = ShaderRequestService(catalog: catalog, directory: root, workerScript: script)
@@ -710,7 +710,7 @@ final class ShaderRequestTests: XCTestCase {
         emit('result', result={'outputKind':'new','shaderID':'plasma','changed':True,'summary':'Created plasma','approximations':[],'commitSHA':'a'*40})
         """.write(to: script, atomically: true, encoding: .utf8)
         let previews = ShaderPreviewGenerator(directory: root.appendingPathComponent("previews")) { _ in
-            try ShaderPNG.gradient(colors: [[0,0,0],[1,1,1]])
+            try PreviewPNG.gradient(colors: [[0,0,0],[1,1,1]])
         }
         let catalog = DirectoryCatalog(directory: root.appendingPathComponent("catalog"), previewGenerator: previews)
         let configuration = ShaderRequestConfiguration(repository: authoring.path, shaderTool: NativeShaderToolFixture.executable.path, enabled: true)
@@ -836,7 +836,7 @@ final class ShaderRequestTests: XCTestCase {
         let gate = RequestPreparationGate()
         let generator = ShaderPreviewGenerator(directory: root.appendingPathComponent("previews")) { _ in
             await gate.hold()
-            return try ShaderPNG.gradient(colors: [[0,0,0],[1,1,1]])
+            return try PreviewPNG.gradient(colors: [[0,0,0],[1,1,1]])
         }
         // Reuse a real authoring fixture and pin preview generation at its suspension point.
         let authoring = try requestAuthoringFixture(root.appendingPathComponent("authoring"))
@@ -873,7 +873,7 @@ final class ShaderRequestTests: XCTestCase {
             """.write(to: script, atomically: true, encoding: .utf8)
             let previews = ShaderPreviewGenerator(directory: root.appendingPathComponent("previews")) { source in
                 if source.contains("UNRELATED") { throw ShaderCompilationError.missingFunction("fixture unrelated shader") }
-                return try ShaderPNG.gradient(colors: [[0,0,0],[1,1,1]])
+                return try PreviewPNG.gradient(colors: [[0,0,0],[1,1,1]])
             }
             let service = ShaderRequestService(catalog: DirectoryCatalog(directory: root.appendingPathComponent("catalog"), previewGenerator: previews), directory: root, workerScript: script)
             await service.suspend(); try await service.start(configuration: .init(repository: authoring.path, shaderTool: NativeShaderToolFixture.executable.path, enabled: true))
@@ -906,7 +906,7 @@ final class ShaderRequestTests: XCTestCase {
         try git(["symbolic-ref", "HEAD", "refs/heads/main"])
         try git(["add", "--all"])
         try git(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "Bootstrap"])
-        let previews = ShaderPreviewGenerator(directory: root.appendingPathComponent("previews")) { _ in try ShaderPNG.gradient(colors: [[0,0,0],[1,1,1]]) }
+        let previews = ShaderPreviewGenerator(directory: root.appendingPathComponent("previews")) { _ in try PreviewPNG.gradient(colors: [[0,0,0],[1,1,1]]) }
         let catalog = DirectoryCatalog(directory: root.appendingPathComponent("catalog"), previewGenerator: previews)
         let service = ShaderRequestService(catalog: catalog, directory: root.appendingPathComponent("service"))
         try await service.start(configuration: .init(repository: authoring.path, shaderTool: NativeShaderToolFixture.executable.path, enabled: true))
@@ -939,7 +939,7 @@ final class ShaderRequestTests: XCTestCase {
             try git.run(); git.waitUntilExit(); XCTAssertEqual(git.terminationStatus, 0)
         }
         try commitFixture(authoring)
-        let previews = ShaderPreviewGenerator(directory: root.appendingPathComponent("previews")) { _ in try ShaderPNG.gradient(colors: [[0,0,0],[1,1,1]]) }
+        let previews = ShaderPreviewGenerator(directory: root.appendingPathComponent("previews")) { _ in try PreviewPNG.gradient(colors: [[0,0,0],[1,1,1]]) }
         let catalog = DirectoryCatalog(directory: root.appendingPathComponent("catalog"), previewGenerator: previews)
         let service = ShaderRequestService(catalog: catalog, directory: root.appendingPathComponent("service"))
         try await service.initialize(configuration: .init(repository: authoring.path, shaderTool: NativeShaderToolFixture.executable.path, enabled: true))
@@ -980,7 +980,7 @@ final class ShaderRequestTests: XCTestCase {
         for interrupted in [false, true] {
             let (root, script) = try recoveryFixture()
             let authoring = try requestAuthoringFixture(root.appendingPathComponent("authoring"))
-            let previews = ShaderPreviewGenerator(directory: root.appendingPathComponent("previews")) { _ in try ShaderPNG.gradient(colors: [[0,0,0],[1,1,1]]) }
+            let previews = ShaderPreviewGenerator(directory: root.appendingPathComponent("previews")) { _ in try PreviewPNG.gradient(colors: [[0,0,0],[1,1,1]]) }
             let catalog = DirectoryCatalog(directory: root.appendingPathComponent("catalog"), previewGenerator: previews)
             let initial = ShaderRequestService(catalog: catalog, directory: root, workerScript: script)
             await initial.suspend(); try await initial.start(configuration: .init(repository: authoring.path, shaderTool: NativeShaderToolFixture.executable.path, enabled: true))
@@ -1029,7 +1029,7 @@ final class ShaderRequestTests: XCTestCase {
         """.write(to: script, atomically: true, encoding: .utf8)
         let gate = RequestPreparationGate()
         let previews = ShaderPreviewGenerator(directory: root.appendingPathComponent("previews")) { _ in
-            await gate.hold(); return try ShaderPNG.gradient(colors: [[0,0,0],[1,1,1]])
+            await gate.hold(); return try PreviewPNG.gradient(colors: [[0,0,0],[1,1,1]])
         }
         let catalog = DirectoryCatalog(directory: root.appendingPathComponent("catalog"), previewGenerator: previews)
         let service = ShaderRequestService(catalog: catalog, directory: root, workerScript: script)
@@ -3321,7 +3321,7 @@ final class ShaderRequestTests: XCTestCase {
         try source.write(to: script, atomically: true, encoding: .utf8)
         let previews = ShaderPreviewGenerator(directory: root.appendingPathComponent("previews")) { _ in
             if let gate { await gate.hold() }
-            return try ShaderPNG.gradient(colors: [[0,0,0],[1,1,1]])
+            return try PreviewPNG.gradient(colors: [[0,0,0],[1,1,1]])
         }
         let catalog = DirectoryCatalog(directory: root.appendingPathComponent("catalog"), previewGenerator: previews)
         let service = ShaderRequestService(catalog: catalog, directory: root, workerScript: script, reconcileWorker: reconcile,
@@ -7915,7 +7915,7 @@ extension ShaderRequestTests {
             assert json.loads(sys.stdin.readline())['ok']
             print(json.dumps({'event':'publicationReady'}),flush=True)
             """.write(to: script, atomically: true, encoding: .utf8)
-            let previews = ShaderPreviewGenerator(directory: root.appendingPathComponent("previews")) { _ in try ShaderPNG.gradient(colors: [[0,0,0],[1,1,1]]) }
+            let previews = ShaderPreviewGenerator(directory: root.appendingPathComponent("previews")) { _ in try PreviewPNG.gradient(colors: [[0,0,0],[1,1,1]]) }
             let catalog = DirectoryCatalog(directory: root.appendingPathComponent("catalog"), previewGenerator: previews)
             let service = ShaderRequestService(catalog: catalog, directory: root.appendingPathComponent("service"), workerScript: script)
             try await service.initialize(configuration: .init(repository: authoring.path, shaderTool: NativeShaderToolFixture.executable.path, enabled: enabled))

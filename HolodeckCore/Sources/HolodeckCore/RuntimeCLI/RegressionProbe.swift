@@ -3,30 +3,31 @@ import Foundation
 import CoreFoundation
 import Metal
 
-enum RegressionProbe {
+/// Runs regression samples through a shader library: `regressionProbe` compute seeds or rendered RGBA32F frames.
+public enum RegressionProbe {
 
     static func sampleNumber(_ value: Any, at location: String) throws -> Float {
         guard let number = value as? NSNumber else {
-            throw ShaderToolError("Invalid \(location): expected a number, got \(value)")
+            throw ShaderRuntimeError("Invalid \(location): expected a number, got \(value)")
         }
         guard CFGetTypeID(number) != CFBooleanGetTypeID() else {
-            throw ShaderToolError("Invalid \(location): expected a number, got \(number.boolValue)")
+            throw ShaderRuntimeError("Invalid \(location): expected a number, got \(number.boolValue)")
         }
         // Foundation preserves numeric underflow to signed zero, including values
         // smaller than Double. Check the converted Float to reject GPU overflow.
         let sample = number.floatValue
         guard sample.isFinite else {
-            throw ShaderToolError("Invalid \(location): \(number) is not finite as Float")
+            throw ShaderRuntimeError("Invalid \(location): \(number) is not finite as Float")
         }
         return sample
     }
 
     static func renderSamples(_ input: Any) throws -> [Float] {
-        guard let values = input as? [Any] else { throw ShaderToolError("Invalid render samples: expected an array") }
+        guard let values = input as? [Any] else { throw ShaderRuntimeError("Invalid render samples: expected an array") }
         return try values.enumerated().map { index, value in
             let time = try sampleNumber(value, at: "render samples[\(index)]")
             guard time >= 0 else {
-                throw ShaderToolError("Invalid render samples[\(index)]: \(value) must be nonnegative")
+                throw ShaderRuntimeError("Invalid render samples[\(index)]: \(value) must be nonnegative")
             }
             return time
         }
@@ -34,25 +35,26 @@ enum RegressionProbe {
 
     static func computeSamples(_ input: Any) throws -> [SIMD2<Float>] {
         guard let rows = input as? [Any], !rows.isEmpty else {
-            throw ShaderToolError("Invalid compute samples: expected a nonempty array of two-number rows")
+            throw ShaderRuntimeError("Invalid compute samples: expected a nonempty array of two-number rows")
         }
         return try rows.enumerated().map { index, value in
             guard let row = value as? [Any], row.count == 2 else {
-                throw ShaderToolError("Invalid compute samples[\(index)]: expected two numbers, got \(value)")
+                throw ShaderRuntimeError("Invalid compute samples[\(index)]: expected two numbers, got \(value)")
             }
             return try SIMD2<Float>(sampleNumber(row[0], at: "compute samples[\(index)][0]"),
                                     sampleNumber(row[1], at: "compute samples[\(index)][1]"))
         }
     }
 
-    static func run(arguments args: [String]) throws {
+    /// `probe compute|render SOURCE SAMPLES_JSON RESULT_JSON`; `toolName` prefixes the usage message.
+    public static func run(arguments args: [String], toolName: String) throws {
         guard args.count == 4, ["compute", "render"].contains(args[0]) else {
-            throw ShaderToolError("Usage: holodeck-shader-tool probe compute|render source.metal samples.json result.json")
+            throw ShaderRuntimeError("Usage: \(toolName) probe compute|render source.metal samples.json result.json")
         }
         let inputData = try Data(contentsOf: URL(fileURLWithPath: args[2]))
         let input: Any
         do { input = try JSONSerialization.jsonObject(with: inputData) }
-        catch { throw ShaderToolError("Invalid \(args[0]) samples: \(error)") }
+        catch { throw ShaderRuntimeError("Invalid \(args[0]) samples: \(error)") }
         var times: [Float] = []
         var samples: [SIMD2<Float>] = []
         if args[0] == "render" {
@@ -64,7 +66,7 @@ enum RegressionProbe {
         var result: [String: Any] = ["device": context.device.name]
         if args[0] == "compute" {
             guard let function = context.library.makeFunction(name: "regressionProbe") else {
-                throw ShaderToolError("Missing compute function")
+                throw ShaderRuntimeError("Missing compute function")
             }
             let pipeline = try context.device.makeComputePipelineState(function: function)
             let inputBuffer = samples.withUnsafeMutableBytes {
@@ -73,7 +75,7 @@ enum RegressionProbe {
             guard let inputBuffer,
                   let outputBuffer = context.device.makeBuffer(length: samples.count * MemoryLayout<UInt32>.stride, options: .storageModeShared),
                   let command = context.queue.makeCommandBuffer(), let encoder = command.makeComputeCommandEncoder() else {
-                throw ShaderToolError("Unable to allocate compute buffers or encoder")
+                throw ShaderRuntimeError("Unable to allocate compute buffers or encoder")
             }
             encoder.setComputePipelineState(pipeline)
             encoder.setBuffer(inputBuffer, offset: 0, index: 0)
@@ -81,7 +83,7 @@ enum RegressionProbe {
             encoder.dispatchThreads(MTLSize(width: samples.count, height: 1, depth: 1),
                                     threadsPerThreadgroup: MTLSize(width: pipeline.threadExecutionWidth, height: 1, depth: 1))
             encoder.endEncoding(); command.commit(); command.waitUntilCompleted()
-            guard command.status == .completed else { throw ShaderToolError(command.error?.localizedDescription ?? "Compute failed") }
+            guard command.status == .completed else { throw ShaderRuntimeError(command.error?.localizedDescription ?? "Compute failed") }
             let pointer = outputBuffer.contents().bindMemory(to: UInt32.self, capacity: samples.count)
             result["seeds"] = Array(UnsafeBufferPointer(start: pointer, count: samples.count))
         } else {

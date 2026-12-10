@@ -34,16 +34,16 @@ public enum ShaderLibraryTool {
     }
     private static func checkedIdentity(artifact: URL?, lock: URL?) throws -> Lock {
         guard let artifact, let lock else {
-            throw ShaderToolError("Bundled shader checker is missing. Reinstall the CLI with its resource bundle.")
+            throw ShaderRuntimeError("Bundled shader checker is missing. Reinstall the CLI with its resource bundle.")
         }
         let pin = try JSONDecoder().decode(Lock.self, from: Data(contentsOf: lock))
         guard pin.repository == "hbmartin/HolodeckShaderCheck", pin.interfaceVersion == 1,
               pin.version.range(of: "^1\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$", options: .regularExpression) != nil,
               CatalogHash.isSHA(pin.sourceCommit, length: 40), CatalogHash.isSHA(pin.sha256) else {
-            throw ShaderToolError("Bundled shader checker interface/version is incompatible.")
+            throw ShaderRuntimeError("Bundled shader checker interface/version is incompatible.")
         }
         let digest = CatalogHash.sha256(try Data(contentsOf: artifact))
-        guard digest == pin.sha256 else { throw ShaderToolError("Bundled shader checker checksum does not match its lock.") }
+        guard digest == pin.sha256 else { throw ShaderRuntimeError("Bundled shader checker checksum does not match its lock.") }
         return pin
     }
 
@@ -52,9 +52,9 @@ public enum ShaderLibraryTool {
             let bundle = resources
             let artifact = bundle?.url(forResource: "shader_checker", withExtension: "pyz")
             let pin = try checkedIdentity(artifact: artifact, lock: bundle?.url(forResource: "shader_checker.lock", withExtension: "json"))
-            guard let artifact else { throw ShaderToolError("Bundled shader checker is missing") }
+            guard let artifact else { throw ShaderRuntimeError("Bundled shader checker is missing") }
             if arguments.first == "artifact-info" {
-                guard arguments == ["artifact-info", "--json"] else { throw ShaderToolError("Usage: library artifact-info --json") }
+                guard arguments == ["artifact-info", "--json"] else { throw ShaderRuntimeError("Usage: library artifact-info --json") }
                 var data = try JSONEncoder().encode(pin); data.append(10)
                 FileHandle.standardOutput.write(data)
                 return
@@ -62,18 +62,18 @@ public enum ShaderLibraryTool {
             var args = arguments
             var python = "/usr/bin/python3"
             if let index = args.firstIndex(of: "--python") {
-                guard index + 1 < args.count else { throw ShaderToolError("--python requires an absolute executable path") }
+                guard index + 1 < args.count else { throw ShaderRuntimeError("--python requires an absolute executable path") }
                 python = args[index + 1]
                 args.removeSubrange(index...index + 1)
             }
             guard python.hasPrefix("/"), FileManager.default.isExecutableFile(atPath: python) else {
-                throw ShaderToolError("--python requires an absolute executable path")
+                throw ShaderRuntimeError("--python requires an absolute executable path")
             }
             guard !args.contains("--python"), !args.contains("--shader-tool") else {
-                throw ShaderToolError("Duplicate --python or an overridden native GPU backend is unsupported")
+                throw ShaderRuntimeError("Duplicate --python or an overridden native GPU backend is unsupported")
             }
             if args.first == "render" || args.contains("--gpu") || args.contains("--gpu-only") {
-                guard let executable = Bundle.main.executableURL else { throw ShaderToolError("Cannot locate native GPU backend") }
+                guard let executable = Bundle.main.executableURL else { throw ShaderRuntimeError("Cannot locate native GPU backend") }
                 args += ["--shader-tool", executable.resolvingSymlinksInPath().path]
             }
             let nullInput = open("/dev/null", O_RDONLY)

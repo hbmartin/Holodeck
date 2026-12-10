@@ -29,7 +29,7 @@ final class ShaderLibraryToolTests: XCTestCase {
             if leader?.isCurrent == true { owned.formUnion(try RequestProcessIdentity.checkedGroup(process.processIdentifier)) }
             if Date() >= deadline {
                 RequestProcessIdentity.signal(Array(owned),SIGKILL); process.waitUntilExit()
-                throw ShaderToolError("Test subprocess timed out after \(timeout) seconds")
+                throw ShaderRuntimeError("Test subprocess timed out after \(timeout) seconds")
             }
             RunLoop.current.run(until: Date().addingTimeInterval(0.01))
         }

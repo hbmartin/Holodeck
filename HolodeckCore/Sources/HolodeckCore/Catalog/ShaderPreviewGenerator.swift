@@ -37,15 +37,15 @@ public actor ShaderPreviewGenerator {
         if let size = try? pngURL.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= CatalogLimits.previewBytes,
            let png = try? Data(contentsOf: pngURL),
            let hash = try? String(contentsOf: hashURL, encoding: .utf8),
-           CatalogHash.sha256(png) == hash, ShaderPNG.isValid(png) {
+           CatalogHash.sha256(png) == hash, PreviewPNG.isValid(png) {
             return GeneratedShaderPreview(png: png, cacheKey: key, diagnostic: nil)
         }
         let png: Data
         do {
             png = try await render(source)
-            guard ShaderPNG.isValid(png) else { throw ShaderToolError("Renderer returned an invalid preview PNG") }
+            guard PreviewPNG.isValid(png) else { throw ShaderRuntimeError("Renderer returned an invalid preview PNG") }
         } catch {
-            return GeneratedShaderPreview(png: try ShaderPNG.gradient(colors: colors), cacheKey: key,
+            return GeneratedShaderPreview(png: try PreviewPNG.gradient(colors: colors), cacheKey: key,
                 diagnostic: error.localizedDescription)
         }
         // Disk failures reject reload, rather than being mislabeled as rendering failures.
