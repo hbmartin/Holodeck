@@ -1,7 +1,7 @@
 import Foundation
 import Metal
 import XCTest
-@testable import HolodeckCore
+import MetalShaderRuntime
 
 final class ShaderCompilerTests: XCTestCase {
     func testActualPipelineInterfaceMismatchIsASourceDefect() throws {

@@ -1,6 +1,7 @@
 #if os(macOS)
 import Foundation
 import Darwin
+import MetalShaderRuntime
 
 /// Preserve checker status codes across the native CLI process boundary.
 public struct ShaderCheckerExit: Error {

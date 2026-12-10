@@ -20,6 +20,8 @@
 		A1000000000000000000000C /* ConcurrencyExtras in Frameworks */ = {isa = PBXBuildFile; productRef = A1000000000000000000000D /* ConcurrencyExtras */; };
 		B0000000000000000000000C /* HolodeckCore */ = {isa = PBXBuildFile; productRef = B00000000000000000000002; };
 		B0000000000000000000000D /* HolodeckCore */ = {isa = PBXBuildFile; productRef = B00000000000000000000003; };
+		B00000000000000000000012 /* MetalShaderRuntime in Frameworks */ = {isa = PBXBuildFile; productRef = B00000000000000000000011 /* MetalShaderRuntime */; };
+		B00000000000000000000014 /* MetalShaderRuntime in Frameworks */ = {isa = PBXBuildFile; productRef = B00000000000000000000013 /* MetalShaderRuntime */; };
 		C0000000000000000000006E = {isa = PBXBuildFile; productRef = C0000000000000000000006D; };
 		C000000000000000000000D3 = {isa = PBXBuildFile; fileRef = A20000000000000000000003; };
 /* End PBXBuildFile section */
@@ -92,6 +94,7 @@
 				A10000000000000000000001 /* Dependencies in Frameworks */,
 				A10000000000000000000006 /* IssueReporting in Frameworks */,
 				B0000000000000000000000C /* HolodeckCore */,
+				B00000000000000000000012 /* MetalShaderRuntime in Frameworks */,
 				D10000000000000000000001 /* Sentry-Static in Frameworks */,
 			);
 		};
@@ -102,6 +105,7 @@
 				A10000000000000000000007 /* Clocks in Frameworks */,
 				A1000000000000000000000C /* ConcurrencyExtras in Frameworks */,
 				B0000000000000000000000D /* HolodeckCore */,
+				B00000000000000000000014 /* MetalShaderRuntime in Frameworks */,
 			);
 		};
 		24051A673076DFD9003E9983 /* Frameworks */ = {
@@ -161,6 +165,7 @@
 				A10000000000000000000003 /* Dependencies */,
 				A10000000000000000000008 /* IssueReporting */,
 				B00000000000000000000002 /* HolodeckCore */,
+				B00000000000000000000011 /* MetalShaderRuntime */,
 				D10000000000000000000003 /* Sentry-Static */,
 			);
 			productName = Holodeck;
@@ -189,6 +194,7 @@
 				A10000000000000000000009 /* Clocks */,
 				A1000000000000000000000D /* ConcurrencyExtras */,
 				B00000000000000000000003 /* HolodeckCore */,
+				B00000000000000000000013 /* MetalShaderRuntime */,
 			);
 			productName = HolodeckTests;
 			productReference = 24051A603076DFD9003E9983 /* HolodeckTests.xctest */;
@@ -267,6 +273,7 @@
 				A1000000000000000000000B /* XCRemoteSwiftPackageReference "swift-clocks" */,
 				A1000000000000000000000E /* XCRemoteSwiftPackageReference "swift-concurrency-extras" */,
 				B00000000000000000000001 /* HolodeckCore */,
+				B00000000000000000000010 /* MetalShaderRuntime */,
 				D10000000000000000000005 /* XCRemoteSwiftPackageReference "sentry-apple-binaries" */,
 			);
 			preferredProjectObjectVersion = 77;
@@ -806,10 +813,13 @@
 		B00000000000000000000002 /* HolodeckCore */ = {isa = XCSwiftPackageProductDependency; package = B00000000000000000000001; productName = HolodeckCore; };
 		B00000000000000000000003 /* HolodeckCore */ = {isa = XCSwiftPackageProductDependency; package = B00000000000000000000001; productName = HolodeckCore; };
 		C0000000000000000000006D = {isa = XCSwiftPackageProductDependency; package = B00000000000000000000001; productName = HolodeckCore; };
+		B00000000000000000000011 /* MetalShaderRuntime */ = {isa = XCSwiftPackageProductDependency; package = B00000000000000000000010; productName = MetalShaderRuntime; };
+		B00000000000000000000013 /* MetalShaderRuntime */ = {isa = XCSwiftPackageProductDependency; package = B00000000000000000000010; productName = MetalShaderRuntime; };
 /* End XCSwiftPackageProductDependency section */
 
 /* Begin XCLocalSwiftPackageReference section */
 		B00000000000000000000001 /* HolodeckCore */ = {isa = XCLocalSwiftPackageReference; relativePath = HolodeckCore; };
+		B00000000000000000000010 /* MetalShaderRuntime */ = {isa = XCLocalSwiftPackageReference; relativePath = Packages/MetalShaderRuntime; };
 /* End XCLocalSwiftPackageReference section */
 	};
 	rootObject = 24051A403076DFD7003E9983 /* Project object */;

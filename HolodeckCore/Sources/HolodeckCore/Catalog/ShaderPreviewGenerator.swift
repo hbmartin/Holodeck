@@ -1,5 +1,6 @@
 #if os(macOS)
 import Foundation
+import MetalShaderRuntime
 
 public struct GeneratedShaderPreview: Sendable {
     public let png: Data

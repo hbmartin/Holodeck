@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import Metal
+import MetalShaderRuntime
 
 /// Request screenshots use a fixed 1280×720 canvas and request-specific error wording.
 nonisolated enum RequestScreenshot {

@@ -2,6 +2,7 @@
 import CoreGraphics
 import Foundation
 import ImageIO
+import MetalShaderRuntime
 
 /// Catalog preview images: 1280×720 PNGs within the catalog size limit.
 enum PreviewPNG {

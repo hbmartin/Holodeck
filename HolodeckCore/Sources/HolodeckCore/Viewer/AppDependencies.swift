@@ -3,6 +3,7 @@ import Foundation
 import IssueReporting
 import MetalKit
 import QuartzCore
+import MetalShaderRuntime
 
 nonisolated public enum RendererStartupError: LocalizedError {
     case metalUnavailable, initializationFailed

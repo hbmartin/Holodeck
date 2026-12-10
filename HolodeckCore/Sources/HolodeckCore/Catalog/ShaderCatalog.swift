@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import MetalShaderRuntime
 
 nonisolated public struct SceneDiscovery: Codable, Sendable, Equatable {
     public var tags: [String]

@@ -1,6 +1,7 @@
 #if os(macOS)
 import Foundation
 import Metal
+import MetalShaderRuntime
 
 /// `render SOURCE OUTPUT [--width N --height N --time SECONDS]`: renders one frame of a
 /// Metal source library offscreen and writes it as an sRGB PNG.

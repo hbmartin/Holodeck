@@ -1,6 +1,7 @@
 import Dependencies
 import Foundation
 import Observation
+import MetalShaderRuntime
 
 @MainActor
 public protocol SceneRendering: AnyObject {

@@ -2,6 +2,7 @@
 import Foundation
 import CoreFoundation
 import Metal
+import MetalShaderRuntime
 
 /// Runs regression samples through a shader library: `regressionProbe` compute seeds or rendered RGBA32F frames.
 public enum RegressionProbe {

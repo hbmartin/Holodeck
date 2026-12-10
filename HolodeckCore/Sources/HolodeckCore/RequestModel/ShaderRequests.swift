@@ -1,5 +1,6 @@
 import Foundation
 import ImageIO
+import MetalShaderRuntime
 
 nonisolated public struct ShaderRequestContext: Codable, Sendable, Equatable {
     private static let maximumDrawableDimension = 32_768

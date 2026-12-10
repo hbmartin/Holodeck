@@ -1,5 +1,7 @@
 #if os(macOS)
 import Foundation
+import MetalShaderRuntime
+import MetalShaderRuntimeCLI
 
 public enum ShaderTool {
     public static let version = "1.1.0"

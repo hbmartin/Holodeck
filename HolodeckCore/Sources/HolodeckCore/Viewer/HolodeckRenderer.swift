@@ -1,6 +1,7 @@
 import Dependencies
 import Foundation
 import MetalKit
+@_spi(Testing) import MetalShaderRuntime
 
 /// Holodeck renders catalog shaders.
 public typealias Renderer = ShaderRenderer<ShaderDefinition>

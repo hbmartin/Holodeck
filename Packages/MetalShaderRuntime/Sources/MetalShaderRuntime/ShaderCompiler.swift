@@ -1,3 +1,4 @@
+import Foundation
 import Metal
 
 nonisolated public enum ShaderCompilationError: LocalizedError {
@@ -11,8 +12,9 @@ nonisolated public enum ShaderCompilationError: LocalizedError {
         return native.domain == MTLLibraryErrorDomain && native.code == MTLLibraryError.compileFailure.rawValue
     }
 
+    /// Wraps known vertex/fragment interface diagnostics as ``pipelineInterface(_:)``; other errors pass through.
     /// Driver error domains/codes vary by GPU. Only known interface diagnostics are source defects.
-    static func pipelineError(_ error: Error) -> Error {
+    public static func pipelineError(_ error: Error) -> Error {
         let native = error as NSError, diagnostic = native.localizedDescription.lowercased()
         if diagnostic.contains("output of type"), diagnostic.contains("not compatible with"), diagnostic.contains("color attachment") {
             return ShaderCompilationError.pipelineInterface(native)
