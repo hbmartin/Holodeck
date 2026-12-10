@@ -9,7 +9,11 @@ ROOT = Path(__file__).resolve().parents[1]
 DRIVER = r'''
 import Foundation
 import Darwin
-@testable import HolodeckCore
+import HolodeckCore
+@testable import HolodeckCatalog
+@testable import HolodeckHost
+@testable import HolodeckLAN
+@testable import HolodeckRequestModel
 nonisolated enum ProfileDelay {
  static let seconds = Double(CommandLine.arguments[5])! / 1000
  static func pause() { if seconds > 0 { Thread.sleep(forTimeInterval: seconds) } }
@@ -54,7 +58,7 @@ final class Counter: @unchecked Sendable {
  @MainActor static func main()async throws {
   let samples=Int(CommandLine.arguments[1])!,stages=Int(CommandLine.arguments[2])!,python=CommandLine.arguments[3]
   let rootURL=URL(fileURLWithPath:CommandLine.arguments[4]),fm=FileManager.default
-  let fixture=try JSONDecoder().decode(CatalogSnapshot.self,from:Data(contentsOf:rootURL.appendingPathComponent("HolodeckCore/Tests/HolodeckCoreTests/TestSupport/CatalogFixture.json")))
+  let fixture=try JSONDecoder().decode(CatalogSnapshot.self,from:Data(contentsOf:rootURL.appendingPathComponent("HolodeckCore/Tests/HolodeckTestSupport/TestSupport/CatalogFixture.json")))
   let shader=try fixture.validated().initialShader,png=try RequestScreenshot.encode(pixels:Data([0,0,0,255]),width:1,height:1,bytesPerRow:4)
   let context=ShaderRequestContext(shader:shader,screenshot:png,animationTime:1,width:1280,height:720)
   var results:[[String:Any]]=[]
@@ -120,6 +124,16 @@ final class Counter: @unchecked Sendable {
 '''
 
 
+def baseline_source(sha, name):
+    """Reads a Host source file at the baseline, before or after HolodeckCore split into modules."""
+    for folder in ('HolodeckCore/Sources/HolodeckCore', 'HolodeckCore/Sources/HolodeckHost'):
+        try:
+            return subprocess.check_output(['git', 'show', f'{sha}:{folder}/{name}'], cwd=ROOT, text=True, stderr=subprocess.DEVNULL)
+        except subprocess.CalledProcessError:
+            continue
+    raise SystemExit(f'{name} is missing at baseline {sha}')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--baseline', default='5f44344791ae6044d94538bf8f631d6a2d30051d')
@@ -134,11 +148,11 @@ def main():
     if not (product / 'libHolodeckCore.a').exists():
         parser.error('Build and test HolodeckCore in Release first')
     baseline_sha = subprocess.check_output(['git', 'rev-parse', '--verify', '--end-of-options', args.baseline + '^{commit}'], cwd=ROOT, text=True).strip()
-    original = subprocess.check_output(['git', 'show', baseline_sha + ':HolodeckCore/Sources/HolodeckCore/ShaderRequestService.swift'], cwd=ROOT, text=True)
+    original = baseline_source(baseline_sha, 'ShaderRequestService.swift')
     actor = original[original.index('public actor ShaderRequestService {'):]
     actor = actor.replace('ShaderRequestService', 'BaselineShaderRequestService').replace('RequestPersistence', 'BaselineRequestPersistence')
     actor = actor.replace('let receipt = RecordReceipt()', 'BaselineTicketCounter.increment(); let receipt = RecordReceipt()')
-    persistence = subprocess.check_output(['git', 'show', baseline_sha + ':HolodeckCore/Sources/HolodeckCore/RequestPersistence.swift'], cwd=ROOT, text=True).replace('RequestPersistence', 'BaselineRequestPersistence')
+    persistence = baseline_source(baseline_sha, 'RequestPersistence.swift').replace('RequestPersistence', 'BaselineRequestPersistence')
     # Instrument the reviewed writer without changing its read/write decisions.
     if 'private let metrics' not in persistence:
         persistence = persistence.replace('private var encodings = 0', 'private var encodings = 0; private var reads = 0')
@@ -151,7 +165,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='holodeck-persistence-profile-') as temporary:
         folder = Path(temporary)
         baseline = folder / 'baseline.swift'
-        baseline.write_text('#if os(macOS)\nimport Foundation\nimport Darwin\n@testable import HolodeckCore\n' + actor + '\n' + persistence)
+        baseline.write_text('#if os(macOS)\nimport Foundation\nimport Darwin\nimport HolodeckCore\n' + '@testable import HolodeckCatalog\n@testable import HolodeckHost\n@testable import HolodeckLAN\n@testable import HolodeckRequestModel\n' + actor + '\n' + persistence)
         driver = folder / 'profile.swift'; driver.write_text(DRIVER)
         executable = folder / 'profile'
         sdk = subprocess.check_output(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip()

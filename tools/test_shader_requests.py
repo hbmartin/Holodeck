@@ -28,7 +28,7 @@ import unittest
 import uuid
 import zlib
 
-SCRIPT = Path(__file__).resolve().parents[1] / 'HolodeckCore/Sources/HolodeckCore/Resources/shader_requests.py'
+SCRIPT = Path(__file__).resolve().parents[1] / 'HolodeckCore/Sources/HolodeckHost/Resources/shader_requests.py'
 spec = importlib.util.spec_from_file_location('shader_requests', SCRIPT)
 worker_module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(worker_module)

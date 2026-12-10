@@ -27,7 +27,7 @@ flowchart LR
 | `CatalogService` | Retrieve and validate complete catalogs, coalesce refreshes, atomically cache sources, and independently cache previews. |
 | `ViewerSession`, `ShaderCompiler`, `Renderer` | Apply platform playback policy, compile selected Metal sources, and preserve working playback during updates or selection failures. |
 
-The shared request interface is defined in [CatalogSource.swift](../HolodeckCore/Sources/HolodeckCore/CatalogSource.swift):
+The shared request interface is defined in [CatalogSource.swift](../HolodeckCore/Sources/HolodeckCatalog/CatalogSource.swift):
 
 ```swift
 enum CatalogRequest: Codable, Sendable, Equatable {
@@ -116,7 +116,7 @@ Paths below are relative to the platform's application-support and cache directo
 
 Restoration and existing-publication verification share the serial I/O worker. Installation and lease transitions stay on the catalog actor. Stage ownership uses UUID names, with one orphan scan at startup and before each reload; failed deletions retry at later scans. Concurrent app-instance coordination is not provided.
 
-Implementation: [DirectoryCatalog.swift](../HolodeckCore/Sources/HolodeckCore/DirectoryCatalog.swift), [Mac folder/settings ownership](../HolodeckMac/ShaderLibrarySettings.swift), and [CatalogService.swift](../HolodeckCore/Sources/HolodeckCore/CatalogService.swift).
+Implementation: [DirectoryCatalog.swift](../HolodeckCore/Sources/HolodeckCatalog/DirectoryCatalog.swift), [Mac folder/settings ownership](../HolodeckMac/ShaderLibrarySettings.swift), and [CatalogService.swift](../HolodeckCore/Sources/HolodeckCatalog/CatalogService.swift).
 
 ## Discovery, selection, and lifecycle
 
@@ -140,7 +140,7 @@ The Mac server starts after a valid library is available, continues with the vie
 
 Connection attempts and callbacks carry IDs so superseded work cannot clear a newer connection. Successful authentication increments a connection generation; the TV observes it and requests a forced refresh, which the viewer queues after any existing pass.
 
-Implementation: [LocalDiscovery.swift](../HolodeckCore/Sources/HolodeckCore/LocalDiscovery.swift), [LocalCatalogClient.swift](../HolodeckCore/Sources/HolodeckCore/LocalCatalogClient.swift), and [TV lifecycle/UI](../Holodeck/GameViewController.swift). Apple's [multicast flag documentation](https://developer.apple.com/documentation/dnssd/kdnsserviceflagsforcemulticast) and [local-network privacy guidance](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy) provide platform background.
+Implementation: [LocalDiscovery.swift](../HolodeckCore/Sources/HolodeckLAN/LocalDiscovery.swift), [LocalCatalogClient.swift](../HolodeckCore/Sources/HolodeckLAN/LocalCatalogClient.swift), and [TV lifecycle/UI](../Holodeck/GameViewController.swift). Apple's [multicast flag documentation](https://developer.apple.com/documentation/dnssd/kdnsserviceflagsforcemulticast) and [local-network privacy guidance](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy) provide platform background.
 
 ## TLS, approval, and authentication
 
@@ -195,7 +195,7 @@ All use the service named in the storage table. TV items use `kSecAttrAccessible
 
 **Revoke** persists removal of the approval and cancels matching authenticated sessions. Every asset request checks authorization before and after reading the snapshot. Cached TV content is not erased. On rejection the TV removes the saved token while retaining the selected Mac and pin; older pairing records with required tokens still decode. Declined or revoked access requires a new approved pairing; **Check for Scene Updates** can explicitly retry. A changed pin fails closed, and **Change Mac** followed by selecting that host explicitly requests repair and a fresh approval. Switching to another host likewise requires its own pairing. Only one selected Mac pairing is persisted by the current client.
 
-Implementation: [LocalCatalogServer.swift](../HolodeckCore/Sources/HolodeckCore/LocalCatalogServer.swift), [client pairing](../HolodeckCore/Sources/HolodeckCore/LocalCatalogClient.swift), and [LocalTransport.swift](../HolodeckCore/Sources/HolodeckCore/LocalTransport.swift).
+Implementation: [LocalCatalogServer.swift](../HolodeckCore/Sources/HolodeckHost/LocalCatalogServer.swift), [client pairing](../HolodeckCore/Sources/HolodeckLAN/LocalCatalogClient.swift), and [LocalTransport.swift](../HolodeckCore/Sources/HolodeckLAN/LocalTransport.swift).
 
 ## Protocol v1
 
@@ -336,7 +336,7 @@ Preview requests coalesce by hash and decoded-image size. Validated encoded byte
 
 Protocol version 2 and local manifest/cache format 2 require both apps to update. Version-1 peers report incompatibility; there is no negotiation or migration of older local snapshots. An updated, reachable Mac is required to repopulate those caches. Healthy format-2 snapshots remain usable offline; generated-preview caches and pairing credentials are retained. Revocation affects future downloads, not cached playback. tvOS may evict cache files, after which an approved, available Mac is needed to download again.
 
-Implementation: [CatalogService.swift](../HolodeckCore/Sources/HolodeckCore/CatalogService.swift), [ViewerSession.swift](../HolodeckCore/Sources/HolodeckCore/ViewerSession.swift), and [ShaderCompiler.swift](../HolodeckCore/Sources/HolodeckCore/ShaderCompiler.swift).
+Implementation: [CatalogService.swift](../HolodeckCore/Sources/HolodeckCatalog/CatalogService.swift), [ViewerSession.swift](../HolodeckCore/Sources/HolodeckViewer/ViewerSession.swift), and [ShaderCompiler.swift](../Packages/MetalShaderRuntime/Sources/MetalShaderRuntime/ShaderCompiler.swift).
 
 ## Developer setup and testing
 
