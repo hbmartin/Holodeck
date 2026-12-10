@@ -7,6 +7,10 @@ import ConcurrencyExtras
 import Sentry
 @testable import Holodeck
 @testable import HolodeckCore
+@testable import HolodeckCatalog
+@testable import HolodeckRequestModel
+@testable import HolodeckViewer
+@testable import HolodeckLAN
 
 @MainActor
 final class HolodeckTests: XCTestCase {

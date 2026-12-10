@@ -1,0 +1,230 @@
+import XCTest
+import Metal
+import Dependencies
+import MetalShaderRuntime
+@testable import HolodeckCatalog
+import HolodeckTestSupport
+
+@MainActor
+final class CatalogTests: XCTestCase {
+    func testFirstLaunchHasNoCatalogAndCanRetryImmediatelyAfterNetworkFailure() async throws {
+        let box = CatalogTestBox()
+        let expected = CatalogTestFixtures.candidate()
+        let service = try CatalogTestFixtures.makeService(expected, box: box, cached: false)
+        XCTAssertNil(service.initialCatalog)
+        let responses = box.responseFiles
+        box.setResponses([:])
+        do { _ = try await service.refresh(); XCTFail("Offline first launch must fail") } catch {}
+        let empty = await service.current()
+        XCTAssertNil(empty)
+        XCTAssertNil(box.files["snapshot.json"])
+        box.setResponses(responses)
+        let downloaded = try await service.refresh()
+        XCTAssertEqual(downloaded?.shaders.count, 8)
+        XCTAssertEqual(downloaded?.publicationRevision, expected.publicationRevision)
+        XCTAssertNotNil(box.files["snapshot.json"])
+    }
+    func testCachedCatalogAndEveryPreviewValidateOffline() async throws {
+        let snapshot = TestCatalog.snapshot
+        try snapshot.validate()
+        let service = CatalogService(storage: TestCatalog.storage, enabled: false)
+        let cached = await service.current()
+        XCTAssertEqual(cached?.shaders.count, 8)
+        let refreshed = try await service.refresh()
+        XCTAssertNil(refreshed)
+        for shader in try snapshot.validated().shaders {
+            let preview = try XCTUnwrap(shader.preview)
+            let data = try await service.preview(preview)
+            XCTAssertEqual(CatalogHash.sha256(data), preview.hash)
+        }
+    }
+    func testMalformedManifestAndIncompleteSourcesAreRejected() throws {
+        var mutations: [CatalogSnapshot] = []
+        var value = CatalogTestFixtures.candidate(); value.manifest.schemaVersion = 2; mutations.append(value)
+        value = CatalogTestFixtures.candidate(); value.manifest.defaultShaderID = "missing"; mutations.append(value)
+        value = CatalogTestFixtures.candidate(); value.manifest.shaders.append(value.manifest.shaders[0]); mutations.append(value)
+        value = CatalogTestFixtures.candidate(); value.manifest.shaders[0].colors = [[0, 1]]; mutations.append(value)
+        value = CatalogTestFixtures.candidate(); value.manifest.shaders[0].updatedAt = "yesterday"; mutations.append(value)
+        value = CatalogTestFixtures.candidate(); value.manifest.shaders[0].sourcePath = "../secret"; mutations.append(value)
+        value = CatalogTestFixtures.candidate(); value.manifest.shaders[0].previewPath = "https://example.com/image.png"; mutations.append(value)
+        value = CatalogTestFixtures.candidate(); value.sources["plasma"] = "corrupt"; mutations.append(value)
+        value = CatalogTestFixtures.candidate(); value.sources.removeValue(forKey: "aurora"); mutations.append(value)
+        for invalid in mutations { XCTAssertThrowsError(try invalid.validate()) }
+    }
+    func testNinthShaderPublishesAtomicallyAndUsesPinnedRevision() async throws {
+        let expected = CatalogTestFixtures.candidate(ninth: true)
+        let box = CatalogTestBox()
+        let service = try CatalogTestFixtures.makeService(expected, box: box)
+        let updated = try await service.refresh()
+        XCTAssertEqual(updated?.shaders.count, 9)
+        let current = await service.current()
+        XCTAssertEqual(current?.publicationRevision, expected.publicationRevision)
+        let data = try XCTUnwrap(box.files["snapshot.json"])
+        let persisted = try JSONDecoder().decode(CatalogSnapshot.self, from: data)
+        try persisted.validate()
+        XCTAssertEqual(try persisted.validated().shaders.last?.id, "ninth-shader")
+        let urls = box.urls
+        XCTAssertEqual(urls.count, 11)
+        XCTAssertTrue(urls.dropFirst().allSatisfy { request in
+            if case .asset(let revision, _) = request { return revision == expected.publicationRevision }; return false
+        })
+    }
+    func testInvalidSourceAndInterruptedWriteRetainPreviousSnapshot() async throws {
+        for writeFails in [false, true] {
+            var expected = CatalogTestFixtures.candidate()
+            if !writeFails { expected.sources["aurora"] = "corrupt download" }
+            let box = CatalogTestBox()
+            if writeFails {
+                try box.storage.write("snapshot.json", JSONEncoder().encode(TestCatalog.snapshot))
+            }
+            let previousFile = box.files["snapshot.json"]
+            box.failWrites = writeFails
+            let service = try CatalogTestFixtures.makeService(expected, box: box)
+            do { _ = try await service.refresh(); XCTFail("Invalid publication must fail") } catch {}
+            let current = await service.current()
+            XCTAssertEqual(current?.publicationRevision, TestCatalog.snapshot.publicationRevision)
+            XCTAssertEqual(box.files["snapshot.json"], previousFile)
+        }
+    }
+    func testMissingSourceAndNetworkFailureKeepOfflineCatalog() async throws {
+        var expected = CatalogTestFixtures.candidate(); expected.sources.removeValue(forKey: "waves")
+        let box = CatalogTestBox()
+        let service = try CatalogTestFixtures.makeService(expected, box: box)
+        do { _ = try await service.refresh(); XCTFail("Missing source must fail") } catch {}
+        let current = await service.current()
+        XCTAssertEqual(current?.shaders.count, 8)
+        XCTAssertNil(box.files["snapshot.json"])
+        let offline = CatalogService(source: box.source, storage: TestCatalog.storage)
+        box.setResponses([:])
+        do { _ = try await offline.refresh(); XCTFail("Offline refresh must fail") } catch {}
+        let fallback = await offline.current()
+        XCTAssertEqual(fallback?.initialShader.id, "plasma")
+    }
+    func testStartupUsesValidCacheAndRejectsCorruptCache() async throws {
+        let cached = CatalogTestFixtures.candidate(ninth: true)
+        let box = CatalogTestBox()
+        try box.storage.write("snapshot.json", JSONEncoder().encode(cached))
+        let service = CatalogService(storage: box.storage, enabled: false)
+        let current = await service.current()
+        XCTAssertEqual(current?.shaders.count, 9)
+        try box.storage.write("snapshot.json", Data("interrupted JSON".utf8))
+        let fallback = CatalogService(storage: box.storage, enabled: false)
+        let missing = await fallback.current()
+        XCTAssertNil(missing)
+    }
+    func testRefreshThrottlesAndUnchangedPublicationSkipsAssets() async throws {
+        let box = CatalogTestBox()
+        let service = try CatalogTestFixtures.makeService(TestCatalog.snapshot, box: box)
+        let unchanged = try await service.refresh()
+        XCTAssertNil(unchanged)
+        XCTAssertEqual(box.urls.count, 1)
+        let throttled = try await service.refresh()
+        XCTAssertNil(throttled)
+        XCTAssertEqual(box.urls.count, 1)
+        await box.clock.advance(by: .seconds(899))
+        _ = try await service.refresh()
+        XCTAssertEqual(box.urls.count, 1)
+        await box.clock.advance(by: .seconds(1))
+        _ = try await service.refresh()
+        XCTAssertEqual(box.urls.count, 2)
+    }
+    func testConcurrentRefreshDoesNotStartDuplicateDownloads() async throws {
+        let gate = PreviewRequestGate()
+        let service = CatalogService(
+                                     source: CatalogSource(kind: .standard) { url, _ in await gate.image(url.lastPathComponent) },
+                                     storage: TestCatalog.storage)
+        let first = Task { try await service.refresh() }
+        await gate.waitForRequest("head")
+        let concurrent = Task { try await service.refresh() }
+        let reference = Data("{\"revision\":\"\(TestCatalog.snapshot.publicationRevision)\"}".utf8)
+        await gate.complete("head", data: reference)
+        let result = try await first.value
+        let secondResult = try await concurrent.value
+        XCTAssertNil(result)
+        XCTAssertNil(secondResult)
+    }
+    func testForcedRefreshBypassesThrottle() async throws {
+        let box = CatalogTestBox()
+        let service = try CatalogTestFixtures.makeService(TestCatalog.snapshot, box: box)
+        _ = try await service.refresh()
+        _ = try await service.refresh()
+        XCTAssertEqual(box.urls.count, 1)
+        _ = try await service.refresh(force: true)
+        XCTAssertEqual(box.urls.count, 2)
+    }
+
+    func testConcurrentRefreshCallersReceiveSamePublication() async throws {
+        let expected = CatalogTestFixtures.candidate()
+        let gate = PreviewRequestGate()
+        let box = CatalogTestBox()
+        _ = try CatalogTestFixtures.makeService(expected, box: box)
+        let network = box.source
+        let service = CatalogService(source: CatalogSource(kind: .standard) { url, limit in
+            if url.isHead { return await gate.image("head") }
+            return try await network.get(url, limit)
+        }, storage: TestCatalog.storage)
+        let first = Task { try await service.refresh() }
+        await gate.waitForRequest("head")
+        let second = Task { try await service.refresh(force: true) }
+        // Let the second caller enter the actor before completing the reference request.
+        await Task.yield()
+        await gate.complete("head", data: Data("{\"revision\":\"\(expected.publicationRevision)\"}".utf8))
+        let firstResult = try await first.value
+        let secondResult = try await second.value
+        XCTAssertEqual(firstResult?.publicationRevision, expected.publicationRevision)
+        XCTAssertEqual(secondResult?.publicationRevision, expected.publicationRevision)
+        XCTAssertEqual(box.urls.count, 9)
+    }
+
+    func testFailedRefreshIsAlsoThrottled() async throws {
+        let box = CatalogTestBox()
+        let service = try CatalogTestFixtures.makeService(CatalogTestFixtures.candidate(), box: box)
+        box.setResponses([:])
+        do { _ = try await service.refresh(); XCTFail("Expected failure") } catch {}
+        let retry = try await service.refresh()
+        XCTAssertNil(retry)
+        XCTAssertEqual(box.urls.count, 1)
+        await box.clock.advance(by: .seconds(899))
+        let stillThrottled = try await service.refresh()
+        XCTAssertNil(stillThrottled)
+        XCTAssertEqual(box.urls.count, 1)
+        await box.clock.advance(by: .seconds(1))
+        do { _ = try await service.refresh(); XCTFail("Eligible failed attempts must check again") } catch {}
+        XCTAssertEqual(box.urls.count, 2)
+    }
+    func testPreviewHashFailureCacheReuseAndUnavailableImage() async throws {
+        let box = CatalogTestBox()
+        let image = Data([137, 80, 78, 71, 13, 10, 26, 10] + Array("test-image".utf8))
+        let preview = ShaderPreview(path: "previews/test.png", hash: CatalogHash.sha256(image), publicationRevision: CatalogTestFixtures.candidate().publicationRevision)
+        let service = CatalogService(source: box.source, storage: box.storage)
+        box.setResponses(["/previews/test.png": Data("corrupt".utf8)])
+        do { _ = try await service.preview(preview); XCTFail("Bad image hash must fail") } catch {}
+        XCTAssertTrue(box.files.isEmpty)
+        box.setResponses(["/previews/test.png": image])
+        let revised = ShaderPreview(path: preview.path, hash: preview.hash, publicationRevision: String(repeating: "d", count: 40))
+        let downloaded = try await service.preview(revised)
+        XCTAssertEqual(downloaded, image)
+        let count = box.urls.count
+        let reads = box.storageReads.count
+        box.setResponses([:])
+        let cached = try await service.preview(preview)
+        XCTAssertEqual(cached, image)
+        XCTAssertEqual(box.urls.count, count)
+        XCTAssertEqual(box.storageReads.count, reads, "Memory hits must skip disk validation")
+        let missing = ShaderPreview(path: "previews/missing.png", hash: String(repeating: "b", count: 64), publicationRevision: preview.publicationRevision)
+        do { _ = try await service.preview(missing); XCTFail("Missing image must fail") } catch {}
+    }
+    func testPipelineCacheRecompilesSameIDWithChangedSource() async throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let compiler = ShaderCompiler(device: device)
+        let first = TestCatalog.initialShader
+        var revised = ShaderDefinition(id: first.id, title: first.title, category: first.category,
+                                       description: first.description, colors: first.colors, source: first.source + "\n// revision\n")
+        revised.updatedAt = Date()
+        let pipeline = try await compiler.pipeline(for: first)
+        let updated = try await compiler.pipeline(for: revised)
+        XCTAssertFalse(pipeline === updated)
+        let reused = try await compiler.pipeline(for: revised)
+        XCTAssertTrue(updated === reused)
+    }
+}

@@ -1,5 +1,5 @@
 import Foundation
-import HolodeckCore
+import HolodeckTooling
 
 #if os(macOS)
 do { try ShaderTool.run(arguments: Array(CommandLine.arguments.dropFirst())) }

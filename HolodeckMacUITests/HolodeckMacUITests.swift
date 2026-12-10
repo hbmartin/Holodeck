@@ -261,8 +261,8 @@ final class HolodeckMacUITests: XCTestCase {
         var ancestor = Bundle(for:Self.self).bundleURL
         var candidates: [URL] = []
         for _ in 0..<6 {
-            candidates.append(ancestor.appendingPathComponent("HolodeckCore_HolodeckCore.bundle/Contents/Resources/shader_checker.lock.json"))
-            candidates.append(ancestor.appendingPathComponent("HolodeckMac.app/Contents/Resources/Tools/HolodeckCore_HolodeckCore.bundle/Contents/Resources/shader_checker.lock.json"))
+            candidates.append(ancestor.appendingPathComponent("HolodeckCore_HolodeckTooling.bundle/Contents/Resources/shader_checker.lock.json"))
+            candidates.append(ancestor.appendingPathComponent("HolodeckMac.app/Contents/Resources/Tools/HolodeckCore_HolodeckTooling.bundle/Contents/Resources/shader_checker.lock.json"))
             ancestor.deleteLastPathComponent()
         }
         let releaseLock = try XCTUnwrap(candidates.first { FileManager.default.fileExists(atPath:$0.path) },"Packaged checker lock is missing")
