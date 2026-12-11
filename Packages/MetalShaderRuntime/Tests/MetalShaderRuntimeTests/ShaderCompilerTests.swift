@@ -3,7 +3,36 @@ import Metal
 import XCTest
 import MetalShaderRuntime
 
+private struct CacheTestProgram: ShaderProgram {
+    let id: String
+    let sourceHash: String
+    let fragmentRed: Int
+
+    var source: String {
+        """
+        #include <metal_stdlib>
+        using namespace metal;
+        vertex float4 vertexShader() { return float4(0, 0, 0, 1); }
+        fragment float4 fragmentShader() { return float4(\(fragmentRed), 0, 0, 1); }
+        """
+    }
+}
+
 final class ShaderCompilerTests: XCTestCase {
+    @MainActor
+    func testPipelineCacheKeepsProgramIDAndSourceHashDistinct() async throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let compiler = ShaderCompiler(device: device)
+        let first = CacheTestProgram(id: "scene", sourceHash: "sha256:a", fragmentRed: 1)
+        let second = CacheTestProgram(id: "scene:sha256", sourceHash: "a", fragmentRed: 0)
+
+        let firstPipeline = try await compiler.pipeline(for: first)
+        let secondPipeline = try await compiler.pipeline(for: second)
+        let cachedPipeline = try await compiler.pipeline(for: first)
+        XCTAssertFalse(firstPipeline === secondPipeline)
+        XCTAssertTrue(firstPipeline === cachedPipeline)
+    }
+
     func testActualPipelineInterfaceMismatchIsASourceDefect() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let source = """

@@ -3,7 +3,7 @@ import Foundation
 import ImageIO
 import MetalKit
 import XCTest
-@_spi(Testing) import MetalShaderRuntime
+@_spi(Testing) @testable import MetalShaderRuntime
 
 private struct SolidProgram: ShaderProgram {
     let id = "solid"
@@ -39,6 +39,65 @@ final class FrameCaptureTests: XCTestCase {
         XCTAssertEqual(canvas.fittedRect(width: 319, height: 179), CGRect(x: 0, y: 0, width: 320, height: 180))
     }
 
+    func testCanvasFittingHandlesNonpositiveAndExtremeDimensions() {
+        let canvas = CaptureCanvas(width: 320, height: 180)
+        XCTAssertEqual(canvas.fittedRect(width: 0, height: 0), .zero)
+        XCTAssertEqual(canvas.fittedRect(width: -1, height: 3), .zero)
+        XCTAssertEqual(canvas.fittedRect(width: 3, height: -1), .zero)
+
+        let huge = CaptureCanvas(width: Int.max, height: Int.max)
+        XCTAssertEqual(huge.fittedRect(width: 1, height: 1), CGRect(x: 0, y: 0, width: Int.max, height: Int.max))
+        XCTAssertEqual(huge.fittedRect(width: 1, height: Int.max).width, 1)
+    }
+
+    func testCanvasRejectsInvalidBufferGeometry() {
+        let canvas = CaptureCanvas(width: 1, height: 2)
+        XCTAssertThrowsError(try canvas.encodePNG(pixels: Data(), width: 1, height: 2, bytesPerRow: Int.max)) {
+            XCTAssertEqual($0 as? FrameCaptureError, .invalidPixels)
+        }
+        XCTAssertThrowsError(try canvas.encodePNG(pixels: Data(count: 4), width: 2, height: 1, bytesPerRow: 4)) {
+            XCTAssertEqual($0 as? FrameCaptureError, .invalidPixels)
+        }
+        XCTAssertThrowsError(try canvas.encodePNG(pixels: Data(), width: 0, height: 2, bytesPerRow: 0)) {
+            XCTAssertEqual($0 as? FrameCaptureError, .invalidPixels)
+        }
+        for output in [CaptureCanvas(width: Int.max, height: 1), CaptureCanvas(width: Int.max / 4, height: 2)] {
+            XCTAssertThrowsError(try output.encodePNG(pixels: Data(count: 4), width: 1, height: 1, bytesPerRow: 4)) {
+                XCTAssertEqual($0 as? FrameCaptureError, .invalidPixels)
+            }
+        }
+    }
+
+    func testCanvasAcceptsPaddedReadbackRows() throws {
+        let canvas = CaptureCanvas(width: 1, height: 2)
+        let row: [UInt8] = [0, 0, 255, 255, 0, 0, 0, 0]
+        let png = try canvas.encodePNG(pixels: Data(row + row), width: 1, height: 2, bytesPerRow: row.count)
+        let image = try decodedImage(png)
+        XCTAssertEqual(try pixel(in: image, x: 0, y: 0), red)
+        XCTAssertEqual(try pixel(in: image, x: 0, y: 1), red)
+    }
+
+    func testReadbackSizeRespectsPixelBudget() {
+        let limit = CaptureCanvas.maximumReadbackPixels
+        let exact = CaptureCanvas.boundedReadbackSize(width: 4096, height: 4096)
+        XCTAssertEqual(exact.width, 4096)
+        XCTAssertEqual(exact.height, 4096)
+        XCTAssertEqual(exact.width * exact.height, limit)
+
+        let large = CaptureCanvas.boundedReadbackSize(width: 6016, height: 3384)
+        XCTAssertLessThan(large.width, 6016)
+        XCTAssertLessThan(large.height, 3384)
+        XCTAssertLessThanOrEqual(large.width * large.height, limit)
+        XCTAssertEqual(Double(large.width) / Double(large.height), 6016.0 / 3384.0, accuracy: 0.001)
+
+        let wide = CaptureCanvas.boundedReadbackSize(width: Int.max, height: 1)
+        let tall = CaptureCanvas.boundedReadbackSize(width: 1, height: Int.max)
+        XCTAssertEqual(wide.height, 1)
+        XCTAssertEqual(tall.width, 1)
+        XCTAssertTrue((1...limit).contains(wide.width))
+        XCTAssertTrue((1...limit).contains(tall.height))
+    }
+
     func testCanvasEncodesLetterboxedPNGAndRejectsMismatchedPixels() throws {
         let canvas = CaptureCanvas(width: 320, height: 180)
         let width = 40, height = 30
@@ -65,17 +124,7 @@ final class FrameCaptureTests: XCTestCase {
         let queue = try XCTUnwrap(device.makeCommandQueue())
         let source = try render(program, device: device, queue: queue, width: 400, height: 300)
 
-        let completion = Completion()
-        let capture = Task { @MainActor in
-            defer { completion.finished = true }
-            return try await renderer.captureFrame()
-        }
-        for _ in 0..<2_000 where !completion.finished {
-            await Task.yield()
-            try present(source, to: renderer, queue: queue)
-            try await Task.sleep(for: .milliseconds(5))
-        }
-        let frame = try await capture.value
+        let frame = try await capture(renderer, source: source, queue: queue)
 
         XCTAssertEqual(frame.program.id, program.id)
         XCTAssertEqual(frame.animationTime, 1.5)
@@ -87,6 +136,25 @@ final class FrameCaptureTests: XCTestCase {
         XCTAssertEqual(try pixel(in: image, x: 160, y: 90), red)
         XCTAssertEqual(try pixel(in: image, x: 20, y: 90), black)
         XCTAssertEqual(try pixel(in: image, x: 300, y: 90), black)
+    }
+
+    func testRendererCapturesNativeCanvasAboveReadbackBudget() async throws {
+        let device = try metalDevice()
+        let canvas = CaptureCanvas(width: 6016, height: 3384)
+        let renderer = try makeRenderer(device: device, canvas: canvas)
+        let program = SolidProgram()
+        _ = try await renderer.select(program)
+        renderer.setActive(true)
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let source = try render(program, device: device, queue: queue, width: canvas.width, height: canvas.height)
+
+        let frame = try await capture(renderer, source: source, queue: queue)
+        XCTAssertEqual(frame.drawableWidth, canvas.width)
+        XCTAssertEqual(frame.drawableHeight, canvas.height)
+        let image = try decodedImage(frame.png)
+        XCTAssertEqual(image.width, canvas.width)
+        XCTAssertEqual(image.height, canvas.height)
+        XCTAssertEqual(try pixel(in: image, x: image.width / 2, y: image.height / 2), red)
     }
 
     func testCaptureRequiresCanvasAndActiveProgram() async throws {
@@ -102,6 +170,22 @@ final class FrameCaptureTests: XCTestCase {
         _ = try await idle.select(SolidProgram())
         await assertCaptureFails(idle, with: .noActiveProgram)
         XCTAssertEqual(idle.activeProgram?.id, "solid")
+    }
+
+    private func capture(_ renderer: ShaderRenderer<SolidProgram>, source: any MTLTexture,
+                         queue: any MTLCommandQueue) async throws -> CapturedFrame<SolidProgram> {
+        let completion = Completion()
+        let request = Task { @MainActor in
+            defer { completion.finished = true }
+            return try await renderer.captureFrame()
+        }
+        defer { request.cancel() }
+        for _ in 0..<2_000 where !completion.finished {
+            await Task.yield()
+            try present(source, to: renderer, queue: queue)
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        return try await request.value
     }
 
     /// Offers one drawable to a pending capture and waits for the GPU readback.

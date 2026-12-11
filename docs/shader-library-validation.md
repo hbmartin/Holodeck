@@ -34,7 +34,7 @@ python3 tools/library.py validate --compile
 python3 tools/catalog.py validate
 ```
 
-Run `swift test` inside HolodeckCore for macOS. For tvOS, run `xcodebuild -scheme HolodeckCore -destination 'platform=tvOS Simulator,name=Apple TV' -parallel-testing-enabled NO test` from the package directory; the app project's library scheme has no test action. Run the Holodeck and HolodeckMac project schemes for their platform UI suites. Set `HOLODECK_LIVE_CATALOG=1` when running `RenderingTests.testLivePublishedCatalogCompilesRendersAndAnimates` to verify the current GitHub publication, previews and cache.
+For macOS, run `swift test --package-path HolodeckCore` and `swift test --package-path Packages/MetalShaderRuntime` from the repository root. For tvOS, run `xcodebuild -scheme HolodeckCore -destination 'platform=tvOS Simulator,name=Apple TV' -parallel-testing-enabled NO test` from the package directory; the app project's library scheme has no test action. Run the Holodeck and HolodeckMac project schemes for their platform UI suites. Set `HOLODECK_LIVE_CATALOG=1` when running `RenderingTests.testLivePublishedCatalogCompilesRendersAndAnimates` to verify the current GitHub publication, previews and cache.
 
 ## Release checks
 

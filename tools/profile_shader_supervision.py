@@ -24,6 +24,31 @@ def load(name, path):
     return module
 
 
+def copy_baseline_worker(ref, destination):
+    revision = subprocess.check_output(
+        ['git', 'rev-parse', '--verify', '--end-of-options', ref + '^{commit}'], cwd=ROOT, text=True
+    ).strip()
+    directories = (
+        WORKER.parent.relative_to(ROOT).as_posix(),
+        'HolodeckCore/Sources/HolodeckCore/Resources',
+    )
+    paths = set(subprocess.check_output(
+        ['git', 'ls-tree', '-r', '--name-only', revision, '--', *directories], cwd=ROOT, text=True
+    ).splitlines())
+    for directory in directories:
+        worker = f'{directory}/shader_requests.py'
+        if worker not in paths:
+            continue
+        for name in ('shader_requests.py', 'shader_processes.py'):
+            path = f'{directory}/{name}'
+            if path in paths:
+                (destination / name).write_bytes(
+                    subprocess.check_output(['git', 'show', f'{revision}:{path}'], cwd=ROOT)
+                )
+        return destination / 'shader_requests.py'
+    raise SystemExit(f'shader_requests.py is missing at baseline {ref}')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--baseline', default='22dd0a8')
@@ -35,10 +60,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='holodeck-supervision-profile-') as scratch:
         directory = Path(scratch)
         baseline_directory = directory / 'baseline-runtime'; baseline_directory.mkdir()
-        baseline = baseline_directory / 'shader_requests.py'
-        baseline.write_bytes(subprocess.check_output(['git', 'show', args.baseline + ':' + str(WORKER.relative_to(ROOT))], cwd=ROOT))
-        dependency = subprocess.run(['git', 'show', args.baseline + ':' + str(WORKER.with_name('shader_processes.py').relative_to(ROOT))], cwd=ROOT, capture_output=True)
-        if dependency.returncode == 0: (baseline_directory / 'shader_processes.py').write_bytes(dependency.stdout)
+        baseline = copy_baseline_worker(args.baseline, baseline_directory)
         current_directory = directory / 'current-runtime'; current_directory.mkdir()
         current = current_directory / 'shader_requests.py'
         current.write_bytes(args.worker.read_bytes())
