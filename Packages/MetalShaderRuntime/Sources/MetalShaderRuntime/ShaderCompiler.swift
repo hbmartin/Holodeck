@@ -42,9 +42,14 @@ public protocol ShaderCompiling: Sendable {
 
 /// Its actor executor keeps synchronous Metal compilation away from UIKit and drawing.
 public actor ShaderCompiler: ShaderCompiling {
+    private struct CacheKey: Hashable {
+        let id: String
+        let sourceHash: String
+    }
+
     private let device: any MTLDevice
     private let pixelFormat: MTLPixelFormat
-    private var pipelines: [String: any MTLRenderPipelineState] = [:]
+    private var pipelines: [CacheKey: any MTLRenderPipelineState] = [:]
 
     public init(device: any MTLDevice, pixelFormat: MTLPixelFormat = .bgra8Unorm_srgb) {
         self.device = device
@@ -52,7 +57,7 @@ public actor ShaderCompiler: ShaderCompiling {
     }
 
     public func pipeline(for program: any ShaderProgram) throws -> any MTLRenderPipelineState {
-        let cacheKey = program.id + ":" + program.sourceHash
+        let cacheKey = CacheKey(id: program.id, sourceHash: program.sourceHash)
         if let cached = pipelines[cacheKey] { return cached }
         let library = try device.makeLibrary(source: program.source, options: nil)
         let pipeline = try makeShaderPipeline(device: device, library: library, pixelFormat: pixelFormat, label: program.label)

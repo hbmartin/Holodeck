@@ -6,9 +6,6 @@ import Metal
 import Clocks
 import MetalShaderRuntime
 @testable import HolodeckCatalog
-@testable import HolodeckRequestModel
-@testable import HolodeckLAN
-@testable import HolodeckHost
 import HolodeckTestSupport
 
 @MainActor

@@ -16,6 +16,34 @@ final class RequestScreenshotTests: XCTestCase {
     private let black: [UInt8] = [0, 0, 0, 255]
     private let white: [UInt8] = [255, 255, 255, 255]
 
+    func testCaptureRejectsNonRequestCanvasAndPrioritizesCancellation() async throws {
+        let device = try metalDevice()
+        let compiler = ShaderCompiler(device: device)
+
+        let customView = MTKView(frame: .zero, device: device)
+        let custom = try XCTUnwrap(Renderer(metalKitView: customView, compiler: compiler, now: { 0 },
+                                            captureCanvas: CaptureCanvas(width: 640, height: 360)))
+        await assertCaptureFailure("Request screenshots require a 1280×720 capture canvas.") {
+            try await custom.captureSnapshot()
+        }
+
+        let request = Task { try await custom.captureSnapshot() }
+        request.cancel()
+        do {
+            _ = try await request.value
+            XCTFail("Cancelled capture unexpectedly succeeded")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+        }
+
+        let disabledView = MTKView(frame: .zero, device: device)
+        let disabled = try XCTUnwrap(Renderer(metalKitView: disabledView, compiler: compiler, now: { 0 },
+                                              captureCanvas: nil))
+        await assertCaptureFailure("Unable to capture screenshot.") {
+            try await disabled.captureSnapshot()
+        }
+    }
+
     func testLargeDrawableMetadataPreservesOriginalDimensionsAndBounds() throws {
         let fitted = RequestScreenshot.fittedRect(width: 10_240, height: 2880)
         XCTAssertEqual(fitted, CGRect(x: 0, y: 180, width: 1280, height: 360))

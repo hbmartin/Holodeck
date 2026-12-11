@@ -12,7 +12,7 @@ let package = Package(
     ],
     targets: [
         .target(name: "MetalShaderRuntime"),
-        .target(name: "MetalShaderRuntimeUI", dependencies: ["MetalShaderRuntime"]),
+        .target(name: "MetalShaderRuntimeUI"),
         .target(name: "MetalShaderRuntimeCLI", dependencies: ["MetalShaderRuntime"]),
         .executableTarget(name: "MetalShaderTool", dependencies: ["MetalShaderRuntimeCLI"]),
         .testTarget(name: "MetalShaderRuntimeTests", dependencies: ["MetalShaderRuntime", "MetalShaderRuntimeCLI"])

@@ -77,7 +77,7 @@ nonisolated public struct CapturedFrame<Program: ShaderProgram>: Sendable {
 
 /// A fixed-size output image; frames are aspect-fit onto black.
 nonisolated public struct CaptureCanvas: Sendable, Equatable {
-    /// The largest drawable that is read back without first resizing on the GPU.
+    /// The maximum number of pixels in a GPU readback, including after resizing.
     public static let maximumReadbackPixels = 16_777_216
 
     public let width: Int
@@ -90,24 +90,48 @@ nonisolated public struct CaptureCanvas: Sendable, Equatable {
     }
 
     /// The aspect-fit rectangle for a frame, snapped to the full canvas when the padding is negligible.
+    /// Returns an empty rectangle when either frame dimension is nonpositive.
     public func fittedRect(width frameWidth: Int, height frameHeight: Int) -> CGRect {
+        guard frameWidth > 0, frameHeight > 0 else { return .zero }
         let scale = min(Double(width) / Double(frameWidth), Double(height) / Double(frameHeight))
-        let fittedWidth = max(1, Int((Double(frameWidth) * scale).rounded()))
-        let fittedHeight = max(1, Int((Double(frameHeight) * scale).rounded()))
+        let fittedWidth = fittedDimension(frameWidth, scale: scale, limit: width)
+        let fittedHeight = fittedDimension(frameHeight, scale: scale, limit: height)
         let horizontalPadding = width - fittedWidth
         let verticalPadding = height - fittedHeight
         // Avoid thin black lines around captures that nearly fill the canvas.
-        if horizontalPadding + verticalPadding <= 2 {
+        if horizontalPadding <= 2, verticalPadding <= 2 - horizontalPadding {
             return CGRect(x: 0, y: 0, width: width, height: height)
         }
         return CGRect(x: horizontalPadding / 2, y: verticalPadding / 2, width: fittedWidth, height: fittedHeight)
+    }
+
+    private func fittedDimension(_ dimension: Int, scale: Double, limit: Int) -> Int {
+        let fitted = (Double(dimension) * scale).rounded()
+        // Double(Int.max) rounds up, so clamp before converting back to Int.
+        return fitted >= Double(limit) ? limit : max(1, Int(fitted))
+    }
+
+    static func boundedReadbackSize(width: Int, height: Int) -> (width: Int, height: Int) {
+        let limit = maximumReadbackPixels
+        guard width > limit / height else { return (width, height) }
+
+        // A side rounded up to one pixel still leaves the other side subject to the pixel limit.
+        let scale = min(sqrt(Double(limit) / (Double(width) * Double(height))),
+                        Double(limit) / Double(width), Double(limit) / Double(height))
+        let boundedHeight = max(1, min(limit, Int(Double(height) * scale)))
+        let boundedWidth = max(1, min(limit / boundedHeight, Int(Double(width) * scale)))
+        return (boundedWidth, boundedHeight)
     }
 
     /// Encodes premultiplied BGRA8 sRGB pixels as a canvas-sized PNG.
     public func encodePNG(pixels: Data, width frameWidth: Int, height frameHeight: Int, bytesPerRow: Int,
                           contentRect: CGRect? = nil) throws -> Data {
         guard frameWidth > 0, frameHeight > 0, frameWidth <= Self.maximumReadbackPixels / frameHeight,
-              pixels.count == bytesPerRow * frameHeight,
+              bytesPerRow >= frameWidth * 4 else { throw FrameCaptureError.invalidPixels }
+        let (inputBytes, inputOverflow) = bytesPerRow.multipliedReportingOverflow(by: frameHeight)
+        let (outputStride, strideOverflow) = width.multipliedReportingOverflow(by: 4)
+        let (_, outputOverflow) = outputStride.multipliedReportingOverflow(by: height)
+        guard !inputOverflow, pixels.count == inputBytes, !strideOverflow, !outputOverflow,
               let space = CGColorSpace(name: CGColorSpace.sRGB),
               let provider = CGDataProvider(data: pixels as CFData),
               let image = CGImage(width: frameWidth, height: frameHeight, bitsPerComponent: 8, bitsPerPixel: 32,
@@ -115,7 +139,7 @@ nonisolated public struct CaptureCanvas: Sendable, Equatable {
                                   bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue).union(.byteOrder32Little),
                                   provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent),
               let context = CGContext(data: nil, width: width, height: height,
-                                      bitsPerComponent: 8, bytesPerRow: width * 4,
+                                      bitsPerComponent: 8, bytesPerRow: outputStride,
                                       space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
             throw FrameCaptureError.invalidPixels
         }

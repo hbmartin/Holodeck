@@ -135,6 +135,7 @@ The **Holodeck** scheme retains TV controller and Siri Remote UI tests. **Holode
 
 ```sh
 swift test --package-path HolodeckCore
+swift test --package-path Packages/MetalShaderRuntime
 HOLODECK_LAN_TEST=1 HOLODECK_AUTHORING_FIXTURE=/absolute/path/to/HolodeckShaders swift test --package-path HolodeckCore
 
 xcodebuild -project Holodeck.xcodeproj -scheme HolodeckMac \

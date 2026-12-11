@@ -73,6 +73,11 @@ extension ShaderRequestError {
 extension ShaderRenderer where Program == ShaderDefinition {
     /// Captures the playing scene as request context: a 1280×720 screenshot plus the shader's source and metadata.
     public func captureSnapshot() async throws -> ShaderRequestContext {
+        try Task.checkCancellation()
+        guard let captureCanvas else { throw ShaderRequestError(capture: .captureDisabled) }
+        guard captureCanvas == RequestScreenshot.canvas else {
+            throw ShaderRequestError.unavailable("Request screenshots require a 1280×720 capture canvas.")
+        }
         let frame: CapturedFrame<ShaderDefinition>
         do { frame = try await captureFrame() }
         catch let error as FrameCaptureError { throw ShaderRequestError(capture: error) }

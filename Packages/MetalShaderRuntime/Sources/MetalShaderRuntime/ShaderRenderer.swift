@@ -387,9 +387,14 @@ public final class ShaderRenderer<Program: ShaderProgram>: NSObject, MTKViewDele
 
         let drawableWidth = source.width, drawableHeight = source.height
         let contentRect = canvas.fittedRect(width: drawableWidth, height: drawableHeight)
+        let fitRequiresResize = CGFloat(drawableWidth) > contentRect.width || CGFloat(drawableHeight) > contentRect.height
+        let readbackSize = CaptureCanvas.boundedReadbackSize(
+            width: fitRequiresResize ? Int(contentRect.width) : drawableWidth,
+            height: fitRequiresResize ? Int(contentRect.height) : drawableHeight
+        )
         do {
             let texture: any MTLTexture
-            if drawableWidth > Int(contentRect.width) || drawableHeight > Int(contentRect.height) {
+            if fitRequiresResize || readbackSize.width != drawableWidth || readbackSize.height != drawableHeight {
                 guard let snapshotResizePipeline else {
                     let retryingAfterFailure: Bool
                     switch request.resize {
@@ -413,7 +418,8 @@ public final class ShaderRenderer<Program: ShaderProgram>: NSObject, MTKViewDele
                     prepareSnapshotResize(for: request, at: now, retryingAfterFailure: retryingAfterFailure)
                     return
                 }
-                texture = try CaptureResizer.encode(source, contentRect: contentRect,
+                let readbackRect = CGRect(x: 0, y: 0, width: readbackSize.width, height: readbackSize.height)
+                texture = try CaptureResizer.encode(source, contentRect: readbackRect,
                     pipeline: snapshotResizePipeline, commandBuffer: commandBuffer)
             } else {
                 texture = source
