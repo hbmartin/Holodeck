@@ -15,7 +15,7 @@ import time
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-WORKER = ROOT / 'HolodeckCore/Sources/HolodeckCore/Resources/shader_requests.py'
+WORKER = ROOT / 'HolodeckCore/Sources/HolodeckHost/Resources/shader_requests.py'
 
 
 def load(name, path):

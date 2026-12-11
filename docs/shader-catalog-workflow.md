@@ -80,7 +80,7 @@ Also set `TEST_RUNNER_HOLODECK_PHYSICAL_OFFLINE_TEST=1` to pause that test after
 
 Before release, verify physical Mac-to-Apple-TV discovery and matching pairing codes, local-network permission denial/recovery, revocation, host-key repair, sleep/wake, offline playback, and updates while playing. Block WAN access while retaining LAN/mDNS access to confirm the complete physical flow works without internet. Automated loopback TLS tests do not establish router or device privacy behavior.
 
-Implementation: [directory loader](../HolodeckCore/Sources/HolodeckCore/DirectoryCatalog.swift), [LAN server](../HolodeckCore/Sources/HolodeckCore/LocalCatalogServer.swift), [TV client](../HolodeckCore/Sources/HolodeckCore/LocalCatalogClient.swift), [resolver](../HolodeckCore/Sources/HolodeckCore/LocalDiscovery.swift), [framing and trust](../HolodeckCore/Sources/HolodeckCore/LocalTransport.swift), and [cache service](../HolodeckCore/Sources/HolodeckCore/CatalogService.swift).
+Implementation: [directory loader](../HolodeckCore/Sources/HolodeckCatalog/DirectoryCatalog.swift), [LAN server](../HolodeckCore/Sources/HolodeckHost/LocalCatalogServer.swift), [TV client](../HolodeckCore/Sources/HolodeckLAN/LocalCatalogClient.swift), [resolver](../HolodeckCore/Sources/HolodeckLAN/LocalDiscovery.swift), [framing and trust](../HolodeckCore/Sources/HolodeckLAN/LocalTransport.swift), and [cache service](../HolodeckCore/Sources/HolodeckCatalog/CatalogService.swift).
 
 ## Managed request failures
 

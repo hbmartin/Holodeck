@@ -14,7 +14,11 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER = r'''
 import Foundation
-@testable import HolodeckCore
+import HolodeckCore
+@testable import HolodeckCatalog
+@testable import HolodeckHost
+@testable import HolodeckLAN
+@testable import HolodeckRequestModel
 
 @MainActor @main struct RecoveryCheck {
     static func require(_ condition: Bool, _ detail: String) throws {
@@ -75,7 +79,8 @@ def main():
     if platform.system() != "Darwin":
         raise SystemExit("This check compiles the macOS model and requires macOS.")
     products = ROOT / "HolodeckCore/.build/debug"
-    objects = sorted(products.glob("*.o"))
+    # Link the library modules only; test support imports XCTest.
+    objects = sorted(path for path in products.glob("*.o") if path.stem != "HolodeckTestSupport")
     if not objects:
         raise SystemExit("Build Debug core tests first: swift test --package-path HolodeckCore")
     sdk = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()

@@ -1,6 +1,7 @@
 import Foundation
 @testable import Holodeck
 @testable import HolodeckCore
+@testable import HolodeckCatalog
 
 /// Recorded repository content belongs to test bundles only, never Holodeck.app.
 nonisolated enum TestCatalog {

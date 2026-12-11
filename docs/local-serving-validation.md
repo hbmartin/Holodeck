@@ -74,7 +74,7 @@ Three new regressions cover the unpublished head, a complete head response excee
 
 ```sh
 swift test --package-path HolodeckCore \
-  --filter 'DirectoryCatalogTests|LocalClientRecoveryTests|CatalogNetworkTests|ViewerSessionTests'
+  --filter 'DirectoryCatalogTests|LocalCatalogServerTests|LocalClientRecoveryTests|CatalogNetworkTests|ViewerSessionTests'
 swift test --package-path HolodeckCore
 xcodebuild -project Holodeck.xcodeproj -scheme Holodeck \
   -destination 'platform=tvOS Simulator,id=73CAAA2D-7B80-420F-B33F-EF4B8F036AAE' \
@@ -126,7 +126,7 @@ Reproduction commands used for the final checks:
 
 ```sh
 swift test --package-path HolodeckCore \
-  --filter 'DirectoryCatalogTests|LocalPublicationIntegrityTests|CatalogCancellationTests|PreviewRecoveryTests|LocalClientRecoveryTests|CatalogNetworkTests|ViewerSessionTests|ShaderPreviewTests'
+  --filter 'DirectoryCatalogTests|LocalCatalogServerTests|LocalPublicationIntegrityTests|CatalogCancellationTests|PreviewRecoveryTests|LocalClientRecoveryTests|CatalogNetworkTests|ViewerSessionTests|ShaderPreviewTests'
 swift test --package-path HolodeckCore
 HOLODECK_PROFILE=1 swift test --package-path HolodeckCore -c release \
   --filter DirectoryReloadPerformanceTests
@@ -210,7 +210,7 @@ Optimized profiles used the same 256-scene fixture with approximately 1 MiB prev
 Commands executed (repository root unless noted):
 
 ```sh
-swift test --package-path HolodeckCore --filter 'CatalogWorkerRecoveryTests|LocalPublicationIntegrityTests|DirectoryCatalogTests|PreviewRecoveryTests|LocalClientRecoveryTests|CatalogNetworkTests|CatalogCancellationTests'
+swift test --package-path HolodeckCore --filter 'CatalogWorkerRecoveryTests|LocalPublicationIntegrityTests|DirectoryCatalogTests|LocalCatalogServerTests|PreviewRecoveryTests|LocalClientRecoveryTests|CatalogNetworkTests|CatalogCancellationTests'
 swift test --package-path HolodeckCore
 HOLODECK_PROFILE=1 swift test --package-path HolodeckCore -c release --filter DirectoryReloadPerformanceTests
 # From HolodeckCore:

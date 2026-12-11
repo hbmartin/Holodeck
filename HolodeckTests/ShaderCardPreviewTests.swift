@@ -4,6 +4,7 @@ import Clocks
 import ConcurrencyExtras
 @testable import Holodeck
 @testable import HolodeckCore
+@testable import HolodeckCatalog
 
 @MainActor
 final class ShaderCardPreviewTests: XCTestCase {

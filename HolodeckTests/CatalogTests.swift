@@ -3,6 +3,7 @@ import Metal
 import UIKit
 @testable import Holodeck
 @testable import HolodeckCore
+@testable import HolodeckCatalog
 
 @MainActor
 final class CatalogTests: XCTestCase {
