@@ -99,6 +99,7 @@ final class RenderingTests: XCTestCase {
         var uniforms = ShaderUniforms(resolution: SIMD2(Float(width), Float(height)), time: time)
         encoder.setRenderPipelineState(pipeline)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<ShaderUniforms>.stride, index: 0)
+        ShaderInteractionUniforms().bind(to: encoder)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
         command.commit()

@@ -256,6 +256,25 @@ final class HolodeckUITests: XCTestCase {
         add(screenshot)
     }
 
+    func testPlayPausePreservesPlaybackControls() {
+        let app = isolatedApp()
+        app.launchArguments.append("--ui-test-shader-requests")
+        app.launch()
+        _ = waitForAvailableRequest(in: app)
+        let picker = app.otherElements["shader-picker"]
+        remote.press(.menu)
+        XCTAssertTrue(picker.waitForNonExistence(timeout: 5))
+
+        remote.press(.playPause)
+        openPicker(in: app)
+        XCTAssertEqual(card("plasma", in: app).value as? String, "Now showing")
+        remote.press(.menu)
+        XCTAssertTrue(picker.waitForNonExistence(timeout: 5))
+
+        remote.press(.select)
+        XCTAssertTrue(app.alerts["Shader Request"].waitForExistence(timeout: 5), app.debugDescription)
+    }
+
     func testBackDismissesWithoutChangingShader() {
         let app = launchShowcase()
         openPicker(in: app)
