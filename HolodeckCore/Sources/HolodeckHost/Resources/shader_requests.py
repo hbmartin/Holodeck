@@ -150,6 +150,21 @@ def git_file_mode(mode):
     return "100755" if mode & stat.S_IXUSR else "100644"
 
 
+def git_diagnostic(command, result):
+    lines = [f"git {command} exited with status {result.returncode}"]
+    for name in ("stdout", "stderr"):
+        if name == "stdout" and command not in {"add", "commit", "fetch", "push", "update-index"}:
+            continue
+        output = getattr(result, name)
+        if isinstance(output, bytes):
+            output = output.decode("utf-8", errors="replace")
+        if output.strip():
+            output = re.sub(r"(\w+://)[^\s'\"]+", r"\1[redacted]", output)
+            output = re.sub(r"(?im)^.*(?:authorization:|cookie:)[^\n]*", "[redacted header]", output)
+            lines.append(f"{name}:\n{output.strip()[-12000:]}")
+    return "\n".join(lines if len(lines) > 1 else lines + ["Git produced no diagnostic output."])
+
+
 def run(args, cwd, env=None, timeout=600, check=True, input=None):
     args = [str(a) for a in args]
     if env and env.get('HOLODECK_REQUEST_DIRECTORY'):
@@ -205,8 +220,7 @@ class Worker:
     def git(self, *args, check=True, raw=False, input=None):
         result = managed_run([*self.git_arguments, *args], self.root, self.env, timeout=60, input=input, text=not raw)
         if check and result.returncode:
-            detail = result.stderr.decode("utf-8", errors="replace") if raw else result.stderr
-            raise OperationalError("Git: " + detail[-4000:])
+            raise OperationalError(git_diagnostic(args[0], result))
         return result.stdout if check else result
 
     def save(self, *, durable=False, **values):
@@ -459,15 +473,15 @@ class Worker:
             directories = set()
         if not isinstance(revision, str) or not re.fullmatch(r"HEAD|[0-9a-f]{40}|[0-9a-f]{64}", revision):
             raise CleanupError("Invalid checkout cleanup revision")
-        # Validate everything before altering the working tree.
-        target = self.git("rev-parse", "--verify", revision + "^{commit}").strip()
+        # Restore the index and owned files at the validated checkout commit.
+        target = self.check_checkout_head(revision)
         others = self.untracked_paths()
         directories |= self.cleanup_directories(others, legacy)
         write(cleanup, {"id": self.request["id"], "revision": target, "directories": sorted(directories)}, durable=True)
         self.reclaim_palette_temp()
         raw_changes = self.raw_workspace_changes()
         self.quarantine_obstructions(raw_changes | others)
-        self.git("reset", "--hard", target)
+        self.git("read-tree", "--reset", "-u", target)
         # Remove filter-hidden edits, then refresh index stat data for three-way apply.
         for name in raw_changes:
             try:
@@ -515,7 +529,7 @@ class Worker:
             self.mark_checkout(parked=True)
         self.clean()
 
-    def save_patch(self):
+    def save_patch(self, verified_paths=()):
         try:
             self.reclaim_palette_temp()
             untracked = self.untracked_paths()
@@ -533,9 +547,15 @@ class Worker:
             tracked_additions = self.git("diff", "--name-only", "--diff-filter=A", "--no-renames", "-z",
                                          self.checkpoint["base"], "--", *exclusions)
             new_ids = self.new_candidate_ids(set(tracked_additions.split("\0")) | files.keys(), self.checkpoint["base"])
-            self.write_candidate_checkpoint({"patch": base64.b64encode(patch).decode(), "untracked": files,
-                                             "base": self.checkpoint["base"],
-                                             "newShaderIDs": sorted(new_ids)})
+            snapshot = {"patch": base64.b64encode(patch).decode(), "untracked": files,
+                        "base": self.checkpoint["base"], "newShaderIDs": sorted(new_ids)}
+            if verified_paths:
+                # Keep the original bytes even if Git's clean filters change the patch.
+                snapshot["verifiedFiles"] = {
+                    name: base64.b64encode(self.read_workspace(name, limit=16777216)).decode()
+                    for name in sorted(set(verified_paths))
+                }
+            self.write_candidate_checkpoint(snapshot)
             if invalid:
                 diagnostic = ("Quarantined invalid workspace entries: " + ", ".join(sorted(invalid)))[:12000]
                 emit("log", text=diagnostic)
@@ -759,6 +779,7 @@ class Worker:
         return bool(conflicts)
 
     def restore_owned_patch(self):
+        self.check_candidate_head()
         conflicted = self.restore_patch()
         repair = self.checkpoint.get("verificationRepair")
         if conflicted and repair:
@@ -769,9 +790,14 @@ class Worker:
     def unmerged_paths(self):
         return set(filter(None, self.git("diff", "--name-only", "--diff-filter=U", "-z").split("\0")))
 
+    def check_checkout_head(self, revision):
+        head, ref = self.git("rev-parse", "HEAD", "--symbolic-full-name", "HEAD").splitlines()
+        if revision not in ("HEAD", head) or self.checkpoint.get("headRef", ref) != ref:
+            raise CleanupError("The checkout changed during the request. Restore the request checkout before retrying recovery.")
+        return head
+
     def check_candidate_head(self):
-        if self.git("rev-parse", "HEAD").strip() != self.checkpoint["base"]:
-            raise OperationalError("Codex changed Git state; only the host may commit")
+        self.check_checkout_head(self.checkpoint["base"])
 
     def conflict_marker_widths(self, paths):
         if not paths:
@@ -866,9 +892,9 @@ class Worker:
             paths = [":(literal)" + name for name in sorted(unmerged)]
             self.git("reset", "--quiet", self.checkpoint["base"], "--", *paths)
 
-    def prepare_baseline(self):
+    def prepare_baseline(self, tree):
         try:
-            self.check_checkout_inputs()
+            self.check_checkout_inputs(tree)
             self.validate_baseline()
             manifest = self.candidate_manifest(compare_baseline=False)
         except (ValueError, KeyError, TypeError) as error:
@@ -877,55 +903,41 @@ class Worker:
         write(self.directory / "baseline-directories.json",
               {"id": self.request["id"], "paths": sorted(self.shader_directories())}, durable=True)
 
-    def synchronize(self, *, if_changed=False):
+    def synchronize(self):
         preserve = self.owned_record() is not None or any((self.directory / name).exists() for name in CANDIDATE_FILES)
         try:
-            if if_changed:
-                with self.timed("checkout"):
-                    self.git("fetch", "origin", "main")
-                    if self.git("rev-parse", "origin/main").strip() == self.checkpoint["base"]:
-                        return False
-            self.synchronize_checkout()
-            return True
+            with self.timed("checkout"):
+                owner = self.recoverable_owner()
+                if owner is not None:
+                    if self.has_pending_cleanup(owner):
+                        self.read_candidate_checkpoint()
+                        self.clean()
+                    else:
+                        self.check_candidate_head()
+                        self.park()
+                self.capture_legacy_candidate_ids()
+                head, ref = self.git("rev-parse", "HEAD", "--symbolic-full-name", "HEAD").splitlines()
+                tree = self.git_tree(head)
+                if self.git("status", "--porcelain", "--untracked-files=all").strip():
+                    raise OperationalError("Managed checkout has external uncommitted changes. They have been preserved.")
+                (self.directory / "checkout-cleanup.json").unlink(missing_ok=True)
+                self.save_recovery_state(base=head, headRef=ref, commitSHA=None, pushResult=None, publicationCommitPending=False)
+                for name in ("baseline-workspace.json", "baseline-directories.json"):
+                    (self.directory / name).unlink(missing_ok=True)
+                self.mark_checkout(parked=True)
+            self.prepare_baseline(tree)
+            repair = self.checkpoint.get("verificationRepair") or {}
+            if repair.get("pending") and repair.get("base") == head:
+                self.probe_candidate_failure(repair)
+                self.save(verificationRepair={**repair, "pending": False}, durable=True)
+            with self.timed("checkout"):
+                self.restore_owned_patch()
         except (CleanupError, SupervisionError):
             raise
         except (CandidateError, OSError, OperationalError, subprocess.TimeoutExpired) as error:
             if not preserve:
                 raise
             raise CleanupError(f"Could not synchronize the saved shader candidate. Retry Recovery to resume: {error}") from error
-
-    def synchronize_checkout(self):
-        with self.timed("checkout"):
-            self.git_tree("HEAD")
-            owner = self.recoverable_owner()
-            if owner is not None:
-                if self.has_pending_cleanup(owner):
-                    self.read_candidate_checkpoint()
-                    self.clean()
-                else:
-                    self.park()
-            self.capture_legacy_candidate_ids()
-            if self.git("status", "--porcelain", "--untracked-files=all").strip():
-                raise OperationalError("Managed checkout has external uncommitted changes; they have been preserved")
-            self.git("fetch", "origin", "main")
-            remote = self.git("rev-parse", "origin/main").strip()
-            head = self.git("rev-parse", "HEAD").strip()
-            if head != remote and self.git("merge-base", "--is-ancestor", head, remote, check=False).returncode:
-                raise OperationalError("Local commits are not on origin/main; commit/push them before enabling management")
-            # A completed reset may have stopped just after releasing ownership.
-            (self.directory / "checkout-cleanup.json").unlink(missing_ok=True)
-            self.git("checkout", "-B", "main", "origin/main")
-            self.save(base=remote, commitSHA=None, pushResult=None, publicationCommitPending=False)
-            for name in ("baseline-workspace.json", "baseline-directories.json"):
-                (self.directory / name).unlink(missing_ok=True)
-            self.mark_checkout(parked=True)
-        self.prepare_baseline()
-        repair = self.checkpoint.get("verificationRepair") or {}
-        if repair.get("pending") and repair.get("base") == remote:
-            self.probe_candidate_failure(repair)
-            self.save(verificationRepair={**repair, "pending": False}, durable=True)
-        with self.timed("checkout"):
-            self.restore_owned_patch()
 
     def clear_candidate_checkpoint(self):
         for name in (PREVIOUS_CANDIDATE_CHECKPOINT, CANDIDATE_CHECKPOINT + ".tmp", "changes.patch", "untracked.json",
@@ -950,15 +962,8 @@ class Worker:
         self.request = {"id": self.directory.name}
         with (self.gitdir / "holodeck-requests.lock").open("w") as lease:
             fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            sha = self.pending_publication_sha()
-            published = False
-            if sha and self.owner.exists():
-                self.git("fetch", "origin", "main")
-                published = self.git("merge-base", "--is-ancestor", sha, "origin/main", check=False).returncode == 0
-            if published:
-                self.clean(revision=sha)
-            else:
-                self.clean()
+            self.recover_pending_commit()
+            self.clean(revision=self.pending_publication_sha())
             self.clear_candidate_checkpoint()
             self.save(verificationRepair=None, verifiedCandidate=None, scopeRecovery=None)
         emit("discarded")
@@ -1010,8 +1015,9 @@ class Worker:
                 or (name.startswith("shared/") and name.endswith(".metal"))
                 or (name.startswith("shaders/") and name.endswith(("/body.metal", "/metadata.json"))))
 
-    def check_checkout_inputs(self):
-        tree = self.git_tree("HEAD")
+    def check_checkout_inputs(self, tree=None):
+        if tree is None:
+            tree = self.git_tree("HEAD")
         self.require_publication_inputs(tree)
         for name, entry in tree.items():
             if self.requires_exact_checkout_bytes(name):
@@ -1619,7 +1625,7 @@ class Worker:
         return sum(len(text.encode("utf-8")) for item in rounds
                    for text in [item.get("answer", ""), item.get("question") or "", *item.get("options", [])])
 
-    def prompt(self, feedback, verification_repair=None, conflicts=None, *, clarifications, reply_diagnostic=None):
+    def prompt(self, verification_repair=None, conflicts=None, *, clarifications, reply_diagnostic=None):
         reference = self.request.get("context")
         context = {key: value for key, value in reference.items() if key != "screenshot"} if reference else None
         creation_only = self.request.get("intent") == "createNew"
@@ -1655,7 +1661,7 @@ If main advanced or checkpoint reapply conflicted, reconcile the current checkou
             action += ("Create ONE new shader with a fresh unused ID. During repairs keep the ID of an output "
                        "already published by this request if it still exists. Any captured scene is a reference for the new shader.\n")
         elif reference:
-            action += ("The user is viewing the captured source below; the checkout is latest origin/main and may differ. "
+            action += ("The user is viewing the captured source below; the current checkout may differ. "
                        "Preserve intervening edits. If the context was deleted, recreate under a fresh ID.\n")
         if (len(clarifications) >= CLARIFICATION_ROUNDS or self.clarification_text_bytes(clarifications)
                 + CLARIFICATION_QUESTION_BYTES + CLARIFICATION_ANSWER_BYTES > CLARIFICATION_TEXT_BYTES):
@@ -1680,7 +1686,6 @@ Make one candidate and return the schema. A host independently verifies and revi
                           "capturedContext": context, "answer": latest.get("answer"), "clarification": clarification,
                           "clarifications": clarifications, "activationRepair": repair,
                           "previousOutput": self.checkpoint.get("outcome"), "previousPublication": self.previous_publication(),
-                          "verificationFeedback": feedback,
                           "implementationReplyDiagnostic": reply_diagnostic,
                           "scopeRecovery": self.checkpoint.get("scopeRecovery"),
                           "restoreConflicts": list(conflicts.values()) if conflicts else [],
@@ -1773,7 +1778,7 @@ Make one candidate and return the schema. A host independently verifies and revi
         return header[:8] == b"\x89PNG\r\n\x1a\n" and len(header) == 24 and struct.unpack(">II", header[16:24]) == (1280, 720)
 
     def validate_baseline(self):
-        emit("log", text="Checking pristine main before restoring the candidate or invoking Codex")
+        emit("log", text="Checking the current checkout before restoring the candidate or invoking Codex")
         self.technical(baseline=True)
         with self.timed("baselineRender"):
             self.baseline_render()
@@ -2063,8 +2068,8 @@ Make one candidate and return the schema. A host independently verifies and revi
             except BlockingIOError as error:
                 raise OperationalError('Checkout is busy in another process; retry after it finishes.') from error
             if self.owner.exists(): raise OperationalError("An owned request must be recovered before rebuilding the library")
-            if self.git("branch", "--show-current").strip() != "main" or self.git("status", "--porcelain", "--untracked-files=all").strip():
-                raise OperationalError("Rebuilding requires a clean main checkout; no files or branches have been changed")
+            if self.git("status", "--porcelain", "--untracked-files=all").strip():
+                raise OperationalError("Rebuilding requires a clean checkout")
             self.check_checkout_inputs()
             self.save(base=self.git("rev-parse", "HEAD").strip())
             frozen = self.fingerprint()
@@ -2089,9 +2094,9 @@ Make one candidate and return the schema. A host independently verifies and revi
             stage = "pushConfirmation" if expecting_publication else "remoteCommitProbe"
             with self.timed(stage) as timing:
                 self.git("fetch", "origin", "main")
-                result = self.git("merge-base", "--is-ancestor", sha, "origin/main", check=False)
+                result = self.git("merge-base", "--is-ancestor", sha, "FETCH_HEAD", check=False)
                 if result.returncode not in (0, 1):
-                    raise OperationalError("Cannot check commit ancestry: " + result.stderr[-4000:])
+                    raise OperationalError(git_diagnostic("merge-base", result))
                 if result.returncode and expecting_publication:
                     timing["outcome"] = "failed"
                 return result.returncode == 0
@@ -2100,19 +2105,24 @@ Make one candidate and return the schema. A host independently verifies and revi
         except (OSError, OperationalError, subprocess.TimeoutExpired) as error:
             raise CleanupError(f"Cannot confirm publication of {sha}. Retry Recovery to resume: {error}") from error
 
+    def prepare_published_checkout(self, sha, shader_id):
+        if self.git("status", "--porcelain", "--untracked-files=all").strip():
+            raise CleanupError("Commit or stash uncommitted work before retrying publication recovery.")
+        self.check_checkout_inputs()
+        self.verify_commit("HEAD", self.candidate_manifest())
+        if self.source(shader_id) != self.source(shader_id, sha):
+            raise CleanupError("The current shader differs from the published request. Restore it before retrying recovery.")
+        self.prepare_publication()
+
     def adopt_published_commit(self, sha):
         try:
             manifest = self.checkpoint.get("commitManifest")
             if manifest:
                 self.verify_commit(sha, manifest, check_workspace=False)
+            if self.owned_record() is not None:
+                self.check_verified_checkout(sha)
             response = self.publication_result(self.checkpoint["outcome"], sha)
-            self.clean(revision=sha)
-            if self.git("status", "--porcelain").strip():
-                raise CleanupError("Uncommitted files prevent recovery of the pushed result")
-            self.git("checkout", "-B", "main", "origin/main")
-            self.check_checkout_inputs()
-            self.verify_commit("origin/main", self.candidate_manifest())
-            self.prepare_publication()
+            self.prepare_published_checkout(sha, response["shaderID"])
             self.finish_publication(response)
         except (CleanupError, SupervisionError):
             raise
@@ -2121,33 +2131,29 @@ Make one candidate and return the schema. A host independently verifies and revi
 
     def push_verified_commit(self, sha):
         with self.timed("push") as timing:
-            result = self.git("push", "origin", "HEAD:main", check=False)
+            result = self.git("push", "origin", sha + ":refs/heads/main", check=False)
             if result.returncode:
                 timing["outcome"] = "failed"
-        diagnostic = (result.stderr + "\n" + result.stdout).strip()[-4000:]
-        race = bool(result.returncode and re.search(r"\[rejected\].*\((?:non-fast-forward|fetch first)\)", diagnostic))
-        rejected = bool(result.returncode and re.search(
-            r"\[remote rejected\]|protected branch|denied|not authorized|authentication failed", diagnostic, re.I))
-        self.save_recovery_state(pushResult={"sha": sha, "diagnostic": diagnostic, "race": race, "rejected": rejected})
-        if self.confirm_publication(sha):
-            return True
-        if race and not rejected and self.git("rev-parse", "origin/main").strip() != self.checkpoint["base"]:
-            self.check_verified_checkout(sha)
-            emit("discardPublication")
-            self.park_checkpoint()
-            return False
-        self.fail_retaining_candidate("Git push did not publish the verified candidate. " + diagnostic, unpublished_sha=sha)
+        diagnostic = f"Commit {sha} remains local. Git could not confirm publication."
+        if result.returncode:
+            detail = git_diagnostic("push", result)
+            emit("log", text=detail)
+            diagnostic = f"Commit {sha} remains local.\n{detail}"
+            self.save_recovery_state(pushResult={"sha": sha, "diagnostic": diagnostic, "rejected": True})
+        if not self.confirm_publication(sha):
+            self.fail_retaining_candidate(diagnostic, unpublished_sha=sha)
 
     def check_verified_checkout(self, sha):
         manifest = self.checkpoint.get("commitManifest")
-        if not manifest or self.git("rev-parse", "HEAD").strip() != sha:
-            raise CleanupError("Cannot park the verified commit after the checkout changed. Its files were retained.")
         try:
+            self.check_checkout_head(sha)
+            if not manifest:
+                raise CleanupError("The verified commit manifest is missing. Its files were retained.")
             self.verify_commit(sha, manifest)
         except (CleanupError, SupervisionError):
             raise
         except (CandidateError, OSError, OperationalError, ValueError, RecursionError) as error:
-            raise CleanupError(f"Cannot park the verified commit after the checkout changed: {error}") from error
+            raise CleanupError(f"Cannot verify the current checkout at {sha}: {error}") from error
 
     def matches_filtered_checkout(self, name, oid):
         # Compare the materialized bytes. Cleaning the live file can hide edits.
@@ -2161,12 +2167,12 @@ Make one candidate and return the schema. A host independently verifies and revi
                 else:
                     stderr = (stderr + chunk)[-4000:]
             if child.command_returncode:
-                raise OperationalError("Git: " + stderr.decode("utf-8", errors="replace"))
+                result = subprocess.CompletedProcess(args, child.command_returncode, stderr=stderr)
+                raise OperationalError(git_diagnostic("cat-file", result))
         return self.workspace_record(name)["hash"] == expected.hexdigest()
 
     def release_published_checkout_without_manifest(self, sha):
-        if self.git("rev-parse", "HEAD").strip() != sha:
-            raise CleanupError("Cannot release the checkout without its verified manifest: HEAD differs from the published commit. Files were retained.")
+        self.check_checkout_head(sha)
         if self.git("status", "--porcelain", "--untracked-files=all").strip():
             raise CleanupError("Cannot release the checkout without its verified manifest: checkout has staged, modified, or untracked files. Files were retained.")
         # Git status can overlook edits hidden by filters or index flags.
@@ -2193,16 +2199,17 @@ Make one candidate and return the schema. A host independently verifies and revi
         try:
             owner = self.recoverable_owner()
             if owner is not None:
-                pending_cleanup = self.has_pending_cleanup(owner)
-                if not published_without_manifest and unpublished_sha and not pending_cleanup:
-                    self.check_verified_checkout(unpublished_sha)
                 self.read_candidate_checkpoint()
-                if published_without_manifest and not pending_cleanup:
+                if published_without_manifest:
                     self.release_published_checkout_without_manifest(unpublished_sha)
+                elif unpublished_sha:
+                    self.check_verified_checkout(unpublished_sha)
+                    self.owner.unlink()
+                    sync_directory(self.gitdir)
                 else:
                     self.park_checkpoint()
             sha = self.checkpoint.get("commitSHA")
-            if sha and (sha == unpublished_sha or not self.pending_publication_sha()):
+            if self.checkpoint.get("publicationCommitPending") or (sha and (sha == unpublished_sha or not self.pending_publication_sha())):
                 self.save_recovery_state(commitSHA=None, pushResult=None, publicationCommitPending=False)
         except (CleanupError, SupervisionError):
             raise
@@ -2213,11 +2220,11 @@ Make one candidate and return the schema. A host independently verifies and revi
                                          "Automatic publication recovery could not be verified; candidate files were retained.")
         raise RetainedRequestFailure(failure["diagnostic"])
 
-    def fail_retaining_candidate(self, message, *, unpublished_sha=None):
+    def fail_retaining_candidate(self, message, *, unpublished_sha=None, checkpoint_saved=False):
         failure = {"attemptID": self.active_attempt, "diagnostic": message, "unpublishedSHA": unpublished_sha}
         try:
             owner = self.recoverable_owner()
-            if owner is not None and not self.has_pending_cleanup(owner) and unpublished_sha is None:
+            if owner is not None and not self.has_pending_cleanup(owner) and unpublished_sha is None and not checkpoint_saved:
                 self.check_candidate_head()
                 self.save_patch()
             self.save_recovery_state(retainedFailure=failure)
@@ -2260,48 +2267,31 @@ Make one candidate and return the schema. A host independently verifies and revi
                     if failed_sha and self.confirm_publication(failed_sha, expecting_publication=False):
                         if not self.checkpoint.get("commitManifest"):
                             self.finish_retained_failure(retained_failure, published_without_manifest=True)
-                        owner = self.recoverable_owner()
-                        if owner is not None and not self.has_pending_cleanup(owner):
-                            self.check_verified_checkout(failed_sha)
                         self.adopt_published_commit(failed_sha)
                         return
                     self.finish_retained_failure(retained_failure)
             if replay:
                 if not self.confirm_publication(result["commitSHA"]):
                     self.fail_retaining_candidate("The previously pushed commit is no longer on main")
-                if self.git("status", "--porcelain").strip():
-                    raise CleanupError("Uncommitted work prevents publication recovery. Commit or stash those edits, then choose Retry Recovery.")
-                self.git("checkout", "-B", "main", "origin/main")
-                self.check_checkout_inputs()
-                self.verify_commit("origin/main", self.candidate_manifest())
-                self.prepare_publication()
+                self.prepare_published_checkout(result["commitSHA"], result["shaderID"])
                 self.emit_saved_publication(result)
                 return
             # Crash/lost-ack recovery: adopt an already-pushed request commit before reapplying any patch.
             self.begin_attempt(repair_attempt)
             self.recover_pending_commit()
             if sha := self.pending_publication_sha(result):
-                published = self.confirm_publication(sha, expecting_publication=False)
-                manifest = self.checkpoint.get("commitManifest")
-                if not published:
-                    push = self.checkpoint.get("pushResult") or {}
-                    if push.get("sha") == sha and push.get("rejected"):
-                        self.fail_retaining_candidate("Git push did not publish the verified candidate. " + push["diagnostic"],
-                                                      unpublished_sha=sha)
-                    if (manifest and self.owned_record() is not None
-                            and self.git("rev-parse", "HEAD").strip() == sha
-                            and self.git("rev-parse", "origin/main").strip() == self.checkpoint["base"]):
-                        self.verify_commit(sha, manifest)
-                        self.prepare_publication()
-                        self.verify_commit(sha, manifest)
-                        if self.push_verified_commit(sha):
-                            self.finish_publication(self.publication_result(self.checkpoint["outcome"], sha))
-                            return
-                if published:
+                if self.confirm_publication(sha, expecting_publication=False):
                     self.adopt_published_commit(sha)
                     return
-                if self.owned_record() is not None and self.git("rev-parse", "HEAD").strip() == sha:
-                    self.park_checkpoint()
+                push = self.checkpoint.get("pushResult") or {}
+                if push.get("sha") == sha and push.get("rejected"):
+                    self.fail_retaining_candidate(push["diagnostic"], unpublished_sha=sha)
+                self.check_verified_checkout(sha)
+                self.prepare_publication()
+                self.check_verified_checkout(sha)
+                self.push_verified_commit(sha)
+                self.finish_publication(self.publication_result(self.checkpoint["outcome"], sha))
+                return
             reply_scope = {"operationID": self.config.get("workerOperationID"), "attemptID": self.checkpoint["attemptID"]}
             reply_failures = self.implementation_reply_state(reply_scope)
             malformed_count = reply_failures.get("count", 0)
@@ -2322,7 +2312,6 @@ Make one candidate and return the schema. A host independently verifies and revi
                       "approximations": {"type": "array", "items": {"type": "string"}}, "question": {"type": "string"},
                       "options": {"type": "array", "items": {"type": "string"}}}, "additionalProperties": False}
             schema["required"] = list(schema["properties"])
-            feedback = ""
             self.timing_pass = 0
             while True:
                 self.timing_pass += 1
@@ -2350,7 +2339,7 @@ Make one candidate and return the schema. A host independently verifies and revi
                             "required": schema["required"] + ["resolvedRestoreConflicts"]}
                     active_repair = repair if repair and not repair.get("pending") else None
                     try:
-                        prompt = self.prompt(feedback, active_repair, conflicts, clarifications=clarifications,
+                        prompt = self.prompt(active_repair, conflicts, clarifications=clarifications,
                                              reply_diagnostic=reply_failures.get("diagnostic") if malformed_count else None)
                         outcome = self.codex_candidate_turn(prompt, reply_schema, "implementation", images, resume=True)
                         self.validate_implementation_reply(outcome, conflicts)
@@ -2361,13 +2350,12 @@ Make one candidate and return the schema. A host independently verifies and revi
                         if reply_failures["exhausted"]:
                             self.pause_for_implementation_reply_limit(reply_failures["diagnostic"], checkpoint_saved=True)
                         emit("log", text="Repairing Codex reply: " + str(error))
-                        self.synchronize(if_changed=not invalid)
-                        feedback = ""
+                        if invalid:
+                            self.synchronize()
                         continue
                     if malformed_count:
                         self.save_implementation_reply_state(reply_scope, 0, "")
                         malformed_count = 0
-                feedback = ""
                 phase = "scope"
                 try:
                     if outcome["status"] == "needsClarification":
@@ -2383,7 +2371,7 @@ Make one candidate and return the schema. A host independently verifies and revi
                         return
                     if conflicts:
                         self.accept_restore_resolution(outcome, conflicts)
-                    self.scope(outcome)
+                    verified_paths = self.scope(outcome)
                     if not reverify:
                         self.save(outcome=outcome, verifiedCandidate=None, durable=True)
                     if conflicts:
@@ -2403,44 +2391,50 @@ Make one candidate and return the schema. A host independently verifies and revi
                     phase = "consistency"
                     if self.fingerprint() != frozen:
                         raise CandidateError("Candidate changed while verification was running")
-                    self.save_patch()
+                    self.save_patch(verified_paths)
                     self.save(verificationRepair=None, reviewCandidate=None, verifiedCandidate={
                         "attemptID": self.checkpoint["attemptID"], "base": self.checkpoint["base"],
                         "fingerprintVersion": FINGERPRINT_VERSION, "fingerprint": frozen,
                     }, durable=True)
-                    # No writable agent runs after this point; all review inputs remain immutable.
-                    if self.synchronize(if_changed=True):
-                        feedback = "Remote main changed; reapply the intent, resolve conflicts, and repeat verification."
-                        continue
                     self.prepare_publication(self.required_previews(outcome))
+                    self.check_candidate_head()
                     if self.candidate_manifest() != manifest:
                         emit("discardPublication")
-                        raise CandidateError("Candidate changed while preparing publication")
+                        raise CleanupError("Candidate changed while preparing publication. Verified files were retained.")
                     self.stage("pushing", "Committing verified changes and pushing to main")
                     write(self.directory / "candidate-manifest.json", manifest)
                     write(self.directory / "evidence" / f"attempt-{self.checkpoint['verificationAttempt']}" / "candidate-manifest.json", manifest)
                     if outcome["changed"]:
                         with self.timed("commit"):
-                            self.save(publicationCommitPending=True, commitManifest=manifest, durable=True)
-                            self.stage_candidate(manifest)
-                            message = f"{outcome['summary'][:180]}\n\nHolodeck-Request-ID: {self.request['id']}"
-                            self.git("commit", "-m", message)
-                            sha = self.git("rev-parse", "HEAD").strip()
-                            self.verify_commit(sha, manifest)
-                            self.save(commitSHA=sha, publicationCommitPending=False, durable=True)
-                        if not self.push_verified_commit(sha):
-                            self.synchronize()
-                            feedback = "Push raced with main; reapply checkpoint changes and reverify."
-                            continue
+                            self.save_recovery_state(publicationCommitPending=True, commitManifest=manifest)
+                            try:
+                                self.stage_candidate(manifest)
+                                self.verify_commit(self.git("write-tree").strip(), manifest)
+                                message = f"{outcome['summary'][:180]}\n\nHolodeck-Request-ID: {self.request['id']}"
+                                self.git("commit", "-m", message)
+                                sha, *parents = self.git("rev-list", "--parents", "-n", "1", "HEAD").split()
+                                if parents != [self.checkpoint["base"]]:
+                                    raise CleanupError("Git committed on a changed base. The local commit and verified files were retained.")
+                                self.check_verified_checkout(sha)
+                            except (CleanupError, SupervisionError):
+                                raise
+                            except (OperationalError, OSError, subprocess.TimeoutExpired) as error:
+                                emit("log", text=str(error))
+                                if self.fingerprint() != frozen:
+                                    raise CleanupError(f"Commit failed after the workspace changed. Verified files were retained.\n{error}") from error
+                                self.fail_retaining_candidate(f"Verified files were retained.\n{error}", checkpoint_saved=True)
+                            self.save_recovery_state(commitSHA=sha, publicationCommitPending=False)
+                        self.push_verified_commit(sha)
                     else:
                         sha = self.checkpoint["base"]
                         self.verify_commit(sha, manifest)
+                        if not self.confirm_publication(sha):
+                            self.fail_retaining_candidate("No shader changes were made. The current commit is absent from origin/main.")
                     self.finish_publication(self.publication_result(outcome, sha))
                     return
                 except (CandidateError, ValueError, SyntaxError, KeyError, TypeError, IndexError) as error:
                     self.remember_verification_failure(error, outcome, phase)
                     emit("log", text="Repairing shader defect: " + str(error)[-12000:])
-                    self.synchronize(if_changed=True)
 
     def preflight(self):
         with (self.gitdir / "holodeck-requests.lock").open("w") as lease:
@@ -2464,13 +2458,9 @@ Make one candidate and return the schema. A host independently verifies and revi
             raise OperationalError("Choose the repository root")
         if self.git("status", "--porcelain", "--untracked-files=all").strip():
             raise OperationalError("Commit or remove uncommitted files before enabling app management")
-        self.git("fetch", "origin", "main")
-        head = self.git("rev-parse", "HEAD").strip()
-        if self.git("merge-base", "--is-ancestor", head, "origin/main", check=False).returncode:
-            raise OperationalError("Push your existing local commits first")
-        for key in ("user.name", "user.email"):
-            if not self.git("config", key).strip():
-                raise OperationalError("Configure Git " + key)
+        self.git("remote", "get-url", "origin")
+        for identity in ("GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"):
+            self.git("var", identity)
         run([self.config["codex"], "--version"], self.root, self.env)
         run([self.config["codex"], "login", "status"], self.root, self.env)
         if sys.version_info < (3, 9):
@@ -2480,9 +2470,7 @@ Make one candidate and return the schema. A host independently verifies and revi
             run(["/usr/bin/xcrun", "-sdk", sdk, "--find", "metal"], self.root, self.env)
         if not self.config.get("model", "").strip():
             raise OperationalError("Choose a Holodeck model")
-        self.git("checkout", "-B", "main", "origin/main")
         self.check_checkout_inputs()
-        self.git("push", "--dry-run", "origin", "HEAD:main")
         self.require_checker()
         try:
             configuration = json.loads(self.read_workspace('authoring.json'))
@@ -2554,7 +2542,7 @@ def main():
             try:
                 with (worker.gitdir / "holodeck-requests.lock").open("w") as lease:
                     fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    if worker.checkpoint.get("commitSHA") and worker.pending_publication_sha():
+                    if worker.checkpoint.get("publicationCommitPending") or worker.pending_publication_sha():
                         cleanup_failure = True
                     elif worker.clean() and not (worker.directory / "restore-evidence").exists():
                         worker.clear_candidate_checkpoint()

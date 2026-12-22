@@ -476,7 +476,7 @@ if check:
         worker.request = self.request
         worker.save(base=self.base_sha)
 
-        prompt = worker.prompt("", conflicts={"shaders/alpha/body.metal": {"retainedShaderID": "alpha"}},
+        prompt = worker.prompt(conflicts={"shaders/alpha/body.metal": {"retainedShaderID": "alpha"}},
                                clarifications=[])
         self.assertIn("Discard unrelated additions and continue creating the requested new shader", prompt)
         self.assertNotIn("edit the requested shader", prompt)
@@ -719,7 +719,7 @@ else:
         def interrupt_exhausted_cleanup(*args, **kwargs):
             result = git(*args, **kwargs)
             failures = json.loads(reply_path.read_text())
-            if args[:2] == ('reset', '--hard') and failures.get('count') == 3:
+            if args[:3] == ('read-tree', '--reset', '-u') and failures.get('count') == 3:
                 raise worker_module.WorkerInterrupted(15)
             return result
 
@@ -747,62 +747,31 @@ else:
         self.assertEqual(self.result(events)['shaderID'], 'gamma')
         self.assertEqual((self.job/'implementation-count').read_text(), '4')
 
-    def test_failed_repair_fetch_and_resume_preserve_candidate_checkpoint(self):
-        self.request['prompt'] = 'new'
-        self.save_request()
-        worker = worker_module.Worker(self.config, self.job)
-        name = 'shaders/gamma/body.metal'
-        candidate = self.root/name
-        reply_path = self.job / worker_module.REPLY_STATE
-
-        def malformed_reply(*_args, **_kwargs):
-            candidate.parent.mkdir()
-            candidate.write_bytes(b'NEW\n')
-            index = self.root/'index.json'
-            payload = json.loads(index.read_text())
-            payload['shaders'].append('gamma')
-            index.write_text(json.dumps(payload))
-            return []
-
-        def failing_fetch(target, *, after_reply):
-            git = target.git
-
-            def run(*args, **kwargs):
-                if args == ('fetch', 'origin', 'main') and (
-                        not after_reply or (reply_path.exists() and json.loads(reply_path.read_text())['count'])):
-                    raise worker_module.OperationalError('Injected fetch failure')
-                return git(*args, **kwargs)
-
-            return run
-
-        with patch.object(worker, 'codex', side_effect=malformed_reply), \
-                patch.object(worker, 'git', side_effect=failing_fetch(worker, after_reply=True)):
-            failure = self.worker_failure(worker)
-        self.assertTrue(failure['recoveryRequired'])
-        self.assertEqual(failure['failureKind'], 'checkoutCleanup')
-        self.assertIn('Injected fetch failure', failure['message'])
-        checkpoint = worker.read_candidate_checkpoint()
-        self.assertIn(b'gamma', checkpoint[0])
-        self.assertEqual(checkpoint[1][name][0], b'NEW\n')
-        self.assertEqual(checkpoint[2], ['gamma'])
-        reply_state = reply_path.read_bytes()
-        self.assertEqual(json.loads(reply_state)['count'], 1)
-        self.assertIsNone(worker.checkpoint.get('verificationRepair'))
-        self.assertEqual(candidate.read_bytes(), b'NEW\n')
-
-        restarted = worker_module.Worker(self.config, self.job)
-        with patch.object(restarted, 'git', side_effect=failing_fetch(restarted, after_reply=False)):
-            failure = self.worker_failure(restarted)
-        self.assertTrue(failure['recoveryRequired'])
-        self.assertFalse(restarted.owner.exists())
-        self.assertEqual(restarted.read_candidate_checkpoint(), checkpoint)
-        self.assertEqual(reply_path.read_bytes(), reply_state)
-        self.assertIsNone(restarted.checkpoint.get('verificationRepair'))
+    def test_commit_failure_reports_stdout_and_retains_verified_candidate(self):
+        git = self.config['git']
+        wrapper = self.base/'commit-failure'
+        wrapper.write_text(f"#!{sys.executable}\nimport os, sys\n"
+                           "if sys.argv[3] == 'commit':\n"
+                           "    print('nothing to commit')\n"
+                           "    sys.exit(23)\n"
+                           f"os.execv({git!r}, [{git!r}, *sys.argv[1:]])\n")
+        wrapper.chmod(0o755)
+        self.config['git'] = str(wrapper)
+        worker_module.write(self.config_path, self.config)
 
         code, events = self.run_worker()
-        self.assertEqual(code, 0, events)
-        self.assertEqual(self.result(events)['shaderID'], 'gamma')
-        self.assertEqual(self.git(self.root, 'show', 'origin/main:' + name), 'NEW\n')
+
+        self.assertEqual(code, 1, events)
+        failure = events[-1]
+        self.assertEqual(failure['failureKind'], 'requestFailedWithFilesRetained')
+        self.assertIn('git commit exited with status 23', failure['message'])
+        self.assertIn('stdout:\nnothing to commit', failure['message'])
+        self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD').strip(), self.base_sha)
+        self.assertEqual(self.git(self.root, 'status', '--porcelain'), '')
+        worker = worker_module.Worker(self.config, self.job)
+        snapshot = worker.candidate_checkpoint_record()
+        self.assertEqual(base64.b64decode(snapshot['verifiedFiles']['shaders/alpha/body.metal']), b'EDIT\n')
+        self.assertEqual(self.git(self.remote, 'rev-parse', 'main').strip(), self.base_sha)
 
     def test_codex_exit_preserves_candidate_for_recovery(self):
         self.codex.write_text(CODEX.replace("if status=='completed':",
@@ -847,30 +816,27 @@ else:
         self.assert_upstream_metadata_preserves_checkpoint(b'[' * 2000 + b'0' + b']' * 2000, 'nested JSON', nested=True)
 
     def assert_upstream_metadata_preserves_checkpoint(self, invalid, diagnostic, *, nested=False):
-        upstream = self.base/'upstream'
-        self.git(self.base, 'clone', '-b', 'main', self.remote, upstream)
-        self.git(upstream, 'config', 'user.name', 'Fixture')
-        self.git(upstream, 'config', 'user.email', 'fixture@example.invalid')
         worker = worker_module.Worker(self.config, self.job)
-
-        def codex(*args, **kwargs):
-            (self.root/'shaders/alpha/body.metal').write_bytes(b'EDIT\n')
-            (upstream/'shaders/beta/metadata.json').write_bytes(invalid)
-            self.git(upstream, 'commit', '-am', 'Malformed upstream metadata')
-            self.git(upstream, 'push', 'origin', 'main')
-            return []
+        worker.save(base=self.base_sha)
+        name = 'shaders/alpha/body.metal'
+        (self.root/name).write_bytes(b'EDIT\n')
+        worker.save_patch()
+        self.git(self.root, 'restore', '--', name)
+        (self.root/'shaders/beta/metadata.json').write_bytes(invalid)
+        self.git(self.root, 'commit', '-am', 'Malformed checkout metadata')
 
         decoding = self.decoder_with_recursion(invalid) if nested else contextlib.nullcontext()
-        with patch.object(worker, 'codex', side_effect=codex), decoding:
+        with patch.object(worker, 'codex', side_effect=AssertionError('Unexpected writable call')), decoding:
             failure = self.worker_failure(worker)
         self.assertTrue(failure['recoveryRequired'])
         self.assertIn('shaders/beta/metadata.json: ' + diagnostic, failure['message'])
         self.assertIn(b'+EDIT', worker.read_candidate_checkpoint()[0])
-        self.git(upstream, 'revert', '--no-edit', 'HEAD')
-        self.git(upstream, 'push', 'origin', 'main')
+        with contextlib.redirect_stdout(io.StringIO()):
+            worker.clean()
+        self.git(self.root, 'revert', '--no-edit', 'HEAD')
         code, events = self.run_worker()
         self.assertEqual(code, 0, events)
-        self.assertEqual(self.git(self.root, 'show', 'origin/main:shaders/alpha/body.metal'), 'EDIT\n')
+        self.assertEqual(self.git(self.root, 'show', 'origin/main:' + name), 'EDIT\n')
 
     @staticmethod
     def decoder_with_recursion(value):
@@ -921,7 +887,7 @@ else:
         def git(*args, **kwargs):
             if args == ('fetch', 'origin', 'main') and worker.checkpoint.get('commitSHA'):
                 raise worker_module.OperationalError('Cannot contact origin')
-            if push_rejected and args == ('push', 'origin', 'HEAD:main'):
+            if push_rejected and args[:2] == ('push', 'origin'):
                 return subprocess.CompletedProcess(args, 1, stdout='', stderr='Push rejected')
             return run_git(*args, **kwargs)
 
@@ -934,19 +900,16 @@ else:
         self.assertTrue(worker.owner.exists())
         self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD').strip(), sha)
         self.assertEqual(self.git(self.remote, 'rev-parse', 'main').strip(), self.base_sha if push_rejected else sha)
-        wrapper = self.base/'trace-recovery-git'
-        pushes = self.base/'recovery-push'
-        wrapper.write_text(f"#!{sys.executable}\nimport os, sys\nfrom pathlib import Path\n"
-                           f"if 'push' in sys.argv: Path({str(pushes)!r}).touch()\n"
-                           f"os.execv({self.config['git']!r}, sys.argv)\n")
-        wrapper.chmod(0o755)
-        self.config['git'] = str(wrapper)
-        worker_module.write(self.config_path, self.config)
         code, events = self.run_worker()
-        self.assertEqual(code, 0, events)
-        self.assertEqual(self.git(self.root, 'rev-list', '--count', f'{self.base_sha}..origin/main').strip(), '1')
-        self.assertEqual(self.result(events)['commitSHA'], sha)
-        self.assertEqual(pushes.exists(), push_rejected)
+        if push_rejected:
+            self.assertEqual(code, 1, events)
+            self.assertEqual(events[-1]['failureKind'], 'requestFailedWithFilesRetained')
+            self.assertEqual(self.git(self.remote, 'rev-parse', 'main').strip(), self.base_sha)
+            self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD').strip(), sha)
+        else:
+            self.assertEqual(code, 0, events)
+            self.assertEqual(self.result(events)['commitSHA'], sha)
+        self.assertFalse(any(e.get('timing', {}).get('stage') == 'push' for e in events))
         self.assertEqual((self.job/'implementation-count').read_text(), '1')
         self.assertEqual(sum('read-only' in call['args'] for call in self.invocations()), 1)
 
@@ -955,12 +918,12 @@ else:
         run_git = worker.git
 
         def git(*args, **kwargs):
-            if args == ('push', 'origin', 'HEAD:main'):
+            if args[:2] == ('push', 'origin'):
                 return subprocess.CompletedProcess(args, 1, stdout='', stderr='[remote rejected] protected branch')
             return run_git(*args, **kwargs)
 
         with patch.object(worker, 'git', side_effect=git), patch.object(worker, 'prepare_publication'), \
-                patch.object(worker, 'park_checkpoint', side_effect=OSError('Interrupted parking')):
+                patch.object(worker, 'finish_retained_failure', side_effect=worker_module.CleanupError('Interrupted parking')):
             failure = self.worker_failure(worker)
         self.assertTrue(failure['recoveryRequired'])
         self.assertTrue(worker.owner.exists())
@@ -1145,13 +1108,8 @@ else:
         checkpoint = self.job/'checkpoint.json'
         saved = json.loads(checkpoint.read_bytes())
         self.assertIsNone(saved['commitSHA'])
-        upstream = self.base/'upstream'
-        self.git(self.base, 'clone', '-b', 'main', self.remote, upstream)
-        self.git(upstream, 'config', 'user.name', 'Fixture')
-        self.git(upstream, 'config', 'user.email', 'fixture@example.invalid')
-        (upstream/'shaders/beta/metadata.json').write_text('{"id":"beta"}')
-        self.git(upstream, 'commit', '-am', 'Invalid metadata')
-        self.git(upstream, 'push', 'origin', 'main')
+        (self.root/'shaders/beta/metadata.json').write_text('{"id":"beta"}')
+        self.git(self.root, 'commit', '-am', 'Invalid metadata')
         for attempt in ('initial', None):
             with self.subTest(attempt=attempt):
                 worker_module.write(checkpoint, {**saved, 'attemptID': attempt, 'commitSHA': original['commitSHA']})
@@ -1300,37 +1258,32 @@ else:
                 self.assertEqual((self.root/'shaders/gamma/body.metal').read_bytes(), b'UPSTREAM\n')
             raise worker_module.WorkerInterrupted(15)
 
-        def interrupt_restore():
-            if worker.checkpoint['base'] != self.base_sha:
-                raise worker_module.WorkerInterrupted(15)
-            return restore()
-
-        def park_legacy():
-            invalid = save_patch()
-            worker.park_checkpoint()
-            snapshot = worker.candidate_checkpoint_record()
-            snapshot.pop('newShaderIDs')
-            snapshot.pop('base')
-            worker.write_candidate_checkpoint(snapshot)
-            return invalid
-
-        restore = worker.restore_owned_patch
         save_patch = worker.save_patch
-        patches = contextlib.ExitStack()
-        if interrupt:
-            patches.enter_context(patch.object(worker, 'restore_owned_patch', side_effect=interrupt_restore))
-        if legacy:
-            patches.enter_context(patch.object(worker, 'save_patch', side_effect=park_legacy))
-        with patches, patch.object(worker, 'codex', side_effect=codex), contextlib.redirect_stdout(io.StringIO()), \
+
+        def park_candidate():
+            save_patch()
+            worker.park_checkpoint()
+            if legacy:
+                snapshot = worker.candidate_checkpoint_record()
+                snapshot.pop('newShaderIDs')
+                snapshot.pop('base')
+                worker.write_candidate_checkpoint(snapshot)
+            raise worker_module.WorkerInterrupted(15)
+
+        with patch.object(worker, 'save_patch', side_effect=park_candidate), \
+                patch.object(worker, 'codex', side_effect=codex), contextlib.redirect_stdout(io.StringIO()), \
                 self.assertRaises(worker_module.WorkerInterrupted):
             worker.perform()
-        if not interrupt:
-            self.assertTrue(worker.restore_conflicts(None))
-            return
-        self.assertEqual(worker.read_candidate_checkpoint()[2], ['gamma'])
-        self.assertFalse(worker.restore_conflicts(None))
-        self.assertNotEqual(worker.checkpoint['base'], self.base_sha)
+
+        self.git(self.root, 'pull', '--ff-only', 'origin', 'main')
         worker = worker_module.Worker(self.config, self.job)
+        if interrupt:
+            with patch.object(worker, 'restore_owned_patch', side_effect=worker_module.WorkerInterrupted(15)), \
+                    contextlib.redirect_stdout(io.StringIO()), self.assertRaises(worker_module.WorkerInterrupted):
+                worker.perform()
+            self.assertEqual(worker.read_candidate_checkpoint()[2], ['gamma'])
+            self.assertFalse(worker.restore_conflicts(None))
+            worker = worker_module.Worker(self.config, self.job)
         with patch.object(worker, 'codex', side_effect=codex), contextlib.redirect_stdout(io.StringIO()), \
                 self.assertRaises(worker_module.WorkerInterrupted):
             worker.perform()
@@ -1438,6 +1391,9 @@ Path(sys.argv[3]).write_bytes"""
         (upstream/'shaders/beta/body.metal').write_text('INTERVENING\n')
         self.git(upstream, '-c', 'user.name=Upstream', '-c', 'user.email=upstream@example.invalid', 'commit', '-am', 'Advance main')
         self.git(upstream, 'push', 'origin', 'main')
+        # The user updates their checkout after the candidate has been parked.
+        (self.root/'.git/holodeck-request-owner.json').unlink()
+        self.git(self.root, 'pull', '--ff-only', 'origin', 'main')
 
         code, events = self.run_worker()
 
@@ -1597,31 +1553,25 @@ Path(sys.argv[3]).write_bytes"""
         self.git(self.root, 'commit', '-m', 'Publish with mode detection disabled')
         worker.verify_commit('HEAD', manifest)
 
-    def test_remote_advance_after_verification_does_not_reopen_fixed_repair(self):
-        self.request['prompt'] = 'repair'
-        self.save_request()
-        upstream = self.base/'upstream'
-        self.git(self.base, 'clone', '-b', 'main', self.remote, upstream)
+    def test_setup_and_request_accept_unpublished_commits_on_current_branch(self):
+        self.git(self.root, 'checkout', '-b', 'authoring')
+        self.git(self.root, 'commit', '--allow-empty', '-m', 'Unpublished before setup')
         worker = worker_module.Worker(self.config, self.job)
-        verify = worker.verify_candidate
-        verified_repairs = []
+        with patch.object(worker_module, 'run'), patch.object(worker, 'require_checker'), \
+                patch.object(worker, 'codex'), contextlib.redirect_stdout(io.StringIO()):
+            worker.preflight()
+        self.assertEqual(self.git(self.root, 'branch', '--show-current').strip(), 'authoring')
+        self.assertEqual(self.git(self.remote, 'rev-parse', 'main').strip(), self.base_sha)
+        self.git(self.root, 'commit', '--allow-empty', '-m', 'Unpublished after setup')
+        parent = self.git(self.root, 'rev-parse', 'HEAD').strip()
 
-        def advance(outcome, repair):
-            verify(outcome, repair)
-            verified_repairs.append(repair)
-            if len(verified_repairs) == 1:
-                (upstream/'shaders/beta/body.metal').write_text('UPSTREAM\n')
-                self.git(upstream, '-c', 'user.name=Upstream', '-c', 'user.email=upstream@example.invalid',
-                         'commit', '-am', 'Advance main after verification')
-                self.git(upstream, 'push', 'origin', 'main')
+        code, events = self.run_worker()
 
-        with patch.object(worker, 'verify_candidate', side_effect=advance):
-            with patch.object(worker, 'prepare_publication'), contextlib.redirect_stdout(io.StringIO()):
-                worker.perform()
-
-        self.assertEqual([repair.get('phase') for repair in verified_repairs], ['compile', None])
-        self.assertEqual((self.job/'implementation-count').read_text(), '2')
-        self.assertEqual((self.root/'shaders/beta/body.metal').read_text(), 'UPSTREAM\n')
+        self.assertEqual(code, 0, events)
+        self.assertEqual(self.git(self.root, 'branch', '--show-current').strip(), 'authoring')
+        self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD^').strip(), parent)
+        self.assertEqual(self.git(self.root, 'rev-parse', 'main').strip(), self.base_sha)
+        self.assertEqual(self.git(self.remote, 'rev-parse', 'main').strip(), self.result(events)['commitSHA'])
 
     def test_prompt_keeps_failing_shader_ahead_of_unrelated_paths(self):
         worker = self.ignored_worker()
@@ -1649,68 +1599,30 @@ Path(sys.argv[3]).write_bytes"""
         self.assertEqual(self.git(self.root,'status','--porcelain').strip(),'')
         self.assertFalse((self.job/'changes.patch').exists())
 
-    def test_push_race_preserves_intervening_shader_and_reverifies(self):
-        upstream=self.base/'upstream';self.git(self.base,'clone','-b','main',self.remote,upstream)
-        self.git(upstream,'config','user.name','Upstream');self.git(upstream,'config','user.email','upstream@example.invalid')
-        advances=[]
-        def race(event):
-            if event['event']=='preparePublication' and not advances:
-                (upstream/'shaders/beta/body.metal').write_text('INTERVENING\n');self.git(upstream,'add','--all');self.git(upstream,'commit','-m','Intervening edit');self.git(upstream,'push','origin','main');advances.append(True)
-        code,events=self.run_worker(race);self.assertEqual(code,0,events)
-        self.assertEqual((self.root/'shaders/beta/body.metal').read_text(),'INTERVENING\n')
-        self.assertEqual(len(list((self.job/'evidence').glob('*/manifest.json'))),2)
-        self.assertTrue(any(e['event']=='discardPublication' for e in events))
-
-    def test_push_race_reconciles_additions_without_overwriting_upstream(self):
-        import textwrap
-        self.request['prompt'] = 'new'
-        self.save_request()
-        self.codex.write_text(CODEX.replace("import json, sys", "import base64, json, sys").replace(
-            "    elif mode=='new' or",
-            textwrap.indent(textwrap.dedent("""\
-                elif 'resolvedRestoreConflicts' in schema['properties']:
-                    sid='delta'; kind='new'
-                    Path('shaders/delta').mkdir()
-                    context=json.loads('{' + prompt.split('\\n{', 1)[1])
-                    assert context['verificationRepair'] is None
-                    for conflict in context['restoreConflicts']:
-                        path=conflict['path']
-                        if not path.startswith('shaders/gamma/'): continue
-                        original=json.loads(Path(conflict['evidenceFile']).read_text())['files'][path]['candidate']
-                        data=base64.b64decode(original)
-                        if path.endswith('metadata.json'):
-                            metadata=json.loads(data); metadata['id']=sid; data=json.dumps(metadata).encode()
-                        Path('shaders/delta', Path(path).name).write_bytes(data)
-                """), '    ') + "    elif mode=='new' or"
-        ).replace("    print(json.dumps({'type':'thread.started'", """    if 'resolvedRestoreConflicts' in schema['properties']:
-        output['resolvedRestoreConflicts']=[item['path'] for item in context['restoreConflicts']]
-    print(json.dumps({'type':'thread.started'"""))
+    def test_push_race_leaves_both_histories_intact(self):
         upstream = self.base/'upstream'
         self.git(self.base, 'clone', '-b', 'main', self.remote, upstream)
-        pushed = False
+        self.git(self.root, 'checkout', '-b', 'authoring')
+        self.git(self.root, 'commit', '--allow-empty', '-m', 'Local ancestor')
+        parent = self.git(self.root, 'rev-parse', 'HEAD').strip()
 
         def race(event):
-            nonlocal pushed
-            if event['event'] != 'preparePublication' or pushed:
-                return
-            shader = upstream/'shaders/gamma'; shader.mkdir()
-            (shader/'body.metal').write_text('UPSTREAM\n')
-            candidate = self.root/'shaders/gamma/metadata.json'
-            (shader/'metadata.json').write_text(json.dumps({**json.loads(candidate.read_text()), 'name': 'Upstream'}))
-            (upstream/'index.json').write_bytes((self.root/'index.json').read_bytes())
-            self.git(upstream,'add','--all')
-            self.git(upstream,'-c','user.name=Upstream','-c','user.email=upstream@example.invalid','commit','-m','Add gamma')
-            self.git(upstream,'push','origin','main')
-            pushed = True
+            if event['event'] == 'preparePublication':
+                (upstream/'shaders/beta/body.metal').write_text('INTERVENING\n')
+                self.git(upstream, '-c', 'user.name=Upstream', '-c', 'user.email=upstream@example.invalid',
+                         'commit', '-am', 'Intervening edit')
+                self.git(upstream, 'push', 'origin', 'main')
 
         code, events = self.run_worker(race)
 
-        self.assertEqual(code, 0, events)
-        self.assertEqual(self.result(events)['shaderID'], 'delta')
-        self.assertEqual((self.root/'shaders/gamma/body.metal').read_text(), 'UPSTREAM\n')
-        self.assertEqual((self.root/'shaders/delta/body.metal').read_text(), 'NEW\n')
-        self.assertEqual(len(list((self.job/'evidence').glob('*/manifest.json'))), 2)
-        self.assertFalse((self.job/'restore-evidence').exists())
+        self.assertEqual(code, 1, events)
+        self.assertEqual(events[-1]['failureKind'], 'requestFailedWithFilesRetained')
+        self.assertIn('git push exited with status', events[-1]['message'])
+        self.assertEqual(self.git(self.root, 'branch', '--show-current').strip(), 'authoring')
+        self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD^').strip(), parent)
+        self.assertEqual(self.git(self.root, 'show', 'HEAD:shaders/alpha/body.metal'), 'EDIT\n')
+        self.assertEqual(self.git(self.remote, 'show', 'main:shaders/beta/body.metal'), 'INTERVENING\n')
+        self.assertEqual((self.job/'implementation-count').read_text(), '1')
 
     def test_boundary_rejects_other_bodies_logic_and_inconsistent_identity(self):
         worker=worker_module.Worker(self.config,self.job);worker.request=self.request;worker.save(base=self.base_sha)
@@ -1874,13 +1786,13 @@ Path(sys.argv[3]).write_bytes"""
                     assert 'retainedShaderID' not in conflicts[0]
                     assert 'retain its ID' in prompt
                     assert '<<<<<<<' in before and 'UPSTREAM' in before and 'REPAIRED' in before
-                    assert count in (3, 4, 5)
-                    if count == 3:
+                    assert count in (2, 3, 4)
+                    if count == 2:
                         status, changed, question = 'needsClarification', False, 'Keep the upstream detail?'
-                    if count == 4:
+                    if count == 3:
                         assert (directory/'answer.json').exists()
                     resolved = 'REPAIRED\\nUPSTREAM\\n/*\\n========================================\\n*/\\n'
-                    Path('shaders/gamma/body.metal').write_text(before if count < 5 else resolved)
+                    Path('shaders/gamma/body.metal').write_text(before if count < 4 else resolved)
                 '''), '    ') + "    if status=='completed':").replace(
                     "    elif (directory/'repair.json').exists() and mode=='new':\n",
                     "    elif (directory/'repair.json').exists() and mode=='new':\n"
@@ -1889,25 +1801,20 @@ Path(sys.argv[3]).write_bytes"""
                     "    if 'resolvedRestoreConflicts' in schema['properties']:\n"
                     "        output['resolvedRestoreConflicts'] = [entry['path'] for entry in conflicts]\n"
                     "    print(json.dumps({'type':'thread.started'"))
-        upstream = self.base/'upstream'
-        self.git(self.base, 'clone', '-b', 'main', self.remote, upstream)
-        pushed = False
+        worker = worker_module.Worker(self.config, self.job)
+        worker.request = self.request
+        worker.save(base=first['commitSHA'])
+        name = 'shaders/gamma/body.metal'
+        (self.root/name).write_text('REPAIRED\n')
+        worker.save_patch()
+        # Resume the parked candidate after the user updates their own checkout.
+        (self.root/name).write_text('UPSTREAM\n')
+        (self.root/'shaders/beta/body.metal').write_text('INTERVENING\n')
+        self.git(self.root, 'commit', '-am', 'Update checkout after parking the repair')
+        self.git(self.root, 'push', 'origin', 'main')
+        worker_module.write(self.job/'restore-conflicts.json', {name: {'path': name, 'retainedShaderID': 'gamma'}})
 
-        def race(event):
-            nonlocal pushed
-            if event['event'] != 'preparePublication' or pushed:
-                return
-            (upstream/'shaders/gamma/body.metal').write_text('UPSTREAM\n')
-            (upstream/'shaders/beta/body.metal').write_text('INTERVENING\n')
-            self.git(upstream, '-c', 'user.name=Upstream', '-c', 'user.email=upstream@example.invalid',
-                     'commit', '-am', 'Upstream edits the published shader')
-            self.git(upstream, 'push', 'origin', 'main')
-            # A previous worker may already have persisted the wrong constraint.
-            name = 'shaders/gamma/body.metal'
-            worker_module.write(self.job/'restore-conflicts.json', {name: {'path': name, 'retainedShaderID': 'gamma'}})
-            pushed = True
-
-        code, paused = self.run_worker(race)
+        code, paused = self.run_worker()
         self.assertEqual(code, 0, paused)
         self.assertTrue(any(event.get('question') == 'Keep the upstream detail?' for event in paused))
         self.assertTrue((self.job/'restore-conflicts.json').exists())
@@ -1917,7 +1824,6 @@ Path(sys.argv[3]).write_bytes"""
         code, events = self.run_worker()
 
         self.assertEqual(code, 0, events)
-        self.assertTrue(pushed)
         repaired = self.result(events)
         self.assertEqual((repaired['outputKind'], repaired['shaderID']), ('new', 'gamma'))
         self.assertNotEqual(repaired['commitSHA'], first['commitSHA'])
@@ -1925,7 +1831,7 @@ Path(sys.argv[3]).write_bytes"""
                          'REPAIRED\nUPSTREAM\n/*\n========================================\n*/\n')
         self.assertEqual(self.git(self.root, 'show', 'origin/main:shaders/beta/body.metal'), 'INTERVENING\n')
         self.assertTrue(any(event['event'] == 'log' and 'Remove merge conflict markers' in event['text'] for event in events))
-        self.assertEqual((self.job/'implementation-count').read_text(), '5')
+        self.assertEqual((self.job/'implementation-count').read_text(), '4')
 
     def test_unchanged_activation_repair_keeps_prior_change_without_empty_commit(self):
         code,events=self.run_worker();self.assertEqual(code,0,events);first=self.result(events)
@@ -2190,10 +2096,9 @@ Path(sys.argv[3]).write_bytes"""
         self.assertTrue(ignored.is_dir())
         self.assertTrue(preserved.is_dir())
 
-    def test_cleanup_preserves_target_file_with_different_case(self):
+    def test_cleanup_rejects_other_target_revision_before_touching_files(self):
         worker = self.ignored_worker()
-        if not (self.root/'shaders/ALPHA/body.metal').exists():
-            self.skipTest('Requires a case-insensitive checkout')
+        base = self.git(self.root, 'rev-parse', 'HEAD')
         remote = self.base/'upstream'
         self.git(self.base, 'clone', '-b', 'main', self.remote, remote)
         up_dir = remote/'shaders/gamma'; up_dir.mkdir()
@@ -2206,10 +2111,10 @@ Path(sys.argv[3]).write_bytes"""
         local = self.root/'shaders/GAMMA'; local.mkdir()
         (local/'body.metal').write_text('LOCAL\n')
 
-        worker.clean(revision=self.git(self.root, 'rev-parse', 'origin/main').strip())
-
-        self.assertEqual((self.root/'shaders/gamma/body.metal').read_text(), 'UPSTREAM\n')
-        self.assertFalse(self.git(self.root, 'status', '--porcelain'))
+        with self.assertRaisesRegex(worker_module.CleanupError, 'checkout changed during the request'):
+            worker.clean(revision=self.git(self.root, 'rev-parse', 'origin/main').strip())
+        self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD'), base)
+        self.assertEqual((local/'body.metal').read_text(), 'LOCAL\n')
 
     def test_malformed_cleanup_record_fails_before_reset(self):
         worker = self.ignored_worker()
@@ -2520,7 +2425,7 @@ Path(sys.argv[3]).write_bytes"""
         outcome = {'outputKind': 'edited', 'shaderID': 'alpha', 'resolvedRestoreConflicts': [name]}
         candidate.write_text('>>>>>>>>>>> theirs\n')
         before = self.git(self.root, 'ls-files', '--stage')
-        with self.assertRaisesRegex(worker_module.OperationalError, 'Codex changed Git state'):
+        with self.assertRaisesRegex(worker_module.CleanupError, 'checkout changed during the request'):
             worker.accept_restore_resolution(outcome, conflicts)
         self.assertEqual(self.git(self.root, 'ls-files', '--stage'), before)
 
@@ -2593,7 +2498,7 @@ Path(sys.argv[3]).write_bytes"""
 
         def interrupt_after_reset(*args, **kwargs):
             result = git(*args, **kwargs)
-            if args[:2] == ('reset', '--hard'):
+            if args[:3] == ('read-tree', '--reset', '-u'):
                 raise worker_module.WorkerInterrupted(15)
             return result
 
@@ -2662,7 +2567,7 @@ Path(sys.argv[3]).write_bytes"""
         self.assertEqual((self.root/'ignored/original').read_text(),'failed attempt data')
 
     def test_host_ignored_outputs_do_not_trigger_shader_repair(self):
-        self.ignored_worker()
+        self.ignored_worker().clean()
         (self.root/'.fixture-validation.json').write_text(json.dumps({'writeIgnoredOutput':True}))
         self.git(self.root,'add','--all');self.git(self.root,'commit','-m','Validator output fixture');self.git(self.root,'push','origin','main')
         code,events=self.run_worker();self.assertEqual(code,0,events)
