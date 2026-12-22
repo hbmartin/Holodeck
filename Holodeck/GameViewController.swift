@@ -14,7 +14,7 @@ struct EmptyPickerFocusRestoration {
     }
 }
 
-final class GameViewController: UIViewController, UICollectionViewDataSource, UICollectionViewDelegateFlowLayout {
+final class GameViewController: UIViewController, UICollectionViewDataSource, UICollectionViewDelegateFlowLayout, UIGestureRecognizerDelegate {
     @Dependency(\.rendererFactory) private var rendererFactory
     @Dependency(\.shaderPreferences) private var shaderPreferences
     @Dependency(\.catalogService) private var catalogService
@@ -38,6 +38,7 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
     private let localControls = UIStackView()
     private let changeMacButton = UIButton(type: .system)
     private let checkUpdatesButton = UIButton(type: .system)
+    private let newShaderButton = UIButton(type: .system)
     private weak var emptyPickerFocusButton: UIButton?
     private var emptyPickerRestoration = EmptyPickerFocusRestoration()
     private var sceneIsActive = false
@@ -81,8 +82,8 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
     private var browsingShaderID: String?
     private var pickerIsVisible = false
     private var browsingIndexPath: IndexPath?
-    private lazy var selectGesture = UITapGestureRecognizer(target: self, action: #selector(openPlaybackActionsFromRemote))
-    private lazy var menuGesture = UITapGestureRecognizer(target: self, action: #selector(closePickerFromRemote))
+    private lazy var selectGesture = UITapGestureRecognizer(target: self, action: #selector(selectFromRemote))
+    private lazy var menuGesture = UITapGestureRecognizer(target: self, action: #selector(menuFromRemote))
     private let collectionView: UICollectionView = {
         let layout = UICollectionViewFlowLayout()
         layout.scrollDirection = .horizontal
@@ -129,6 +130,7 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
         selectGesture.allowedPressTypes = [NSNumber(value: UIPress.PressType.select.rawValue)]
         view.addGestureRecognizer(selectGesture)
         menuGesture.allowedPressTypes = [NSNumber(value: UIPress.PressType.menu.rawValue)]
+        menuGesture.delegate = self
         menuGesture.isEnabled = false
         view.addGestureRecognizer(menuGesture)
         guard let metalView = view as? MTKView else {
@@ -157,6 +159,7 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
                     guard let self else { return }
                     if self.requestsController?.blocksBrowsing == true, self.pickerIsVisible { self.hidePicker() }
                     self.changeMacButton.isEnabled = self.requestsController?.blocksBrowsing != true
+                    self.updateNewShaderButton()
                 }
                 requestsController = requests
             }
@@ -247,6 +250,7 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
     func applyLocalState(_ state: LocalClientState) {
         localState = state
         requestsController?.applyConnection(state)
+        updateNewShaderButton()
         localStatusLabel.text = state.status.message
         if shaders.isEmpty {
             catalogErrorMessage = session.catalogFailure?.message
@@ -420,8 +424,13 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
         checkUpdatesButton.setTitle("Check for Scene Updates", for: .normal)
         checkUpdatesButton.accessibilityIdentifier = "check-scene-updates"
         checkUpdatesButton.addTarget(self, action: #selector(checkLocalUpdates), for: .primaryActionTriggered)
+        newShaderButton.setTitle("New", for: .normal)
+        newShaderButton.accessibilityIdentifier = "new-shader"
+        newShaderButton.addTarget(self, action: #selector(openRequestInput), for: .primaryActionTriggered)
+        newShaderButton.isEnabled = false
         localControls.addArrangedSubview(changeMacButton)
         localControls.addArrangedSubview(checkUpdatesButton)
+        localControls.addArrangedSubview(newShaderButton)
         localControls.spacing = 24
         localControls.isHidden = !catalogService.usesLocalNetwork
         let heading = UIStackView(arrangedSubviews: [eyebrow, title, statusRow, updateNotice, localStatusLabel, localControls, filterControls])
@@ -500,7 +509,18 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
             spinner.startAnimating()
         } else { spinner.stopAnimating() }
         let idleRecovery = session.requiresExplicitSelection && session.activeShader == nil && pendingSelection == nil
-        menuGesture.isEnabled = pickerIsVisible && unavailableMessage == nil && !idleRecovery
+        menuGesture.isEnabled = unavailableMessage == nil
+            && (pickerIsVisible ? !idleRecovery : session.activeShader != nil)
+        updateNewShaderButton()
+    }
+
+    private func updateNewShaderButton() {
+        newShaderButton.isEnabled = session.activeShader != nil && requestsController?.canInput == true
+    }
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        // Let presented dialogs, including the request keyboard, handle their own Back press.
+        presentedViewController == nil || chooser?.presentingViewController != nil
     }
 
     override func didReceiveMemoryWarning() {
@@ -562,7 +582,6 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
         emptyPickerFocusButton = nil
         emptyPickerRestoration.pending = false
         selectGesture.isEnabled = true
-        menuGesture.isEnabled = false
         (view as? ShowcaseMetalView)?.acceptsFocus = true
         picker.isHidden = true
         showLoadingHintIfNeeded()
@@ -575,17 +594,20 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
         session.select(shader, origin: origin)
     }
 
-    @objc func openPlaybackActionsFromRemote() {
-        guard requestsController?.blocksBrowsing != true else { return }
-        guard session.activeShader != nil, !pickerIsVisible, presentedViewController == nil else { openPickerFromRemote(); return }
-        let actions = UIAlertController(title: "Holodeck", message: requestsController?.canInput == true ? nil : requestsController?.availabilityMessage,
-                                        preferredStyle: .alert)
-        let gallery = UIAlertAction(title: "Gallery", style: .default) { [weak self] _ in self?.openPickerFromRemote() }
-        actions.addAction(gallery); actions.preferredAction = gallery
-        let input = UIAlertAction(title: "Input", style: .default) { [weak self] _ in self?.requestsController?.compose() }
-        input.isEnabled = requestsController?.canInput == true; actions.addAction(input)
-        actions.addAction(UIAlertAction(title: "Back", style: .cancel))
-        present(actions, animated: true)
+    @objc private func selectFromRemote() {
+        guard !pickerIsVisible, presentedViewController == nil, requestsController?.blocksBrowsing != true else { return }
+        if session.activeShader == nil { openPickerFromRemote() }
+        else { openRequestInput() }
+    }
+
+    @objc private func menuFromRemote() {
+        if pickerIsVisible { closePickerFromRemote() }
+        else if session.activeShader != nil { openPickerFromRemote() }
+    }
+
+    @objc private func openRequestInput() {
+        guard session.activeShader != nil else { return }
+        requestsController?.compose()
     }
 
     @objc func openPickerFromRemote() {
@@ -620,7 +642,7 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
     }
 
     private func showStartupHint() {
-        hintLabel.text = "Press Select to choose a shader"
+        hintLabel.text = requestsController?.canInput == true ? "Menu for Gallery · Select for Input" : "Menu for Gallery"
         hint.isHidden = false
         let clock = hintClock
         hintTask = withDependencies(from: self) {

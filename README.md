@@ -38,7 +38,7 @@ The Mac TestFlight build reads a shader folder you choose and supports playback,
 ## Controls
 
 - Launch restores the last successfully activated shader full screen. A first launch discovers your Mac and waits for approval before downloading its local catalog and starting the default shader. A saved ID no longer in the catalog also resolves to its default. If a remembered shader fails to compile, the picker reports the error and keeps that saved ID until another shader succeeds.
-- Press **Select**, then **Gallery**, to open the shader picker, use directional input to browse, and press **Select** to load a shader.
+- Press **Menu / Back** during playback to open the Gallery. Use directional input to browse and press **Select** on a shader to load it.
 - **Back** dismisses the picker while playback or startup loading is available. After startup compilation fails, Back returns to the Home screen from idle recovery. During a pending recovery selection, the first Back cancels it; the next Back returns Home. While a shader is loading, the current one keeps running. Dismissing a pending selection retains the current shader.
 - During startup, Back leaves the startup shader loading and restores its loading hint. If you dismiss a different pending selection before any shader is active, that selection is canceled and the latest resolved startup shader loads again, provided startup has not failed. Reopening the picker focuses the active shader; compilation results and interruptions preserve your place while browsing.
 - Animation and drawing pause when the scene becomes inactive. Temporary interruptions preserve the Mac connection and pairing; entering the background stops discovery and networking.
@@ -93,7 +93,7 @@ In the local Mac build, choose **File → Request New Shader…** to describe a 
 
 In either Mac build, **File → Export Shader Source…** saves the playing scene as a single `.metal` file with the same assembled source the viewer uses, including shared helpers.
 
-During playback, Select offers **Gallery** (default focus) or **Input**. Input captures the actual shader source, metadata, clean frame and animation time before opening system text entry. An approved TV can submit an independent request, answer clarifications and receive the resulting shader. Manual requests keep playback running with progress and lock browsing while connected; cached browsing returns during a Mac outage.
+During playback, press **Menu / Back** to open the Gallery or **Select** to open the shader request dialog. **New** in the Gallery opens the same dialog. The request uses the playing shader’s source, metadata, clean frame and animation time. Press **Done** on the tvOS keyboard to submit. An approved TV can answer clarifications and receive the resulting shader. Manual requests keep playback running with progress and lock browsing while connected. Cached browsing returns during a Mac outage.
 
 Enable requests in **Mac Settings → Codex Shader Requests** after choosing a clean, existing checkout with authoring schema 1 and the script-free migration on `origin/main`. Select a model explicitly; High reasoning is the default. Setup verifies Codex login, model/image/JSON compatibility, Git access and identity, Python and both Metal SDK compilers. The app bundles its rendering CLI. Enabling makes this checkout app-managed; source work must already be committed on remote main. Model/reasoning settings belong to Holodeck and are captured with each request.
 
