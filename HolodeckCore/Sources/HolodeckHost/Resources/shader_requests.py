@@ -189,6 +189,8 @@ class Worker:
         self.implementation_timing_stage = "implementation"
         self.checkpoint_path = self.directory / "checkpoint.json"
         self.checkpoint = json.loads(self.checkpoint_path.read_text()) if self.checkpoint_path.exists() else {}
+        self.baseline_blob_revision = None
+        self.baseline_blobs = {}
         self.gitdir = Path(self.git("rev-parse", "--absolute-git-dir").strip())
         self.owner = self.gitdir / "holodeck-request-owner.json"
         self.checkout_identity = self.gitdir / "holodeck-checkout-id"
@@ -1190,9 +1192,22 @@ class Worker:
         return digest(json.dumps(manifest, sort_keys=True))
 
     def source(self, shader_id, revision=None):
+        cache = None
+        # Only reuse reads from the current pinned baseline. Candidate files can change between passes.
+        if revision and revision == self.checkpoint.get("base") and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", revision):
+            if revision != self.baseline_blob_revision:
+                self.baseline_blob_revision = revision
+                self.baseline_blobs.clear()
+            cache = self.baseline_blobs
+
         def read(name):
             if revision:
-                return self.git("show", f"{revision}:{name}", raw=True).decode("utf-8")
+                if cache is not None and name in cache:
+                    return cache[name]
+                text = self.git("show", f"{revision}:{name}", raw=True).decode("utf-8")
+                if cache is not None:
+                    cache[name] = text
+                return text
             path = self.root / name
             if path.is_symlink() or self.root not in path.resolve().parents:
                 raise CandidateError("Source paths must stay inside the checkout")

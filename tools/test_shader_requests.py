@@ -2808,6 +2808,53 @@ Path(sys.argv[3]).write_bytes"""
         self.assertEqual(observed,['EDIT\n','ALPHA\n'])
         self.assertEqual((self.root/'shaders/alpha/body.metal').read_text(),'EDIT\n')
 
+    def test_review_and_preview_selection_share_pinned_baseline_reads(self):
+        worker = worker_module.Worker(self.config, self.job)
+        worker.save(base=self.base_sha)
+        before_ids = set(worker.baseline_ids())
+        outcome = {"shaderID": "alpha"}
+
+        with patch.object(worker, "git", wraps=worker.git) as git:
+            self.assertIsNotNone(worker.visual_sources("alpha", outcome, before_ids))
+            self.assertIsNone(worker.visual_sources("beta", outcome, before_ids))
+            self.assertEqual(worker.required_previews(outcome), ["alpha"])
+
+            # The same baseline is valid, but a candidate helper edit affects both shaders.
+            (self.root / "shared/common.metal").write_text("CHANGED\n")
+            self.assertEqual(worker.visual_sources("beta", outcome, before_ids), {
+                "before": "COMMON\nBETA\nFRAGMENT\n",
+                "after": "CHANGED\nBETA\nFRAGMENT\n",
+            })
+            self.assertEqual(worker.required_previews(outcome), ["alpha", "beta"])
+
+        reads = [call.args[1] for call in git.call_args_list if call.args[0] == "show"]
+        self.assertCountEqual(reads, [
+            f"{self.base_sha}:shared/common.metal",
+            f"{self.base_sha}:shared/fragment.metal",
+            f"{self.base_sha}:shaders/alpha/body.metal",
+            f"{self.base_sha}:shaders/alpha/metadata.json",
+            f"{self.base_sha}:shaders/beta/body.metal",
+            f"{self.base_sha}:shaders/beta/metadata.json",
+        ])
+
+    def test_baseline_blob_cache_follows_the_pinned_commit(self):
+        worker = worker_module.Worker(self.config, self.job)
+        worker.save(base=self.base_sha)
+        original = "COMMON\nALPHA\nFRAGMENT\n"
+        self.assertEqual(worker.source("alpha", self.base_sha), original)
+        self.assertEqual(worker.source("alpha", "HEAD"), original)
+
+        (self.root / "shared/common.metal").write_text("UPSTREAM\n")
+        self.git(self.root, "commit", "-am", "Update the baseline helper")
+        new_base = self.git(self.root, "rev-parse", "HEAD").strip()
+        updated = "UPSTREAM\nALPHA\nFRAGMENT\n"
+        self.assertEqual(worker.source("alpha", "HEAD"), updated)
+        worker.save(base=new_base)
+        self.assertEqual(worker.source("alpha", new_base), updated)
+        self.assertIsNone(worker.visual_sources("alpha", {"shaderID": "beta"}, {"alpha", "beta"}))
+        self.assertEqual(worker.required_previews({"shaderID": "beta"}), ["beta"])
+        self.assertEqual(worker.source("alpha", self.base_sha), original)
+
     def test_required_previews_follow_source_changes_and_survive_result_recovery(self):
         self.request['prompt']='helper';self.save_request()
         code,events=self.run_worker();self.assertEqual(code,0,events)
