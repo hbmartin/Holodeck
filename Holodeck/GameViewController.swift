@@ -84,6 +84,11 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
     private var browsingIndexPath: IndexPath?
     private lazy var selectGesture = UITapGestureRecognizer(target: self, action: #selector(selectFromRemote))
     private lazy var menuGesture = UITapGestureRecognizer(target: self, action: #selector(menuFromRemote))
+    private lazy var playbackPan = UIPanGestureRecognizer(target: self, action: #selector(dragShader(_:)))
+    private lazy var playPauseGesture = UITapGestureRecognizer(target: self, action: #selector(playPausePressed))
+    #if DEBUG
+    var playPauseTestAction: (() -> Void)?
+    #endif
     private let collectionView: UICollectionView = {
         let layout = UICollectionViewFlowLayout()
         layout.scrollDirection = .horizontal
@@ -133,6 +138,14 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
         menuGesture.delegate = self
         menuGesture.isEnabled = false
         view.addGestureRecognizer(menuGesture)
+        playbackPan.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirect.rawValue)]
+        playbackPan.allowedPressTypes = []
+        playbackPan.delegate = self
+        view.addGestureRecognizer(playbackPan)
+        playPauseGesture.allowedTouchTypes = []
+        playPauseGesture.allowedPressTypes = [NSNumber(value: UIPress.PressType.playPause.rawValue)]
+        playPauseGesture.delegate = self
+        view.addGestureRecognizer(playPauseGesture)
         guard let metalView = view as? MTKView else {
             showUnavailable(RendererStartupError.metalUnavailable.localizedDescription)
             return
@@ -519,8 +532,14 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
     }
 
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        // Let presented dialogs, including the request keyboard, handle their own Back press.
-        presentedViewController == nil || chooser?.presentingViewController != nil
+        if gestureRecognizer === menuGesture {
+            // Let presented dialogs, including the request keyboard, handle their own Back press.
+            return presentedViewController == nil || chooser?.presentingViewController != nil
+        }
+        #if DEBUG
+        if gestureRecognizer === playPauseGesture, playPauseTestAction != nil { return true }
+        #endif
+        return acceptsShaderInput
     }
 
     override func didReceiveMemoryWarning() {
@@ -608,6 +627,38 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
     @objc private func openRequestInput() {
         guard session.activeShader != nil else { return }
         requestsController?.compose()
+    }
+
+    private var acceptsShaderInput: Bool {
+        sceneIsActive && sceneIsForeground && unavailableMessage == nil && renderer?.activeShader != nil
+            && !pickerIsVisible && presentedViewController == nil && requestsController?.blocksBrowsing != true
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard gestureRecognizer === playbackPan || otherGestureRecognizer === playbackPan else { return false }
+        let buttonGesture = gestureRecognizer === playbackPan ? otherGestureRecognizer : gestureRecognizer
+        return buttonGesture === selectGesture || buttonGesture === menuGesture || buttonGesture === playPauseGesture
+    }
+
+    @objc private func dragShader(_ pan: UIPanGestureRecognizer) {
+        let translation = pan.translation(in: view)
+        pan.setTranslation(.zero, in: view)
+        guard acceptsShaderInput, pan.state == .began || pan.state == .changed || pan.state == .ended else { return }
+        let size = view.bounds.size
+        guard size.width > 0, size.height > 0 else { return }
+        renderer?.moveInteraction(by: SIMD2(Float(translation.x / size.width), Float(translation.y / size.height)))
+    }
+
+    @objc private func playPausePressed() {
+        #if DEBUG
+        if let playPauseTestAction {
+            playPauseTestAction()
+            return
+        }
+        #endif
+        guard acceptsShaderInput else { return }
+        renderer?.triggerInteractionRipple()
     }
 
     @objc func openPickerFromRemote() {

@@ -71,13 +71,13 @@ nonisolated public func makeShaderPipeline(device: any MTLDevice, library: any M
     guard let vertex = library.makeFunction(name: "vertexShader") else {
         throw ShaderCompilationError.missingFunction("vertexShader")
     }
-    guard let fragment = library.makeFunction(name: "fragmentShader") else {
+    guard let fallbackFragment = library.makeFunction(name: "fragmentShader") else {
         throw ShaderCompilationError.missingFunction("fragmentShader")
     }
     let descriptor = MTLRenderPipelineDescriptor()
     if let label { descriptor.label = label }
     descriptor.vertexFunction = vertex
-    descriptor.fragmentFunction = fragment
+    descriptor.fragmentFunction = library.makeFunction(name: "fragmentShaderWithInput") ?? fallbackFragment
     descriptor.colorAttachments[0].pixelFormat = pixelFormat
     descriptor.rasterSampleCount = 1
     do { return try device.makeRenderPipelineState(descriptor: descriptor) }

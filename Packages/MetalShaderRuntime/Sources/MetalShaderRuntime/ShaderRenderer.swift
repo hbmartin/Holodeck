@@ -143,6 +143,7 @@ public final class ShaderRenderer<Program: ShaderProgram>: NSObject, MTKViewDele
     private var nativeDrawableSize = CGSize(width: 1, height: 1)
     private var timingGeneration: UInt64 = 0
     private var resolution = SIMD2<Float>(1, 1)
+    private var interaction = ShaderInteractionUniforms()
     public private(set) var activeProgram: Program?
 
     /// Called with the presentation timestamp and GPU milliseconds of each delivered frame.
@@ -504,6 +505,7 @@ public final class ShaderRenderer<Program: ShaderProgram>: NSObject, MTKViewDele
             guard request == selectionRequest else { return false }
             pipelineState = pipeline
             activeProgram = program
+            interaction = ShaderInteractionUniforms()
             clock.reset(at: now(), running: isActive)
             resetMeasurements()
             return true
@@ -514,6 +516,14 @@ public final class ShaderRenderer<Program: ShaderProgram>: NSObject, MTKViewDele
     }
 
     public func cancelPendingSelection() { selectionRequest &+= 1 }
+
+    public func moveInteraction(by delta: SIMD2<Float>) {
+        interaction.move(by: delta)
+    }
+
+    public func triggerInteractionRipple() {
+        interaction.triggerRipple(at: animationTime)
+    }
 
     public func setActive(_ active: Bool) {
         let snapshotNow = snapshotClock.now()
@@ -540,6 +550,7 @@ public final class ShaderRenderer<Program: ShaderProgram>: NSObject, MTKViewDele
         encoder.setRenderPipelineState(pipelineState)
         // Metal copies these bytes; no shared mutable GPU buffer is needed.
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<ShaderUniforms>.stride, index: 0)
+        interaction.bind(to: encoder)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
         encodeCapture(from: drawable.texture, animationTime: uniforms.time, commandBuffer: commandBuffer)

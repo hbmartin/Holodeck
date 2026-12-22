@@ -50,25 +50,19 @@ final class UITestFixtures: NSObject {
     func installControls(on controller: GameViewController) {
         self.controller = controller
         if arguments.contains("--ui-test-hold-initial-shader") {
-            let releaseGesture = UITapGestureRecognizer(target: self, action: #selector(releaseInitialShader))
-            releaseGesture.allowedPressTypes = [NSNumber(value: UIPress.PressType.playPause.rawValue)]
-            controller.view.addGestureRecognizer(releaseGesture)
+            controller.playPauseTestAction = { [weak self] in self?.releaseInitialShader() }
         } else if arguments.contains("--ui-test-refresh-catalog") {
-            let refreshGesture = UITapGestureRecognizer(target: self, action: #selector(refreshCatalog))
-            refreshGesture.allowedPressTypes = [NSNumber(value: UIPress.PressType.playPause.rawValue)]
-            controller.view.addGestureRecognizer(refreshGesture)
+            controller.playPauseTestAction = { [weak self] in self?.refreshCatalog() }
         } else if arguments.contains("--ui-test-repeat-activation") {
-            let activationGesture = UITapGestureRecognizer(target: self, action: #selector(repeatActivation))
-            activationGesture.allowedPressTypes = [NSNumber(value: UIPress.PressType.playPause.rawValue)]
-            controller.view.addGestureRecognizer(activationGesture)
+            controller.playPauseTestAction = { [weak self] in self?.repeatActivation() }
         }
     }
 
-    @objc private func releaseInitialShader() {
+    private func releaseInitialShader() {
         Task { await gate.release() }
     }
 
-    @objc private func refreshCatalog() {
+    private func refreshCatalog() {
         guard var snapshot = catalogFixture?.snapshot else { return }
         var added = snapshot.manifest.shaders[0]
         added.id = "ninth-shader"
@@ -82,7 +76,7 @@ final class UITestFixtures: NSObject {
         if let validated = try? snapshot.validated() { controller?.applyCatalog(validated) }
     }
 
-    @objc private func repeatActivation() {
+    private func repeatActivation() {
         controller?.setSceneActive(false)
         controller?.setSceneActive(true)
         controller?.setSceneActive(true)
