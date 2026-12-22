@@ -47,6 +47,7 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     func sceneDidDisconnect(_ scene: UIScene) {
+        UIApplication.shared.isIdleTimerDisabled = false
         (window?.rootViewController as? GameViewController)?.setSceneActive(false)
         (window?.rootViewController as? GameViewController)?.setSceneForeground(false)
         // Called as the scene is being released by the system.
@@ -56,6 +57,7 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     func sceneDidBecomeActive(_ scene: UIScene) {
+        UIApplication.shared.isIdleTimerDisabled = true
         (window?.rootViewController as? GameViewController)?.setSceneForeground(true)
         (window?.rootViewController as? GameViewController)?.setSceneActive(true)
         // Called when the scene has moved from an inactive state to an active state.
@@ -69,12 +71,14 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     func sceneWillEnterForeground(_ scene: UIScene) {
+        UIApplication.shared.isIdleTimerDisabled = true
         (window?.rootViewController as? GameViewController)?.setSceneForeground(true)
         // Called as the scene transitions from the background to the foreground.
         // Use this method to undo the changes made on entering the background.
     }
 
     func sceneDidEnterBackground(_ scene: UIScene) {
+        UIApplication.shared.isIdleTimerDisabled = false
         (window?.rootViewController as? GameViewController)?.setSceneActive(false)
         (window?.rootViewController as? GameViewController)?.setSceneForeground(false)
         // Called as the scene transitions from the foreground to the background.

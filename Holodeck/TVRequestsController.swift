@@ -1,3 +1,4 @@
+import Combine
 import UIKit
 import HolodeckCore
 
@@ -31,6 +32,8 @@ final class TVRequestsController {
     private var seenTerminal: Set<UUID> = []
     private var deliveries: Set<UUID> = []
     private var answering: Set<UUID> = []
+    private var requestInputObserver: AnyCancellable?
+    private var isSubmittingInput = false
     private weak var clarificationAlert: UIAlertController?
     private var dismissedShaders: Set<String> = []
     private var attemptedVersions: Set<String> = []
@@ -163,28 +166,38 @@ final class TVRequestsController {
     }
     func compose() {
         guard canInput, let presenter else { showBanner(availabilityMessage); return }
-        Task {
-            do {
-                let context = try await operations.capture()
-                guard canInput, presenter.presentedViewController == nil else { return }
-                let alert = UIAlertController(title: "Shader Request", message: "Watching \(context.name). Describe a change or a new scene.", preferredStyle: .alert)
-                let submit = UIAlertAction(title: "Submit", style: .default) { [weak self, weak alert] _ in
-                    guard let prompt = alert?.textFields?.first?.text, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-                    self?.submit(ShaderRequest(prompt: prompt, context: context))
+        guard !isSubmittingInput, presenter.presentedViewController == nil, let shader = session.activeShader else { return }
+        let alert = UIAlertController(title: "Shader Request",
+            message: "Watching \(shader.title). Describe a change or a new scene.", preferredStyle: .alert)
+        let capture = Task { try await operations.capture() }
+        alert.addTextField { field in
+            field.placeholder = "What would you like to see?"
+            field.accessibilityIdentifier = "shader-request-input"
+            field.returnKeyType = .done
+            self.requestInputObserver = NotificationCenter.default.publisher(for: UITextField.textDidEndEditingNotification, object: field)
+                .sink { [weak self, weak alert, weak field] notification in
+                    guard let self, let alert, let prompt = field?.text, !alert.isBeingDismissed,
+                          notification.userInfo?[UITextField.didEndEditingReasonUserInfoKey] as? Int
+                            == UITextField.DidEndEditingReason.committed.rawValue,
+                          !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+                    self.requestInputObserver = nil
+                    self.isSubmittingInput = true
+                    alert.dismiss(animated: true)
+                    Task {
+                        defer { self.isSubmittingInput = false }
+                        do {
+                            let context = try await capture.value
+                            guard self.canInput else { self.showBanner(self.availabilityMessage); return }
+                            self.submit(ShaderRequest(prompt: prompt, context: context))
+                        } catch { self.showBanner(error.localizedDescription) }
+                    }
                 }
-                submit.isEnabled = false
-                alert.addTextField { field in
-                    field.placeholder = "What would you like to see?"; field.accessibilityIdentifier = "shader-request-input"
-                    field.returnKeyType = .done
-                    field.addAction(UIAction { [weak field, weak submit] _ in
-                        submit?.isEnabled = !(field?.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    }, for: .editingChanged)
-                }
-                alert.addAction(submit)
-                alert.addAction(UIAlertAction(title: "Back", style: .cancel))
-                presenter.present(alert, animated: true)
-            } catch { showBanner(error.localizedDescription) }
         }
+        alert.addAction(UIAlertAction(title: "Back", style: .cancel) { [weak self] _ in
+            self?.requestInputObserver = nil
+            capture.cancel()
+        })
+        presenter.present(alert, animated: true)
     }
     @discardableResult
     private func submit(_ request: ShaderRequest) -> Task<Void, Never> {

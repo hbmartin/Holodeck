@@ -14,6 +14,25 @@ import Sentry
 
 @MainActor
 final class HolodeckTests: XCTestCase {
+    func testIdleTimerFollowsSceneForeground() throws {
+        let application = UIApplication.shared
+        let scene = try XCTUnwrap(application.connectedScenes.first)
+        let original = application.isIdleTimerDisabled
+        defer { application.isIdleTimerDisabled = original }
+
+        let delegate = SceneDelegate()
+        delegate.sceneWillEnterForeground(scene)
+        XCTAssertTrue(application.isIdleTimerDisabled)
+        delegate.sceneWillResignActive(scene)
+        XCTAssertTrue(application.isIdleTimerDisabled)
+        delegate.sceneDidEnterBackground(scene)
+        XCTAssertFalse(application.isIdleTimerDisabled)
+        delegate.sceneDidBecomeActive(scene)
+        XCTAssertTrue(application.isIdleTimerDisabled)
+        delegate.sceneDidDisconnect(scene)
+        XCTAssertFalse(application.isIdleTimerDisabled)
+    }
+
     func testCrashPayloadDropsStableIdentifiersAndKeepsBuildContext() throws {
         let event = Event(level: .fatal)
         event.user = Sentry.User(userId: "installation-id")
