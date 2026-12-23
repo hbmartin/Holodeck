@@ -10,23 +10,24 @@ struct TVRequestOperations {
     }
 }
 
-/// One Shader Request, from opening the keyboard until its text is sent or put away.
+/// One Shader Request, from opening the keyboard until its text is sent, kept or discarded.
 @MainActor
 private final class RequestComposer {
     /// A request the Mac never received. Sending the same one again lets the Mac recognize a duplicate.
     let undelivered: ShaderRequest?
     var capture: Task<ShaderRequestContext, any Error>?
-    var sending: Task<Void, Never>?
+    /// Runs once the keyboard closes, until the text is sent or kept.
+    var finishing: Task<Void, Never>?
 
     init(undelivered: ShaderRequest?) { self.undelivered = undelivered }
-    func cancel() { capture?.cancel(); sending?.cancel() }
+    func cancel() { capture?.cancel(); finishing?.cancel() }
 }
 
 /// Reports why the keyboard closed. tvOS uses `.cancelled` only when Back closes it.
 @MainActor
 private final class RequestInputDelegate: NSObject, UITextFieldDelegate {
     var onEnd: ((UITextField.DidEndEditingReason) -> Void)?
-    func textFieldDidEndEditing(_ textField: UITextField, reason: UITextField.DidEndEditingReason) { onEnd?(reason) }
+    func textFieldDidEndEditing(_: UITextField, reason: UITextField.DidEndEditingReason) { onEnd?(reason) }
 }
 
 @MainActor
@@ -84,7 +85,7 @@ final class TVRequestsController {
     var blocksBrowsing: Bool { connected && (pendingManual != nil || jobs.contains { $0.blocksBrowsing }) }
     var canInput: Bool { supported && enabled && connected && !blocksBrowsing }
     /// The keyboard is open.
-    var isTyping: Bool { composer.map { $0.sending == nil } ?? false }
+    var isTyping: Bool { composer.map { $0.finishing == nil } ?? false }
     private var isCovered: Bool { composer != nil || covered() }
     var availabilityMessage = "Connect to a configured Mac to submit requests."
 
@@ -227,7 +228,7 @@ final class TVRequestsController {
               let shader = session.activeShader else { return }
         let composer = RequestComposer(undelivered: draft?.undelivered)
         self.composer = composer
-        input.text = draft?.prompt
+        input.text = draft?.prompt ?? ""
         input.placeholder = "Describe a change to \(shader.title) or a new scene"
         input.inputAccessoryView = earlierSceneLabel(playing: shader)
         if composer.undelivered == nil { startCapture(for: composer) }
@@ -261,30 +262,38 @@ final class TVRequestsController {
     }
     private func inputEnded(_ reason: UITextField.DidEndEditingReason) {
         let ended = composer
-        if reason == .cancelled, isTyping { putAway(keeping: nil) }
+        if reason == .cancelled, isTyping { discard() }
         // The Done key's own event can follow the end of editing.
         Task { [weak self] in
             guard let self else { return }
             // Something else closed the keyboard, such as Control Center.
-            if let ended, ended === self.composer, self.isTyping { self.putAway(keeping: self.input.text) }
+            if let ended, ended === self.composer, self.isTyping { self.keep(self.input.text ?? "", from: ended) }
             self.onInputClosed?()
         }
     }
-    /// Ends the current request without sending it.
-    private func putAway(keeping text: String?) {
-        guard let composer else { return }
-        composer.cancel()
-        self.composer = nil
-        draft = text.flatMap { Self.isBlank($0) ? nil : Draft(prompt: $0, undelivered: composer.undelivered) }
+    private func discard() {
+        composer?.cancel()
+        composer = nil
+        draft = nil
+    }
+    /// Saves unsent text with the scene it is about, for the next time the keyboard opens.
+    private func keep(_ prompt: String, from composer: RequestComposer) {
+        if Self.isBlank(prompt) { discard(); return }
+        composer.finishing = Task { [weak self] in
+            let request = try? await self?.request(for: prompt, from: composer)
+            guard let self, !Task.isCancelled, composer === self.composer else { return }
+            self.composer = nil
+            self.draft = Draft(prompt: prompt, undelivered: request)
+        }
     }
     private static func isBlank(_ text: String) -> Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     private func send() {
-        guard let composer, composer.sending == nil else { return }
+        guard let composer, composer.finishing == nil else { return }
         let prompt = input.text ?? ""
-        if Self.isBlank(prompt) { putAway(keeping: nil) }
+        if Self.isBlank(prompt) { discard() }
         else {
             showBanner("Sending your request…")
-            composer.sending = Task { [weak self] in await self?.send(prompt, from: composer) }
+            composer.finishing = Task { [weak self] in await self?.send(prompt, from: composer) }
         }
         input.resignFirstResponder()
     }

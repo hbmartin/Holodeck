@@ -1521,6 +1521,14 @@ extension HolodeckTests {
         field.sendActions(for: .editingDidEndOnExit)
     }
 
+    /// Closes the keyboard without Done or Back, like Control Center can.
+    private func interrupt(_ field: UITextField, typing text: String, _ controller: TVRequestsController) async throws {
+        field.text = text
+        field.resignFirstResponder()
+        try await waitUntil("the keyboard closes") { !controller.isTyping }
+        try await Task.sleep(for: .milliseconds(300))
+    }
+
     private func requestMessage(in presenter: UIViewController) -> String {
         guard let overlay = presenter.view.subviewsRecursive.first(where: { $0.accessibilityIdentifier == "request-progress" }),
               !overlay.isHidden else { return "" }
@@ -1531,10 +1539,7 @@ extension HolodeckTests {
         let mac = try RequestMac()
         let (presenter, controller, _) = try await requestController(mac)
         var field = try await openKeyboard(controller, in: presenter)
-        field.text = "Make it"
-        field.resignFirstResponder() // Control Center can end editing like this.
-        try await waitUntil("the keyboard closes") { !controller.isTyping }
-        try await Task.sleep(for: .milliseconds(300))
+        try await interrupt(field, typing: "Make it", controller)
         XCTAssertTrue(mac.submissions.isEmpty)
 
         field = try await openKeyboard(controller, in: presenter)
@@ -1549,6 +1554,43 @@ extension HolodeckTests {
         pressDone(field, typing: "Make it warmer")
         try await waitUntil("the request is sent") { mac.submissions.count == 1 }
         XCTAssertEqual(mac.submissions.first?.prompt, "Make it warmer")
+    }
+
+    func testInterruptedTextKeepsItsOriginalScene() async throws {
+        let mac = try RequestMac()
+        let (presenter, controller, session) = try await requestController(mac)
+        var field = try await openKeyboard(controller, in: presenter)
+        try await waitUntil("the initial scene is captured") { mac.captures == 1 }
+        try await interrupt(field, typing: "Make it warmer", controller)
+        await session.select(TestCatalog.shaders[1]).value
+        try mac.play(TestCatalog.shaders[1])
+
+        field = try await openKeyboard(controller, in: presenter)
+        XCTAssertEqual(field.text, "Make it warmer")
+        let explanation = try XCTUnwrap(field.inputAccessoryView as? UILabel)
+        XCTAssertTrue(explanation.text?.contains("This request is about \(TestCatalog.initialShader.title)") == true)
+        pressDone(field)
+        try await waitUntil("the request is sent") { mac.submissions.count == 1 }
+        XCTAssertEqual(mac.submissions[0].context?.shaderID, TestCatalog.initialShader.id)
+        XCTAssertEqual(mac.captures, 1)
+    }
+
+    func testInterruptedChangeIsAboutTheScenePlayingWhenItWasTyped() async throws {
+        let mac = try RequestMac()
+        let (reopened, presenter, controller, session) = try await reopenedDraftWithAnotherScenePlaying(mac)
+        try await interrupt(reopened, typing: "Make this one slower", controller)
+        XCTAssertEqual(mac.captures, 2)
+        await session.select(TestCatalog.initialShader).value
+        try mac.play(TestCatalog.initialShader)
+
+        let field = try await openKeyboard(controller, in: presenter)
+        let explanation = try XCTUnwrap(field.inputAccessoryView as? UILabel)
+        XCTAssertTrue(explanation.text?.contains("This request is about \(TestCatalog.shaders[1].title)") == true)
+        pressDone(field)
+        try await waitUntil("the changed request is sent") { mac.submissions.count == 2 }
+        XCTAssertEqual(mac.submissions[1].prompt, "Make this one slower")
+        XCTAssertEqual(mac.submissions[1].context?.shaderID, TestCatalog.shaders[1].id)
+        XCTAssertEqual(mac.captures, 2)
     }
 
     func testBackDiscardsTheTypedText() async throws {
