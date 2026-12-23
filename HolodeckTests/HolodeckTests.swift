@@ -558,6 +558,111 @@ final class HolodeckTests: XCTestCase {
         }
     }
 
+    /// A foreground controller that is playing Plasma, the first scene in the catalog.
+    private func playingController() async throws -> (GameViewController, ControlledCompiler, ShaderPipeline) {
+        let (controller, compiler, pipeline) = try await controlledController()
+        controller.setSceneForeground(true)
+        controller.setSceneActive(true)
+        try await waitForRequest("plasma", in: compiler)
+        let initial = try XCTUnwrap(controller.shaderSelectionTask)
+        await compiler.complete("plasma", pipeline: pipeline)
+        try await waitForSelection(initial)
+        return (controller, compiler, pipeline)
+    }
+
+    private func playingShaderID(in controller: GameViewController) -> String? {
+        ((controller.view as? MTKView)?.delegate as? Renderer)?.activeShader?.id
+    }
+
+    func testLeftAndRightPressesSwitchScenesOnlyDuringPlayback() async throws {
+        let (controller, compiler, pipeline) = try await controlledController()
+        controller.setSceneForeground(true)
+        controller.setSceneActive(true)
+        let gestures = try [UIPress.PressType.leftArrow, .rightArrow].map { press in
+            try XCTUnwrap(controller.view.gestureRecognizers?.first {
+                $0.allowedPressTypes == [NSNumber(value: press.rawValue)]
+            })
+        }
+        for gesture in gestures { XCTAssertTrue(gesture.allowedTouchTypes.isEmpty, "Swipes must not switch scenes") }
+        func checkGestures(_ expected: Bool, _ message: String) {
+            for gesture in gestures { XCTAssertEqual(controller.gestureRecognizerShouldBegin(gesture), expected, message) }
+        }
+
+        try await waitForRequest("plasma", in: compiler)
+        let initial = try XCTUnwrap(controller.shaderSelectionTask)
+        checkGestures(false, "Nothing is playing yet")
+        await compiler.complete("plasma", pipeline: pipeline)
+        try await waitForSelection(initial)
+        checkGestures(true, "Scenes without input can still be switched")
+
+        controller.openPickerFromRemote()
+        checkGestures(false, "Arrow presses move focus in the Gallery")
+        controller.switchScene(by: 1)
+        XCTAssertEqual(controller.shaderSelectionTask, initial)
+        controller.closePickerFromRemote()
+        checkGestures(true, "Playback resumed")
+        controller.setSceneActive(false)
+        checkGestures(false, "The app is inactive")
+    }
+
+    func testQuickPressesAdvancePastALoadingScene() async throws {
+        let (controller, compiler, pipeline) = try await playingController()
+        controller.switchScene(by: 1)
+        try await waitForRequest("aurora", in: compiler)
+        XCTAssertEqual(playingShaderID(in: controller), "plasma", "The current scene plays while the next one loads")
+        controller.switchScene(by: 1)
+        let selection = try XCTUnwrap(controller.shaderSelectionTask)
+        try await waitForRequest("waves", in: compiler)
+        await compiler.complete("waves", pipeline: pipeline)
+        try await waitForSelection(selection)
+        XCTAssertEqual(playingShaderID(in: controller), "waves")
+        let picker: UIView = try findView("shader-picker", in: controller)
+        XCTAssertTrue(picker.isHidden)
+    }
+
+    func testSwitchingScenesWrapsAtBothEnds() async throws {
+        let (controller, compiler, pipeline) = try await playingController()
+        for (offset, id, occurrence) in [(-1, "iridescent", 1), (1, "plasma", 2)] {
+            controller.switchScene(by: offset)
+            let selection = try XCTUnwrap(controller.shaderSelectionTask)
+            try await waitForRequest(id, occurrence: occurrence, in: compiler)
+            await compiler.complete(id, occurrence: occurrence, pipeline: pipeline)
+            try await waitForSelection(selection)
+            XCTAssertEqual(playingShaderID(in: controller), id)
+        }
+    }
+
+    func testReturningToThePlayingSceneCancelsTheLoadingOne() async throws {
+        let (controller, compiler, pipeline) = try await playingController()
+        controller.switchScene(by: 1)
+        let canceled = try XCTUnwrap(controller.shaderSelectionTask)
+        try await waitForRequest("aurora", in: compiler)
+        controller.switchScene(by: -1)
+        await compiler.complete("aurora", pipeline: pipeline)
+        try await waitForSelection(canceled)
+        XCTAssertEqual(playingShaderID(in: controller), "plasma")
+        let requests = await compiler.requestCount("plasma")
+        XCTAssertEqual(requests, 1, "The playing scene must not restart")
+    }
+
+    func testSwitchingFromARemovedSceneEntersTheGalleryOrder() async throws {
+        for (offset, id) in [(1, "aurora"), (-1, "iridescent")] {
+            let (controller, compiler, pipeline) = try await playingController()
+            var refreshed = TestCatalog.snapshot
+            refreshed.manifest.shaders.removeFirst()
+            refreshed.sources.removeValue(forKey: "plasma")
+            refreshed.manifest.defaultShaderID = "aurora"
+            refreshed.publicationRevision = String(repeating: "a", count: 40)
+            controller.applyCatalog(try refreshed.validated())
+            controller.switchScene(by: offset)
+            let selection = try XCTUnwrap(controller.shaderSelectionTask)
+            try await waitForRequest(id, in: compiler)
+            await compiler.complete(id, pipeline: pipeline)
+            try await waitForSelection(selection)
+            XCTAssertEqual(playingShaderID(in: controller), id)
+        }
+    }
+
     private func waitForDialog(in presenter: UIViewController) async throws {
         try await waitForExpectation(XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
             presenter.presentedViewController?.isBeingPresented == false

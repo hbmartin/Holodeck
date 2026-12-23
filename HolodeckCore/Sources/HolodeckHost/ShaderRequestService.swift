@@ -403,7 +403,7 @@ public actor ShaderRequestService {
     }
     private enum RecordCommand {
         case stage(ShaderRequestStatus.Stage, String)
-        case cleanupPending(String), cleanupComplete, cleanupFailure(String?)
+        case cleanupPending(String), cleanupComplete(notice: String?), cleanupFailure(String?)
         case configuration(ShaderRequestConfiguration, ShaderRequestConfiguration)
         case detached, interrupted, revoked, ownedRecovery
         case launchBinding(UUID, UUID), launch(UUID, Bool)
@@ -465,10 +465,11 @@ public actor ShaderRequestService {
             if !record.status.stage.terminal || stage.terminal { Self.setStatus(&record, stage: stage, message: message) }
         case .cleanupPending(let message): record.cleanupPending = true; record.cleanupMessage = message
         case .cleanupFailure(let message): record.cleanupFailure = message
-        case .cleanupComplete:
+        case .cleanupComplete(let notice):
             record.cleanupPending = false; record.cleanupFailure = nil
             if record.status.result == nil || (record.status.stage != .awaitingActivation && record.status.stage != .completed) {
-                Self.setStatus(&record, stage: .failed, message: record.cleanupMessage ?? "Owned checkout cleanup completed; see the retained request diagnostic")
+                let summary = record.cleanupMessage ?? "Owned checkout cleanup completed; see the retained request diagnostic"
+                Self.setStatus(&record, stage: .failed, message: [summary, notice].compactMap { $0 }.joined(separator: "\n"))
             }
         case .configuration(let previous, let corrected):
             guard record.configuration == previous || record.configuration == corrected else { return completeTransition(transition, .failure(RequestWorkerOwnershipError())) }
@@ -4353,11 +4354,11 @@ public actor ShaderRequestService {
         do {
             try checkExecution(operation)
             let job = folder(id)
-            try await runWorker(mode: "discard", configuration: record.configuration, journal: job, operation: operation) { _, _, _ in
+            let outcome = try await runWorker(mode: "discard", configuration: record.configuration, journal: job, operation: operation) { _, _, _ in
                 try checkExecution(operation)
             }
             try checkExecution(operation)
-            _ = try await appliedRecord(id, .cleanupComplete, execution: operation)
+            _ = try await appliedRecord(id, .cleanupComplete(notice: outcome.completion.message), execution: operation)
             try await persist()
         } catch {
             if Self.isMetadataBlocker(error) {
