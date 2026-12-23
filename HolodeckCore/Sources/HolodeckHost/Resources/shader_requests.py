@@ -803,12 +803,16 @@ class Worker:
             if self.git("status", "--porcelain", "--untracked-files=all").strip() or self.raw_workspace_changes():
                 raise CleanupError("The checkout changed during baseline validation. External edits were preserved.")
             self.mark_checkout(parked=True)
-        except OSError as error:
-            raise CleanupError(f"Could not claim the checkout. Retry Recovery to restore the candidate: {error}") from error
-        except CleanupError:
-            self.clean()
+        except BaseException as error:
+            # The marker may already have been replaced when directory sync fails.
+            # No workspace writes have started, so release either phase without a reset.
+            try:
+                self.owner.unlink(missing_ok=True)
+            except OSError as release_error:
+                raise CleanupError(f"Could not release checkout inspection: {release_error}") from release_error
+            if isinstance(error, OSError):
+                raise CleanupError(f"Could not claim the checkout. Retry Recovery to restore the candidate: {error}") from error
             raise
-        self.mark_checkout(parked=True)
         conflicted = self.restore_patch()
         repair = self.checkpoint.get("verificationRepair")
         if conflicted and repair:

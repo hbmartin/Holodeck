@@ -1064,6 +1064,28 @@ else:
             worker.synchronize()
         self.assertEqual(shader.read_bytes(), b'CANDIDATE\n')
 
+    def test_failed_claim_directory_sync_preserves_later_edits_on_retry(self):
+        worker = self.ignored_worker()
+        shader = self.root/'shaders/alpha/body.metal'
+        shader.write_bytes(b'CANDIDATE\n')
+        worker.park()
+        sync = worker_module.sync_directory
+
+        def fail_promoted_marker(path):
+            if path == worker.owner.parent and not worker.owned_record().get('inspecting'):
+                raise OSError('directory sync failed')
+            sync(path)
+
+        with patch.object(worker_module, 'sync_directory', side_effect=fail_promoted_marker):
+            with self.assertRaisesRegex(worker_module.CleanupError, 'directory sync failed'):
+                worker.restore_owned_patch()
+        self.assertFalse(worker.owner.exists())
+        shader.write_bytes(b'USER EDIT\n')
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(worker_module.CleanupError, 'uncommitted'):
+            worker.synchronize()
+        self.assertEqual(shader.read_bytes(), b'USER EDIT\n')
+        self.assertIn(b'+CANDIDATE', worker.read_candidate_checkpoint()[0])
+
     def test_push_refusal_requires_main_ref_status(self):
         self.assertTrue(worker_module.main_ref_rejected('!\tHEAD:refs/heads/main\t[rejected] (fetch first)'))
         self.assertFalse(worker_module.main_ref_rejected('!\tHEAD:refs/heads/main\t[remote failure] (lost connection)'))
