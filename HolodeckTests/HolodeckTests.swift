@@ -1419,11 +1419,13 @@ private nonisolated final class TVRecoveryChannel: LocalRequestConnection, @unch
     private(set) var captures = 0
     private(set) var submissions: [ShaderRequest] = []
     private var jobs: [ShaderRequestStatus] = []
-    let context: ShaderRequestContext
+    private(set) var context: ShaderRequestContext
 
-    init() throws {
+    init() throws { context = try Self.capturedContext(of: TestCatalog.initialShader) }
+    func play(_ shader: ShaderDefinition) throws { context = try Self.capturedContext(of: shader) }
+    private static func capturedContext(of shader: ShaderDefinition) throws -> ShaderRequestContext {
         let png = try RequestScreenshot.encode(pixels: Data([128, 64, 32, 255]), width: 1, height: 1, bytesPerRow: 4)
-        context = ShaderRequestContext(shader: TestCatalog.initialShader, screenshot: png, animationTime: 0, width: 1280, height: 720)
+        return ShaderRequestContext(shader: shader, screenshot: png, animationTime: 0, width: 1280, height: 720)
     }
 
     var operations: TVRequestOperations {
@@ -1591,6 +1593,50 @@ extension HolodeckTests {
         retry.sendActions(for: .editingDidEndOnExit)
         try await waitUntil("the request is sent again") { mac.submissions.count == 2 }
         XCTAssertEqual(mac.submissions[0], mac.submissions[1], "The Mac recognizes an identical request")
+        XCTAssertEqual(mac.captures, 1)
+    }
+
+    /// Loses a request about the initial scene, then waits for it to be offered while the second scene plays.
+    private func offeredDraftWithAnotherScenePlaying(_ mac: RequestMac) async throws -> (UIAlertController, UITextField) {
+        mac.losesSubmissions = true
+        let (presenter, controller, session) = try await requestController(mac)
+        controller.compose()
+        let (first, field) = try await requestDialog(in: presenter)
+        try await waitUntil("the initial scene is captured") { mac.captures == 1 }
+        // Switching here keeps the next status poll from offering the draft before the scene changes.
+        await session.select(TestCatalog.shaders[1]).value
+        try mac.play(TestCatalog.shaders[1])
+        field.text = "Make it warmer"
+        field.sendActions(for: .editingDidEndOnExit)
+        try await waitUntil("the first attempt is lost") { mac.submissions.count == 1 }
+        XCTAssertEqual(mac.submissions[0].context?.shaderID, TestCatalog.initialShader.id)
+        mac.losesSubmissions = false
+        try await waitUntil("the request is offered again") {
+            presenter.presentedViewController != nil && presenter.presentedViewController !== first
+        }
+        let (alert, retry) = try await requestDialog(in: presenter)
+        XCTAssertTrue(alert.message?.contains("This request is about \(TestCatalog.initialShader.title)") == true)
+        return (alert, retry)
+    }
+
+    func testChangedDraftIsAboutTheScenePlayingNow() async throws {
+        let mac = try RequestMac()
+        let (_, field) = try await offeredDraftWithAnotherScenePlaying(mac)
+        field.text = "Make this one slower"
+        field.sendActions(for: .editingDidEndOnExit)
+        try await waitUntil("the changed request is sent") { mac.submissions.count == 2 }
+        XCTAssertEqual(mac.submissions[1].prompt, "Make this one slower")
+        XCTAssertEqual(mac.submissions[1].context?.shaderID, TestCatalog.shaders[1].id)
+        XCTAssertNotEqual(mac.submissions[1].id, mac.submissions[0].id)
+        XCTAssertEqual(mac.captures, 2)
+    }
+
+    func testUnchangedDraftKeepsItsOriginalScene() async throws {
+        let mac = try RequestMac()
+        let (_, field) = try await offeredDraftWithAnotherScenePlaying(mac)
+        field.sendActions(for: .editingDidEndOnExit)
+        try await waitUntil("the request is sent again") { mac.submissions.count == 2 }
+        XCTAssertEqual(mac.submissions[0], mac.submissions[1])
         XCTAssertEqual(mac.captures, 1)
     }
 
