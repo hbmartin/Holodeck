@@ -223,8 +223,8 @@ final class CatalogTests: XCTestCase {
         revised.updatedAt = Date()
         let pipeline = try await compiler.pipeline(for: first)
         let updated = try await compiler.pipeline(for: revised)
-        XCTAssertFalse(pipeline === updated)
+        XCTAssertFalse(pipeline.state === updated.state)
         let reused = try await compiler.pipeline(for: revised)
-        XCTAssertTrue(updated === reused)
+        XCTAssertTrue(updated.state === reused.state)
     }
 }

@@ -44,7 +44,7 @@ Keep the Mac awake and the app running while the TV downloads. Closing its viewe
 4. When the codes match, click **Approve** on the Mac. If they do not match, click **Decline**.
 5. Wait for the library to download and the default scene to play. The approval is saved for future connections.
 
-Press **Select**, then choose **Gallery** to open the scene picker, browse with directional controls, and press **Select** to play. **Back** closes the picker while a scene is playing.
+Press **Back** to open the Gallery, browse with directional controls, and press **Select** to play. Select the playing scene to return to it, or press **Back** again to leave the app.
 
 ## Publish changes and manage access
 
@@ -78,11 +78,11 @@ For authoring requirements, see [the workflow guide](shader-catalog-workflow.md)
 
 In the local Mac build, choose **File → Request New Shader…**. Describe the scene and optionally attach the one currently playing as a reference. Follow the job and answer clarifications in **Shader Requests**. After publication, choose **Play Result** or **Export Shader Source…**. From the viewer, **File → Export Shader Source…** saves the playing shader as one assembled `.metal` file in either Mac build.
 
-On Apple TV, choose **Input** from Select during playback. Enter a change or describe a new scene, then Submit. The TV captures the scene as it looked when Input opened. A clarification may ask you to choose an answer or enter more detail. The completion message says whether the output is new or edited and discloses any runtime approximations.
+On Apple TV, press **Select** during playback, or choose **New** in the Gallery. Enter a change or describe a new scene, then press **Done** on the keyboard. The TV captures the scene as it looked when the dialog opened. A clarification may ask you to choose an answer or enter more detail. The completion message says whether the output is new or edited and discloses any runtime approximations.
 
 First enable **Codex Shader Requests** in Mac Settings. Select an explicit model and verify setup. Codex must be logged in; Git must have credentials and identity; Python 3.9 or later and Xcode's macOS/tvOS Metal compilers must work. The selected checkout must be clean, with its existing work on `origin/main` and the native shader-tool/preview migration completed. Requests are disabled until this setup succeeds. The app manages that checkout and pushes verified results directly to main.
 
-Manual requests show progress over playback and finish after the TV plays the result. Gallery and Input are locked while the Mac is connected. If the Mac disconnects, cached Gallery browsing becomes available; reconnecting restores the request lock. Backgrounding the TV leaves the Mac working and defers delivery. Keep the Mac awake for execution.
+Manual requests show progress over playback and finish after the TV plays the result. The Gallery and new requests are locked while the Mac is connected. **Back** leaves the app without stopping the request. If the Mac disconnects, cached Gallery browsing becomes available; reconnecting restores the request lock. Backgrounding the TV leaves the Mac working and defers delivery. Keep the Mac awake for execution.
 
 Open **HolodeckMac → Shader Requests** to inspect queued/running jobs, logs, commits and visual evidence. You can cancel queued work there. There is no TV cancellation or history browser. Finished records remain until you delete them.
 

@@ -486,6 +486,88 @@ final class HolodeckTests: XCTestCase {
         XCTAssertTrue(status.text?.hasPrefix("Now showing Plasma") == true)
     }
 
+    func testBackTreatsTheGalleryAsTheTopLevel() async throws {
+        let (controller, compiler, pipeline) = try await controlledController()
+        try await waitForRequest("plasma", in: compiler)
+        let initial = try XCTUnwrap(controller.shaderSelectionTask)
+        XCTAssertEqual(controller.backAction, .system, "Nothing is playing yet")
+        controller.openPickerFromRemote()
+        XCTAssertEqual(controller.backAction, .closeGallery, "Back reveals startup loading")
+        await compiler.complete("plasma", pipeline: pipeline)
+        try await waitForSelection(initial)
+        XCTAssertEqual(controller.backAction, .system, "Back leaves from the Gallery")
+
+        let cards: UICollectionView = try findView("shader-cards", in: controller)
+        controller.collectionView(cards, didSelectItemAt: IndexPath(item: 1, section: 0))
+        XCTAssertEqual(controller.backAction, .closeGallery, "Back cancels a loading scene")
+        controller.closePickerFromRemote()
+        XCTAssertEqual(controller.backAction, .openGallery)
+        controller.openPickerFromRemote()
+
+        let button: UIButton = try findView("collection-filter", in: controller)
+        button.sendActions(for: .primaryActionTriggered)
+        XCTAssertEqual(controller.backAction, .ignore, "The chooser is still opening")
+        try await waitForDialog(in: controller)
+        XCTAssertEqual(controller.backAction, .closeChooser)
+        controller.closePickerFromRemote()
+        XCTAssertEqual(controller.backAction, .ignore, "A second press must not leave the app")
+        try await waitForNoDialog(in: controller)
+        XCTAssertEqual(controller.backAction, .system)
+
+        let dialog = UIAlertController(title: "Shader Request", message: nil, preferredStyle: .alert)
+        dialog.addAction(UIAlertAction(title: "Back", style: .cancel))
+        controller.present(dialog, animated: true)
+        try await waitForDialog(in: controller)
+        XCTAssertEqual(controller.backAction, .system, "The dialog handles its own Back press")
+        dialog.dismiss(animated: true)
+        XCTAssertEqual(controller.backAction, .ignore)
+        try await waitForNoDialog(in: controller)
+    }
+
+    func testSelectingThePlayingSceneClosesTheGalleryWithoutRestartingIt() async throws {
+        let (controller, compiler, pipeline) = try await controlledController()
+        try await waitForRequest("plasma", in: compiler)
+        let initial = try XCTUnwrap(controller.shaderSelectionTask)
+        await compiler.complete("plasma", pipeline: pipeline)
+        try await waitForSelection(initial)
+        controller.openPickerFromRemote()
+        let cards: UICollectionView = try findView("shader-cards", in: controller)
+        controller.collectionView(cards, didSelectItemAt: IndexPath(item: 0, section: 0))
+        let picker: UIView = try findView("shader-picker", in: controller)
+        XCTAssertTrue(picker.isHidden)
+        XCTAssertEqual(controller.shaderSelectionTask, initial, "The playing scene must not reload")
+        let requests = await compiler.requestCount("plasma")
+        XCTAssertEqual(requests, 1)
+    }
+
+    func testPlayPauseIsLeftToTheSystemUnlessTheSceneReadsInput() async throws {
+        for acceptsInteraction in [false, true] {
+            let (controller, compiler, pipeline) = try await controlledController()
+            controller.setSceneForeground(true)
+            controller.setSceneActive(true)
+            try await waitForRequest("plasma", in: compiler)
+            let initial = try XCTUnwrap(controller.shaderSelectionTask)
+            await compiler.complete("plasma", pipeline: ShaderPipeline(state: pipeline.state, acceptsInteraction: acceptsInteraction))
+            try await waitForSelection(initial)
+            let playPause = try XCTUnwrap(controller.view.gestureRecognizers?.first {
+                $0.allowedPressTypes.contains(NSNumber(value: UIPress.PressType.playPause.rawValue))
+            })
+            XCTAssertEqual(controller.gestureRecognizerShouldBegin(playPause), acceptsInteraction)
+        }
+    }
+
+    private func waitForDialog(in presenter: UIViewController) async throws {
+        try await waitForExpectation(XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            presenter.presentedViewController?.isBeingPresented == false
+        }, object: presenter))
+    }
+
+    private func waitForNoDialog(in presenter: UIViewController) async throws {
+        try await waitForExpectation(XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            presenter.presentedViewController == nil
+        }, object: presenter))
+    }
+
     func testExplicitSelectionSupersedesInitialCompletionAndFailure() async throws {
         for initialFails in [false, true] {
             let (controller, compiler, pipeline) = try await controlledController()
@@ -718,8 +800,7 @@ final class HolodeckTests: XCTestCase {
         XCTAssertTrue(preferences.writes.isEmpty)
         let plasmaRequests = await compiler.requestCount("plasma")
         XCTAssertEqual(plasmaRequests, 0)
-        let menu = try XCTUnwrap(controller.view.gestureRecognizers?.first { $0.allowedPressTypes.contains(NSNumber(value: UIPress.PressType.menu.rawValue)) })
-        XCTAssertFalse(menu.isEnabled, "Idle recovery must pass Back to the system")
+        XCTAssertEqual(controller.backAction, .system, "Idle recovery must pass Back to the system")
         controller.closePickerFromRemote()
         XCTAssertFalse(picker.isHidden, "Recovery remains visible if invoked directly")
         XCTAssertTrue(status.text?.contains("Couldn’t load Aurora") == true)
@@ -728,9 +809,9 @@ final class HolodeckTests: XCTestCase {
         controller.collectionView(collection, didSelectItemAt: IndexPath(item: 2, section: 0))
         try await waitForRequest("waves", in: compiler)
         let canceled = try XCTUnwrap(controller.shaderSelectionTask)
-        XCTAssertTrue(menu.isEnabled, "Pending recovery selection handles the first Back")
+        XCTAssertEqual(controller.backAction, .closeGallery, "Pending recovery selection handles the first Back")
         controller.closePickerFromRemote()
-        XCTAssertFalse(menu.isEnabled)
+        XCTAssertEqual(controller.backAction, .system)
         XCTAssertFalse(picker.isHidden)
         await compiler.complete("waves", pipeline: pipeline)
         try await waitForSelection(canceled)
@@ -841,7 +922,7 @@ final class HolodeckTests: XCTestCase {
 
     private func controlledController(size: CGSize? = nil,
                                       preferences: ShaderPreferences = .inMemory(),
-                                      clock: any Clock<Duration> = TestClock()) async throws -> (GameViewController, ControlledCompiler, any MTLRenderPipelineState) {
+                                      clock: any Clock<Duration> = TestClock()) async throws -> (GameViewController, ControlledCompiler, ShaderPipeline) {
         let (device, pipeline) = try await Self.controllerPipeline.value
         let compiler = ControlledCompiler()
         addTeardownBlock { await compiler.cancelAll() }
@@ -968,7 +1049,7 @@ final class HolodeckTests: XCTestCase {
         }
     }
 
-    private func controlledRenderer() async throws -> (Renderer, ControlledCompiler, any MTLRenderPipelineState) {
+    private func controlledRenderer() async throws -> (Renderer, ControlledCompiler, ShaderPipeline) {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let pipeline = try await ShaderCompiler(device: device).pipeline(for: TestCatalog.initialShader)
         let compiler = ControlledCompiler()
@@ -991,11 +1072,11 @@ private actor ControlledCompiler: ShaderCompiling {
         let occurrence: Int
     }
     private var counts: [String: Int] = [:]
-    private var requests: [Request: CheckedContinuation<any MTLRenderPipelineState, any Error>] = [:]
+    private var requests: [Request: CheckedContinuation<ShaderPipeline, any Error>] = [:]
     private var waiters: [Request: [CheckedContinuation<Void, Never>]] = [:]
     private var canceled = false
 
-    func pipeline(for shader: any ShaderProgram) async throws -> any MTLRenderPipelineState {
+    func pipeline(for shader: any ShaderProgram) async throws -> ShaderPipeline {
         guard !canceled else { throw CancellationError() }
         counts[shader.id, default: 0] += 1
         let request = Request(id: shader.id, occurrence: counts[shader.id]!)
@@ -1015,7 +1096,7 @@ private actor ControlledCompiler: ShaderCompiling {
         await withCheckedContinuation { waiters[request, default: []].append($0) }
     }
 
-    func complete(_ id: String, occurrence: Int? = nil, pipeline: any MTLRenderPipelineState) {
+    func complete(_ id: String, occurrence: Int? = nil, pipeline: ShaderPipeline) {
         guard let request = pendingRequest(id, occurrence: occurrence) else { return }
         requests.removeValue(forKey: request)?.resume(returning: pipeline)
     }
@@ -1328,4 +1409,199 @@ private nonisolated final class TVRecoveryChannel: LocalRequestConnection, @unch
     }
     func cancelPendingSelection() {}
     func setActive(_ active: Bool) {}
+}
+
+/// A scripted Mac for the request dialog.
+@MainActor private final class RequestMac {
+    var connected = true
+    var losesSubmissions = false
+    var captureFailures = 0
+    private(set) var captures = 0
+    private(set) var submissions: [ShaderRequest] = []
+    private var jobs: [ShaderRequestStatus] = []
+    let context: ShaderRequestContext
+
+    init() throws {
+        let png = try RequestScreenshot.encode(pixels: Data([128, 64, 32, 255]), width: 1, height: 1, bytesPerRow: 4)
+        context = ShaderRequestContext(shader: TestCatalog.initialShader, screenshot: png, animationTime: 0, width: 1280, height: 720)
+    }
+
+    var operations: TVRequestOperations {
+        TVRequestOperations(control: { [self] operation, payload in
+            guard connected else { throw LocalCatalogError.timeout }
+            if operation == "requestSubmit", let request = payload.request {
+                submissions.append(request)
+                if losesSubmissions { throw LocalCatalogError.timeout }
+                jobs.append(ShaderRequestStatus(request: request, deviceID: "TV"))
+            }
+            let matching = payload.requestID.map { id in jobs.filter { $0.id == id } } ?? jobs
+            return ShaderRequestControlReply(enabled: true, message: "Ready", jobs: matching)
+        }, capture: { [self] in
+            captures += 1
+            if captures <= captureFailures { throw ShaderRequestError.unavailable("Frame capture failed.") }
+            return context
+        })
+    }
+}
+
+@MainActor
+extension HolodeckTests {
+    private func requestController(_ mac: RequestMac, reconnectTimeout: Duration = .milliseconds(200)) async throws
+        -> (UIViewController, TVRequestsController, ViewerSession) {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let renderer = try makeRenderer(view: MTKView(frame: .zero, device: device))
+        let session = ViewerSession(catalogService: CatalogService.offline(initialCatalog: TestCatalog.catalog, storage: TestCatalog.storage),
+                                    preferences: .inMemory(), policy: .tv)
+        session.attach(DeliverySceneRenderer())
+        await session.refreshTask?.value; await session.selectionTask?.value
+
+        let presenter = UIViewController()
+        presenter.modalPresentationStyle = .fullScreen
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        var root = try XCTUnwrap(scene.windows.first(where: \.isKeyWindow)?.rootViewController)
+        while let presented = root.presentedViewController { root = presented }
+        let appeared = XCTestExpectation(description: "Presenter appears")
+        root.present(presenter, animated: false) { appeared.fulfill() }
+        try await waitForExpectation(appeared)
+
+        let controller = TVRequestsController(presenter: presenter, renderer: renderer, client: LocalCatalogClient(), session: session,
+            defaults: nil, covered: { presenter.presentedViewController != nil }, operations: mac.operations, reconnectTimeout: reconnectTimeout)
+        addTeardownBlock { @MainActor in
+            controller.setForeground(false)
+            let dismissed = XCTestExpectation(description: "Presenter disappears")
+            root.dismiss(animated: false) { dismissed.fulfill() }
+            await XCTWaiter.fulfillment(of: [dismissed], timeout: 5)
+        }
+        var state = LocalClientState(); state.status = .connected("Test Mac"); state.requestsSupported = true
+        controller.applyConnection(state)
+        controller.setForeground(true)
+        try await waitUntil("requests are available") { controller.canInput }
+        return (presenter, controller, session)
+    }
+
+    /// Status polls run every two seconds.
+    private func waitUntil(_ description: String, _ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(8)
+        while !condition() {
+            guard ContinuousClock.now < deadline else { XCTFail("Timed out until \(description)"); throw ControllerTestError.timedOut }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    private func requestDialog(in presenter: UIViewController) async throws -> (UIAlertController, UITextField) {
+        try await waitForDialog(in: presenter)
+        let alert = try XCTUnwrap(presenter.presentedViewController as? UIAlertController)
+        XCTAssertEqual(alert.title, "Shader Request")
+        return (alert, try XCTUnwrap(alert.textFields?.first))
+    }
+
+    func testOnlyDoneSubmitsTheTypedPrompt() async throws {
+        let mac = try RequestMac()
+        let (presenter, controller, _) = try await requestController(mac)
+        controller.compose()
+        let (_, field) = try await requestDialog(in: presenter)
+        field.text = "Make it"
+        NotificationCenter.default.post(name: UITextField.textDidEndEditingNotification, object: field, userInfo: [
+            UITextField.didEndEditingReasonUserInfoKey: UITextField.DidEndEditingReason.committed.rawValue])
+        field.sendActions(for: .editingDidEnd)
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertTrue(mac.submissions.isEmpty)
+        XCTAssertNotNil(presenter.presentedViewController)
+
+        field.text = "  "
+        field.sendActions(for: .editingDidEndOnExit)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertTrue(mac.submissions.isEmpty)
+
+        field.text = "Make it warmer"
+        field.sendActions(for: .editingDidEndOnExit)
+        try await waitUntil("the request is sent") { mac.submissions.count == 1 }
+        XCTAssertEqual(mac.submissions.first?.prompt, "Make it warmer")
+        try await waitForNoDialog(in: presenter)
+    }
+
+    func testDoneWhileDisconnectedKeepsTheDialogAndText() async throws {
+        let mac = try RequestMac()
+        let (presenter, controller, _) = try await requestController(mac)
+        controller.compose()
+        let (alert, field) = try await requestDialog(in: presenter)
+        field.text = "Make it warmer"
+        mac.connected = false
+        try await waitUntil("the outage is noticed") { !controller.canInput }
+        field.sendActions(for: .editingDidEndOnExit)
+        try await waitUntil("the outage is explained") { alert.message?.contains("isn’t connected") == true }
+        XCTAssertTrue(presenter.presentedViewController === alert)
+        XCTAssertEqual(field.text, "Make it warmer")
+
+        mac.connected = true
+        try await waitUntil("the Mac reconnects") { controller.canInput }
+        field.sendActions(for: .editingDidEndOnExit)
+        try await waitUntil("the request is sent") { mac.submissions.count == 1 }
+        XCTAssertEqual(mac.submissions.first?.prompt, "Make it warmer")
+    }
+
+    func testDoneDuringABriefDisconnectionSendsAfterReconnecting() async throws {
+        let mac = try RequestMac()
+        let (presenter, controller, _) = try await requestController(mac, reconnectTimeout: .seconds(8))
+        controller.compose()
+        let (_, field) = try await requestDialog(in: presenter)
+        field.text = "Make it warmer"
+        mac.connected = false
+        try await waitUntil("the outage is noticed") { !controller.canInput }
+        field.sendActions(for: .editingDidEndOnExit)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertTrue(mac.submissions.isEmpty)
+        mac.connected = true
+        try await waitUntil("the request is sent") { mac.submissions.count == 1 }
+        try await waitForNoDialog(in: presenter)
+    }
+
+    func testCaptureFailureIsShownBeforeDoneAndDoneRetriesIt() async throws {
+        let mac = try RequestMac()
+        mac.captureFailures = 2
+        let (presenter, controller, _) = try await requestController(mac)
+        controller.compose()
+        let (alert, field) = try await requestDialog(in: presenter)
+        field.text = "Make it warmer"
+        try await waitUntil("the failure is explained") { alert.message?.contains("Couldn’t capture the scene. Frame capture failed.") == true }
+        XCTAssertEqual(mac.captures, 2, "One automatic retry")
+        XCTAssertEqual(field.text, "Make it warmer")
+        field.sendActions(for: .editingDidEndOnExit)
+        try await waitUntil("the request is sent") { mac.submissions.count == 1 }
+        XCTAssertEqual(mac.captures, 3)
+        XCTAssertEqual(mac.submissions.first?.prompt, "Make it warmer")
+    }
+
+    func testRequestThatNeverReachedTheMacIsOfferedAgain() async throws {
+        let mac = try RequestMac()
+        mac.losesSubmissions = true
+        let (presenter, controller, _) = try await requestController(mac)
+        controller.compose()
+        let (first, field) = try await requestDialog(in: presenter)
+        field.text = "Make it warmer"
+        field.sendActions(for: .editingDidEndOnExit)
+        try await waitUntil("the first attempt is lost") { mac.submissions.count == 1 }
+        mac.losesSubmissions = false
+        try await waitUntil("the request is offered again") {
+            presenter.presentedViewController != nil && presenter.presentedViewController !== first
+        }
+        let (alert, retry) = try await requestDialog(in: presenter)
+        XCTAssertTrue(alert.message?.contains("didn’t reach your Mac") == true)
+        XCTAssertEqual(retry.text, "Make it warmer")
+        retry.sendActions(for: .editingDidEndOnExit)
+        try await waitUntil("the request is sent again") { mac.submissions.count == 2 }
+        XCTAssertEqual(mac.submissions[0], mac.submissions[1], "The Mac recognizes an identical request")
+        XCTAssertEqual(mac.captures, 1)
+    }
+
+    func testRequestDialogWaitsForALoadingScene() async throws {
+        let mac = try RequestMac()
+        let (presenter, controller, session) = try await requestController(mac)
+        let selection = session.select(TestCatalog.shaders[1])
+        controller.compose()
+        XCTAssertNil(presenter.presentedViewController)
+        await selection.value
+        controller.compose()
+        _ = try await requestDialog(in: presenter)
+    }
 }

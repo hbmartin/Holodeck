@@ -14,6 +14,15 @@ struct EmptyPickerFocusRestoration {
     }
 }
 
+/// What one Menu/Back press does. The Gallery is the top level, so Back there leaves the app.
+enum BackAction {
+    case openGallery, closeGallery, closeChooser
+    /// Consumes a press that arrives while a dialog is opening or closing.
+    case ignore
+    /// Leaves the press to a dialog or tvOS, which returns to the Home screen.
+    case system
+}
+
 final class GameViewController: UIViewController, UICollectionViewDataSource, UICollectionViewDelegateFlowLayout, UIGestureRecognizerDelegate {
     @Dependency(\.rendererFactory) private var rendererFactory
     @Dependency(\.shaderPreferences) private var shaderPreferences
@@ -84,6 +93,8 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
     private var browsingIndexPath: IndexPath?
     private lazy var selectGesture = UITapGestureRecognizer(target: self, action: #selector(selectFromRemote))
     private lazy var menuGesture = UITapGestureRecognizer(target: self, action: #selector(menuFromRemote))
+    private var receivedBackAction = BackAction.system
+    private var needsFirstResponder = false
     private lazy var playbackPan = UIPanGestureRecognizer(target: self, action: #selector(dragShader(_:)))
     private lazy var playPauseGesture = UITapGestureRecognizer(target: self, action: #selector(playPausePressed))
     #if DEBUG
@@ -120,6 +131,8 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
     override func didUpdateFocus(in context: UIFocusUpdateContext, with coordinator: UIFocusAnimationCoordinator) {
         super.didUpdateFocus(in: context, with: coordinator)
         rememberPickerFocus(context.nextFocusedView, heading: context.focusHeading)
+        // Focus returns here once a dialog that was open during activation closes.
+        if needsFirstResponder, context.nextFocusedView?.isDescendant(of: view) == true { reclaimFirstResponder() }
         // Route Down from controls into the preferred card without intercepting Up from cards.
         updateCardsFocusGuide(focused: context.nextFocusedView)
     }
@@ -136,7 +149,6 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
         view.addGestureRecognizer(selectGesture)
         menuGesture.allowedPressTypes = [NSNumber(value: UIPress.PressType.menu.rawValue)]
         menuGesture.delegate = self
-        menuGesture.isEnabled = false
         view.addGestureRecognizer(menuGesture)
         playbackPan.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirect.rawValue)]
         playbackPan.allowedPressTypes = []
@@ -200,13 +212,19 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
         if unavailableMessage != nil { (view as? MTKView)?.isPaused = true }
         if active {
             // UIKit may clear the first responder when the app leaves the foreground.
-            becomeFirstResponder()
+            reclaimFirstResponder()
             let focused = UIFocusSystem.focusSystem(for: view)?.focusedItem as? UIView
             if !hasRestoredFocus(focused) {
                 setNeedsFocusUpdate()
                 updateFocusIfNeeded()
             } else { emptyPickerRestoration.pending = false }
         }
+    }
+
+    /// Waits for an open dialog to close, because taking over from its text field ends editing.
+    private func reclaimFirstResponder() {
+        needsFirstResponder = presentedViewController.map { !$0.isBeingDismissed } ?? false
+        if !needsFirstResponder { becomeFirstResponder() }
     }
 
     private var preferredEmptyPickerControl: UIButton {
@@ -521,21 +539,39 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
         if unavailableMessage == nil && (pendingSelection != nil || (shaders.isEmpty && session.isRefreshing)) {
             spinner.startAnimating()
         } else { spinner.stopAnimating() }
-        let idleRecovery = session.requiresExplicitSelection && session.activeShader == nil && pendingSelection == nil
-        menuGesture.isEnabled = unavailableMessage == nil
-            && (pickerIsVisible ? !idleRecovery : session.activeShader != nil)
         updateNewShaderButton()
     }
 
     private func updateNewShaderButton() {
-        newShaderButton.isEnabled = session.activeShader != nil && requestsController?.canInput == true
+        newShaderButton.isEnabled = session.activeShader != nil && pendingSelection == nil && requestsController?.canInput == true
+    }
+
+    var backAction: BackAction {
+        guard unavailableMessage == nil else { return .system }
+        if let dialog = presentedViewController {
+            if dialog.isBeingPresented || dialog.isBeingDismissed { return .ignore }
+            // Other dialogs, including the request keyboard, handle their own Back press.
+            return dialog === chooser ? .closeChooser : .system
+        }
+        if pickerIsVisible {
+            if pendingSelection != nil { return .closeGallery }
+            // Without playback, Back can reveal startup loading but not a failed startup.
+            return session.activeShader != nil || session.requiresExplicitSelection ? .system : .closeGallery
+        }
+        // A request continues on the Mac, so Back can leave while it locks the Gallery.
+        if requestsController?.blocksBrowsing == true { return .system }
+        return session.activeShader != nil ? .openGallery : .system
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive press: UIPress) -> Bool {
+        guard gestureRecognizer === menuGesture else { return true }
+        // Decide when the press begins. A dialog can finish closing before it ends.
+        receivedBackAction = backAction
+        return receivedBackAction != .system
     }
 
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        if gestureRecognizer === menuGesture {
-            // Let presented dialogs, including the request keyboard, handle their own Back press.
-            return presentedViewController == nil || chooser?.presentingViewController != nil
-        }
+        if gestureRecognizer === menuGesture { return true }
         #if DEBUG
         if gestureRecognizer === playPauseGesture, playPauseTestAction != nil { return true }
         #endif
@@ -610,6 +646,13 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
 
     private func chooseShader(_ shader: ShaderDefinition, origin: SelectionOrigin = .user) {
         guard renderer != nil, unavailableMessage == nil else { return }
+        if let active = session.activeShader, active.id == shader.id, active.sourceHash == shader.sourceHash {
+            // Return to the playing scene without restarting it.
+            if let failure = session.selectionFailure { session.dismissFailure(id: failure.id) }
+            hidePicker()
+            updateStatus()
+            return
+        }
         session.select(shader, origin: origin)
     }
 
@@ -620,17 +663,20 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
     }
 
     @objc private func menuFromRemote() {
-        if pickerIsVisible { closePickerFromRemote() }
-        else if session.activeShader != nil { openPickerFromRemote() }
+        switch receivedBackAction {
+        case .openGallery: openPickerFromRemote()
+        case .closeGallery, .closeChooser: closePickerFromRemote()
+        case .ignore, .system: break
+        }
     }
 
     @objc private func openRequestInput() {
-        guard session.activeShader != nil else { return }
+        guard session.activeShader != nil, pendingSelection == nil else { return }
         requestsController?.compose()
     }
 
     private var acceptsShaderInput: Bool {
-        sceneIsActive && sceneIsForeground && unavailableMessage == nil && renderer?.activeShader != nil
+        sceneIsActive && sceneIsForeground && unavailableMessage == nil && renderer?.acceptsInteraction == true
             && !pickerIsVisible && presentedViewController == nil && requestsController?.blocksBrowsing != true
     }
 
@@ -715,7 +761,7 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
         } else if case .selection(let shader, _) = session.failure?.operation {
             statusLabel.text = "Couldn’t load \(shader.title). Choose another shader."
         } else if let active = renderer?.activeShader {
-            statusLabel.text = "Now showing \(active.title) · Select to play · Back to close"
+            statusLabel.text = "Now showing \(active.title) · Select to play · Back to exit"
         } else {
             statusLabel.text = "Select a shader to begin"
         }
