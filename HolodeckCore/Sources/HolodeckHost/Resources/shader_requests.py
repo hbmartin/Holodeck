@@ -972,6 +972,10 @@ class Worker:
             fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.recover_pending_commit()
             sha = self.pending_publication_sha()
+            failure = self.checkpoint.get("retainedFailure") or {}
+            if sha is None and failure.get("attemptID") == self.checkpoint.get("attemptID"):
+                # A refused push releases the checkout and leaves its commit on the branch.
+                sha = failure.get("unpublishedSHA")
             self.clean(revision=sha)
             if sha:
                 self.drop_unpublished_commit(sha)
@@ -981,12 +985,10 @@ class Worker:
 
     def drop_unpublished_commit(self, sha):
         # A push publishes every ancestor, so a discarded commit left on the branch would go out with the next request.
-        # Origin may have accepted a push without the reply arriving, so an unreachable origin stops here for recovery.
-        if self.confirm_publication(sha, expecting_publication=False):
-            return
         base = self.checkpoint["base"]
         head, ref = self.git("rev-parse", "HEAD", "--symbolic-full-name", "HEAD").splitlines()
-        if head == base:
+        # Origin may have accepted a push without the reply arriving, so an unreachable origin stops here for recovery.
+        if head == base or self.confirm_publication(sha, expecting_publication=False):
             return
         if (head != sha or ref != self.checkpoint.get("headRef", ref)
                 or self.git("rev-list", "--parents", "-n", "1", sha).split() != [sha, base]):

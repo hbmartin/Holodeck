@@ -1044,7 +1044,8 @@ else:
         self.job.rename(directory)
         self.job = directory
         owner = self.root/'.git/holodeck-request-owner.json'
-        owner.write_text(json.dumps({**json.loads(owner.read_text()), 'directory': str(directory)}))
+        if owner.exists():
+            owner.write_text(json.dumps({**json.loads(owner.read_text()), 'directory': str(directory)}))
 
     def test_discard_keeps_an_unpublished_commit_out_of_later_pushes(self):
         self.request['prompt'] = 'new'
@@ -1068,6 +1069,30 @@ else:
         code, events = self.run_worker()
         self.assertEqual(code, 0, events)
         self.assertNotIn(sha, self.git(self.remote, 'rev-list', 'main').split())
+
+    def test_discard_removes_a_commit_that_origin_refused(self):
+        hook = self.remote/'hooks/pre-receive'
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text('#!/bin/sh\nexit 1\n')
+        hook.chmod(0o755)
+        code, events = self.run_worker()
+        self.assertEqual(code, 1, events)
+        self.assertEqual(events[-1]['failureKind'], 'requestFailedWithFilesRetained')
+        sha = self.git(self.root, 'rev-parse', 'HEAD').strip()
+        self.assertNotEqual(sha, self.base_sha)
+        self.assertIn(sha, events[-1]['message'])
+
+        # The host stopped before recording that failure, then access was revoked.
+        self.name_job_after_request()
+        code, events = self.run_worker(mode='discard')
+        self.assertEqual(code, 0, events)
+        self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD').strip(), self.base_sha)
+        self.assertEqual(self.git(self.root, 'status', '--porcelain'), '')
+
+        # Repeating a finished discard has nothing left to check with origin.
+        self.git(self.root, 'remote', 'set-url', 'origin', self.base/'unreachable')
+        code, events = self.run_worker(mode='discard')
+        self.assertEqual(code, 0, events)
 
     def assert_discard_waits_for_origin(self, sha, final_head):
         self.git(self.root, 'remote', 'set-url', 'origin', self.base/'unreachable')
