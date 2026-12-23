@@ -1597,7 +1597,8 @@ extension HolodeckTests {
     }
 
     /// Loses a request about the initial scene, then waits for it to be offered while the second scene plays.
-    private func offeredDraftWithAnotherScenePlaying(_ mac: RequestMac) async throws -> (UIAlertController, UITextField) {
+    private func offeredDraftWithAnotherScenePlaying(_ mac: RequestMac) async throws
+        -> (UIAlertController, UITextField, TVRequestsController, ViewerSession) {
         mac.losesSubmissions = true
         let (presenter, controller, session) = try await requestController(mac)
         controller.compose()
@@ -1616,12 +1617,12 @@ extension HolodeckTests {
         }
         let (alert, retry) = try await requestDialog(in: presenter)
         XCTAssertTrue(alert.message?.contains("This request is about \(TestCatalog.initialShader.title)") == true)
-        return (alert, retry)
+        return (alert, retry, controller, session)
     }
 
     func testChangedDraftIsAboutTheScenePlayingNow() async throws {
         let mac = try RequestMac()
-        let (_, field) = try await offeredDraftWithAnotherScenePlaying(mac)
+        let (_, field, _, _) = try await offeredDraftWithAnotherScenePlaying(mac)
         field.text = "Make this one slower"
         field.sendActions(for: .editingDidEndOnExit)
         try await waitUntil("the changed request is sent") { mac.submissions.count == 2 }
@@ -1631,9 +1632,39 @@ extension HolodeckTests {
         XCTAssertEqual(mac.captures, 2)
     }
 
+    func testEditedDraftRefreshesAfterSceneChangeWhileDisconnected() async throws {
+        try await checkEditedDraftRetry(sourceOnly: false)
+    }
+
+    func testEditedDraftRefreshesAfterSourceChangeWhileDisconnected() async throws {
+        try await checkEditedDraftRetry(sourceOnly: true)
+    }
+
+    private func checkEditedDraftRetry(sourceOnly: Bool) async throws {
+        let mac = try RequestMac()
+        let (alert, field, controller, session) = try await offeredDraftWithAnotherScenePlaying(mac)
+        mac.connected = false
+        try await waitUntil("the outage is noticed") { !controller.canInput }
+        field.text = "Make this one slower"
+        field.sendActions(for: .editingDidEndOnExit)
+        try await waitUntil("the edited draft cannot send") { alert.message?.contains("isn’t connected") == true }
+        XCTAssertEqual(mac.captures, 2)
+        let current = TestCatalog.shaders[1]
+        let next = sourceOnly ? ShaderDefinition(id: current.id, title: current.title, category: current.category,
+            description: current.description, colors: current.colors, source: current.source + "\n// updated") : TestCatalog.initialShader
+        await session.select(next).value
+        try mac.play(next)
+        mac.connected = true
+        try await waitUntil("the Mac reconnects") { controller.canInput }
+        field.sendActions(for: .editingDidEndOnExit)
+        try await waitUntil("the edited draft is sent") { mac.submissions.count == 2 }
+        XCTAssertEqual(mac.captures, 3)
+        XCTAssertEqual(mac.submissions[1].context, mac.context)
+    }
+
     func testUnchangedDraftKeepsItsOriginalScene() async throws {
         let mac = try RequestMac()
-        let (_, field) = try await offeredDraftWithAnotherScenePlaying(mac)
+        let (_, field, _, _) = try await offeredDraftWithAnotherScenePlaying(mac)
         field.sendActions(for: .editingDidEndOnExit)
         try await waitUntil("the request is sent again") { mac.submissions.count == 2 }
         XCTAssertEqual(mac.submissions[0], mac.submissions[1])

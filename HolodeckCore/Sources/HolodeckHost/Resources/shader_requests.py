@@ -24,7 +24,7 @@ TECHNICAL_PHASES = {"compile": "--compile", "gpu": "--gpu-only"}
 SAMPLE_TIMES = (0, 3, 10)
 CANDIDATE_CHECKPOINT = "candidate-checkpoint.json"
 PREVIOUS_CANDIDATE_CHECKPOINT = "candidate-checkpoint.previous.json"
-REMOTE_MAIN = "refs/remotes/origin/main"
+REVOKED_REFS = "refs/holodeck/revoked/"
 CANDIDATE_FILES = (CANDIDATE_CHECKPOINT, PREVIOUS_CANDIDATE_CHECKPOINT, "changes.patch", "untracked.json")
 FINGERPRINT_VERSION = 2
 PATCH_DIFF_OPTIONS = ("--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--unified=3")
@@ -923,15 +923,18 @@ class Worker:
                         self.check_candidate_head()
                         self.park()
                 self.capture_legacy_candidate_ids()
+                upstream = self.fetch_main()
                 head, ref = self.git("rev-parse", "HEAD", "--symbolic-full-name", "HEAD").splitlines()
+                self.require_current_main(upstream, head)
+                self.check_revoked_commits(head)
                 tree = self.git_tree(head)
-                if self.git("status", "--porcelain", "--untracked-files=all").strip():
-                    raise OperationalError("Managed checkout has external uncommitted changes. They have been preserved.")
-                self.require_current_main()
                 (self.directory / "checkout-cleanup.json").unlink(missing_ok=True)
                 self.save_recovery_state(base=head, headRef=ref, commitSHA=None, pushResult=None, publicationCommitPending=False)
                 for name in ("baseline-workspace.json", "baseline-directories.json"):
                     (self.directory / name).unlink(missing_ok=True)
+                if self.git("status", "--porcelain", "--untracked-files=all").strip():
+                    raise OperationalError("Managed checkout has external uncommitted changes. They have been preserved.")
+                self.check_checkout_head(head)
                 self.mark_checkout(parked=True)
             self.prepare_baseline(tree)
             repair = self.checkpoint.get("verificationRepair") or {}
@@ -976,36 +979,39 @@ class Worker:
             if sha is None and failure.get("attemptID") == self.checkpoint.get("attemptID"):
                 # A refused push releases the checkout and leaves its commit on the branch.
                 sha = failure.get("unpublishedSHA")
-            self.clean(revision=sha)
             if sha:
-                self.drop_unpublished_commit(sha)
+                self.discard_commit(sha)
+            else:
+                self.clean()
             self.clear_candidate_checkpoint()
             self.save(verificationRepair=None, verifiedCandidate=None, scopeRecovery=None)
         emit("discarded")
 
-    def drop_unpublished_commit(self, sha):
-        # A push publishes every ancestor, so a discarded commit left on the branch would go out with the next request.
-        base = self.checkpoint["base"]
-        # Origin may have accepted a push without the reply arriving, so an unreachable origin stops here for recovery.
-        if self.git("rev-parse", "HEAD").strip() == base or self.confirm_publication(sha, expecting_publication=False):
+    def discard_commit(self, sha):
+        # A private ref survives detaching the checkout and keeps the object available for ancestry checks.
+        marker = REVOKED_REFS + sha
+        self.git("update-ref", marker, sha)
+        if self.owned_record() is not None:
+            # The candidate was committed. Any subsequent workspace edits belong to the user.
+            self.owner.unlink()
+            sync_directory(self.gitdir)
+        if self.confirm_publication(sha, expecting_publication=False):
+            self.git("update-ref", "-d", marker, sha)
             return
-        # The branch can gain a commit while origin answers, and another request may own the checkout by now.
-        head, ref = self.git("rev-parse", "HEAD", "--symbolic-full-name", "HEAD").splitlines()
-        if (self.owner.exists() or head != sha or ref != self.checkpoint.get("headRef", ref)
-                or self.git("rev-list", "--parents", "-n", "1", sha).split() != [sha, base]
-                or not self.rewind_branch(sha, base)):
-            emit("log", text=f"The discarded commit {sha} is still in the checkout. Remove it before the next push to keep it off main.")
-            return
-        emit("log", text=f"Removed the discarded commit {sha} from the branch")
+        # Keep the marker after manual cleanup. A tag or reflog can bring the commit back.
+        branches = self.git("for-each-ref", "--contains", sha, "--format=%(refname)", "refs/heads/").splitlines()
+        recorded = self.checkpoint.get("headRef")
+        if recorded in branches or self.is_ancestor(sha, "HEAD"):
+            branch = recorded if recorded in branches else "HEAD"
+            raise CleanupError(f"Remove revoked commit {sha} from {branch} while preserving newer work, then choose Retry Recovery.")
 
-    def rewind_branch(self, sha, base):
-        """Do what `git reset --keep` does, but only while the branch still points at sha."""
-        self.git("read-tree", "-m", "-u", sha, base)
-        moved = self.git("update-ref", "-m", "holodeck: discard " + self.request["id"], "HEAD", base, sha, check=False)
-        if moved.returncode:
-            # A commit made since the first read-tree matches the files it left, so restore the current HEAD, not sha.
-            self.git("read-tree", "-m", "-u", base, self.git("rev-parse", "HEAD").strip())
-        return not moved.returncode
+    def check_revoked_commits(self, sha):
+        blocked = self.git("for-each-ref", "--merged", sha, "--format=%(objectname)", REVOKED_REFS).splitlines()
+        for revoked in blocked:
+            # A detached checkout may have missed the confirmation of an accepted push.
+            if not self.confirm_publication(revoked, expecting_publication=False):
+                raise CleanupError(f"Remove revoked commit {revoked} from the branch before publishing, then choose Retry Recovery.")
+            self.git("update-ref", "-d", REVOKED_REFS + revoked, revoked)
 
     def git_tree(self, revision):
         tree = {}
@@ -2129,8 +2135,13 @@ Make one candidate and return the schema. A host independently verifies and revi
             self.save(commitSHA=head, publicationCommitPending=False, durable=True)
 
     def fetch_main(self):
-        # Any other fetch in this checkout replaces FETCH_HEAD, so read the tracking ref instead.
-        self.git("fetch", "origin", "+refs/heads/main:" + REMOTE_MAIN)
+        # An editor can replace both FETCH_HEAD and origin/main before the ancestry check.
+        ref = "refs/holodeck/probes/" + uuid.uuid4().hex
+        try:
+            self.git("fetch", "origin", "refs/heads/main:" + ref)
+            return self.git("rev-parse", ref).strip()
+        finally:
+            self.git("update-ref", "-d", ref)
 
     def is_ancestor(self, ancestor, descendant):
         result = self.git("merge-base", "--is-ancestor", ancestor, descendant, check=False)
@@ -2138,9 +2149,8 @@ Make one candidate and return the schema. A host independently verifies and revi
             raise OperationalError(git_diagnostic("merge-base", result))
         return result.returncode == 0
 
-    def require_current_main(self):
-        self.fetch_main()
-        if not self.is_ancestor(REMOTE_MAIN, "HEAD"):
+    def require_current_main(self, upstream=None, head="HEAD"):
+        if not self.is_ancestor(upstream or self.fetch_main(), head):
             raise OperationalError("The checkout is missing commits from origin/main, so its changes could not be pushed. "
                                    "Pull or merge origin/main into the current branch, then try again.")
 
@@ -2148,8 +2158,7 @@ Make one candidate and return the schema. A host independently verifies and revi
         try:
             stage = "pushConfirmation" if expecting_publication else "remoteCommitProbe"
             with self.timed(stage) as timing:
-                self.fetch_main()
-                published = self.is_ancestor(sha, REMOTE_MAIN)
+                published = self.is_ancestor(sha, self.fetch_main())
                 if not published and expecting_publication:
                     timing["outcome"] = "failed"
                 return published
@@ -2165,9 +2174,10 @@ Make one candidate and return the schema. A host independently verifies and revi
         self.verify_commit("HEAD", self.candidate_manifest())
         # Newer commits may have edited or removed the shader. Deliver the library as it is now;
         # the host recreates a missing output. Only a branch without the published commit is too old to deliver.
-        if result["changed"] and not self.is_ancestor(result["commitSHA"], "HEAD"):
-            raise CleanupError(f"The current branch does not include the published commit {result['commitSHA']}. "
-                               "Pull or merge origin/main, then retry recovery.")
+        if not self.is_ancestor(result["commitSHA"], "HEAD"):
+            kind = "published" if result["changed"] else "saved"
+            raise CleanupError(f"The current branch does not include the {kind} commit {result['commitSHA']}. "
+                               "Switch to a branch containing that commit, then retry recovery.")
         self.prepare_publication()
 
     def adopt_published_commit(self, sha):
@@ -2187,10 +2197,16 @@ Make one candidate and return the schema. A host independently verifies and revi
 
     def push_verified_commit(self, sha):
         for final_attempt in (False, True):
-            with self.timed("push") as timing:
-                result = self.git("push", "origin", sha + ":refs/heads/main", check=False)
-                if result.returncode:
-                    timing["outcome"] = "failed"
+            self.check_revoked_commits(sha)
+            try:
+                with self.timed("push") as timing:
+                    result = self.git("push", "origin", sha + ":refs/heads/main", check=False)
+                    if result.returncode:
+                        timing["outcome"] = "failed"
+            except subprocess.TimeoutExpired:
+                if self.confirm_publication(sha):
+                    return
+                raise CleanupError(f"Push timed out for {sha}. Choose Retry Recovery to confirm publication.") from None
             diagnostic = f"Commit {sha} remains local. Git could not confirm publication."
             # Only a refused ref is final. Recovery pushes again after a network or credential failure.
             refused = bool(result.returncode and re.search(r"\[(?:remote )?rejected\]", result.stderr))
@@ -2198,11 +2214,13 @@ Make one candidate and return the schema. A host independently verifies and revi
                 detail = git_diagnostic("push", result)
                 emit("log", text=detail)
                 diagnostic = f"Commit {sha} remains local.\n{detail}"
-                self.save_recovery_state(pushResult={"sha": sha, "diagnostic": diagnostic, "rejected": refused})
+                self.save_recovery_state(pushResult={"sha": sha, "diagnostic": diagnostic, "refRejected": refused})
             if self.confirm_publication(sha):
                 return
-            if refused or not result.returncode:
+            if refused:
                 self.fail_retaining_candidate(diagnostic, unpublished_sha=sha)
+            if not result.returncode:
+                raise CleanupError(f"Git reported success but origin/main did not confirm {sha}. Choose Retry Recovery.")
             if final_attempt:
                 raise CleanupError(f"{diagnostic}\nFix the connection or Git credentials, then choose Retry Recovery to push it again.")
 
@@ -2347,7 +2365,11 @@ Make one candidate and return the schema. A host independently verifies and revi
                     self.adopt_published_commit(sha)
                     return
                 push = self.checkpoint.get("pushResult") or {}
-                if push.get("sha") == sha and push.get("rejected"):
+                # Older workers marked every failed push as rejected, including credential errors.
+                refused = push.get("refRejected")
+                if refused is None and push.get("rejected"):
+                    refused = re.search(r"\[(?:remote )?rejected\]", push.get("diagnostic", ""))
+                if push.get("sha") == sha and refused:
                     self.fail_retaining_candidate(push["diagnostic"], unpublished_sha=sha)
                 self.check_verified_checkout(sha)
                 self.prepare_publication()
