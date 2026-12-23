@@ -77,12 +77,12 @@ final class HolodeckUITests: XCTestCase {
         #endif
         app.launch()
         openPlaybackInput(in: app)
-        enterShaderPrompt(in: app, text: "Make it warmer\n")
-        XCTAssertTrue(app.alerts["Shader Request"].waitForNonExistence(timeout: 5))
+        app.typeText("Make it warmer\n")
+        waitForKeyboardToClose(in: app)
         let progress = app.descendants(matching: .any).matching(identifier: "request-progress").firstMatch
         XCTAssertTrue(progress.waitForExistence(timeout: 5))
         remote.press(.select)
-        XCTAssertFalse(app.alerts["Shader Request"].exists)
+        XCTAssertFalse(keyboardDone(in: app).waitForExistence(timeout: 1), "A running request locks new ones")
         remote.press(.menu) // The Gallery is locked, so Back leaves while the Mac keeps working.
         waitForBackground(app)
         app.activate()
@@ -99,7 +99,7 @@ final class HolodeckUITests: XCTestCase {
         app.launchArguments += ["--ui-test-shader-requests", "--ui-test-request-clarification"]
         app.launch()
         openPlaybackInput(in: app)
-        enterShaderPrompt(in: app, text: "Make it warmer\n")
+        app.typeText("Make it warmer\n")
         let clarification = app.alerts["One detail needed"]
         XCTAssertTrue(clarification.waitForExistence(timeout: 15), app.debugDescription)
         let focusedSuggestion = clarification.buttons.matching(
@@ -118,7 +118,7 @@ final class HolodeckUITests: XCTestCase {
         XCTAssertEqual(card("plasma", in: app).value as? String, "Now showing")
     }
 
-    func testGalleryNewUsesPlayingShaderAndCancelRestoresFocus() {
+    func testGalleryNewOpensTheKeyboardAndBackRestoresFocus() {
         let app = isolatedApp()
         app.launchArguments.append("--ui-test-shader-requests")
         app.launch()
@@ -129,26 +129,21 @@ final class HolodeckUITests: XCTestCase {
         for _ in 0..<3 where !new.hasFocus { remote.press(.right) }
         waitForFocus(new)
         remote.press(.select)
-        let dialog = app.alerts["Shader Request"]
-        XCTAssertTrue(dialog.waitForExistence(timeout: 5))
-        XCTAssertTrue(dialog.staticTexts["Watching Plasma. Describe a change or a new scene."].exists)
-
-        enterShaderPrompt(in: app, text: " \n")
-        XCTAssertTrue(dialog.exists)
-        enterShaderPrompt(in: app, text: "Make it warmer")
-        remote.press(.menu) // Cancel the system keyboard before dismissing the dialog.
-        XCTAssertTrue(dialog.exists)
-        waitForFocus(dialog.textFields["shader-request-input"].firstMatch)
-        let focusedBack = dialog.buttons.matching(NSPredicate(format: "label == %@ AND hasFocus == YES", "Back")).firstMatch
-        if !focusedBack.exists { remote.press(.down) }
-        XCTAssertTrue(focusedBack.waitForExistence(timeout: 5), dialog.debugDescription)
-        remote.press(.select)
-        XCTAssertTrue(dialog.waitForNonExistence(timeout: 5))
+        waitForKeyboard(in: app)
+        XCTAssertFalse(app.alerts.firstMatch.exists)
+        app.typeText("Make it warmer")
+        remote.press(.menu) // One Back press closes the keyboard and discards the text.
+        waitForKeyboardToClose(in: app)
+        XCTAssertEqual(app.state, .runningForeground)
+        XCTAssertTrue(app.otherElements["shader-picker"].exists)
         waitForFocus(new)
         XCTAssertFalse(app.descendants(matching: .any).matching(identifier: "request-progress").firstMatch.exists)
 
         remote.press(.select)
-        enterShaderPrompt(in: app, text: "Make it warmer\n")
+        waitForKeyboard(in: app)
+        app.typeText("Slow it down\n")
+        let sent = app.staticTexts.matching(NSPredicate(format: "label ENDSWITH %@", "\nSlow it down")).firstMatch
+        XCTAssertTrue(sent.waitForExistence(timeout: 5), "Discarded text must not come back")
         let completion = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Already matches:")).firstMatch
         XCTAssertTrue(completion.waitForExistence(timeout: 30), app.debugDescription)
     }
@@ -158,7 +153,7 @@ final class HolodeckUITests: XCTestCase {
         app.launchArguments.append("--ui-test-shader-requests")
         app.launch()
         openPlaybackInput(in: app)
-        enterShaderPrompt(in: app, text: "Make it")
+        app.typeText("Make it")
         remote.press(.home, forDuration: 1.5)
         let system = XCUIApplication(bundleIdentifier: "com.apple.TVSystemUIService")
         let controlCenter = controlCenterButton(in: system)
@@ -168,11 +163,12 @@ final class HolodeckUITests: XCTestCase {
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
         let progress = app.descendants(matching: .any).matching(identifier: "request-progress").firstMatch
         XCTAssertFalse(progress.waitForExistence(timeout: 3), "Leaving the text field must not submit")
-        XCTAssertTrue(app.alerts["Shader Request"].exists, app.debugDescription)
 
-        if !app.buttons["done"].exists { remote.press(.select) }
+        // Control Center can close the keyboard. Select opens it again with the same text.
+        if !keyboardDone(in: app).exists { remote.press(.select) }
+        waitForKeyboard(in: app)
         app.typeText(" warmer\n")
-        XCTAssertTrue(app.alerts["Shader Request"].waitForNonExistence(timeout: 5), app.debugDescription)
+        waitForKeyboardToClose(in: app)
         let sent = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Make it warmer")).firstMatch
         XCTAssertTrue(sent.waitForExistence(timeout: 5), "The typed text survives the interruption")
         openPickerAfterCompletion(in: app)
@@ -183,18 +179,32 @@ final class HolodeckUITests: XCTestCase {
         app.launchArguments.append("--ui-test-shader-requests")
         app.launch()
         openPlaybackInput(in: app)
-        enterShaderPrompt(in: app, text: "Make it warmer")
-        let done = app.buttons["done"].firstMatch
-        XCTAssertTrue(done.waitForExistence(timeout: 5), app.debugDescription)
+        app.typeText("Make it warmer")
+        let done = keyboardDone(in: app)
         for _ in 0..<6 where !done.hasFocus { remote.press(.down) }
         XCTAssertTrue(done.hasFocus, app.debugDescription)
         remote.press(.select)
-        XCTAssertTrue(app.alerts["Shader Request"].waitForNonExistence(timeout: 5), app.debugDescription)
-        let progress = app.descendants(matching: .any).matching(identifier: "request-progress").firstMatch
-        XCTAssertTrue(progress.waitForExistence(timeout: 5))
+        waitForKeyboardToClose(in: app)
+        let sent = app.staticTexts.matching(NSPredicate(format: "label ENDSWITH %@", "\nMake it warmer")).firstMatch
+        XCTAssertTrue(sent.waitForExistence(timeout: 5), app.debugDescription)
     }
 
-    /// Confirms that remote presses reach playback again after a dialog.
+    func testBackFromTheKeyboardReturnsToPlayback() {
+        let app = isolatedApp()
+        app.launchArguments.append("--ui-test-shader-requests")
+        app.launch()
+        openPlaybackInput(in: app)
+        app.typeText("Make it warmer")
+        remote.press(.menu)
+        waitForKeyboardToClose(in: app)
+        XCTAssertEqual(app.state, .runningForeground)
+        XCTAssertFalse(app.otherElements["shader-picker"].exists)
+        waitForFocus(app.otherElements["shader-surface"])
+        openPicker(in: app)
+        XCTAssertEqual(card("plasma", in: app).value as? String, "Now showing")
+    }
+
+    /// Confirms that remote presses reach playback again after the keyboard.
     private func openPickerAfterCompletion(in app: XCUIApplication) {
         let completion = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Already matches:")).firstMatch
         XCTAssertTrue(completion.waitForExistence(timeout: 30), app.debugDescription)
@@ -215,15 +225,18 @@ final class HolodeckUITests: XCTestCase {
         _ = waitForAvailableRequest(in: app)
         returnToPlayback(in: app)
         remote.press(.select)
-        XCTAssertTrue(app.alerts["Shader Request"].waitForExistence(timeout: 5), app.debugDescription)
+        waitForKeyboard(in: app)
+        XCTAssertFalse(app.alerts.firstMatch.exists)
     }
 
-    private func enterShaderPrompt(in app: XCUIApplication, text: String) {
-        let field = app.textFields["shader-request-input"].firstMatch
-        XCTAssertTrue(field.waitForExistence(timeout: 5), app.debugDescription)
-        waitForFocus(field)
-        remote.press(.select)
-        app.typeText(text)
+    private func keyboardDone(in app: XCUIApplication) -> XCUIElement { app.buttons["done"].firstMatch }
+
+    private func waitForKeyboard(in app: XCUIApplication) {
+        XCTAssertTrue(keyboardDone(in: app).waitForExistence(timeout: 5), app.debugDescription)
+    }
+
+    private func waitForKeyboardToClose(in app: XCUIApplication) {
+        XCTAssertTrue(keyboardDone(in: app).waitForNonExistence(timeout: 5), app.debugDescription)
     }
 
     func testFirstLaunchDownloadsCatalogAfterConnectionRetry() {
@@ -268,11 +281,12 @@ final class HolodeckUITests: XCTestCase {
         remote.press(.playPause)
         waitForFocus(aurora)
         XCTAssertEqual(aurora.value as? String, "")
+        // The refresh reverses the scenes, so Plasma ends the second row and the new scene starts the third.
         remote.press(.right)
         let plasma = card("plasma", in: app)
         waitForFocus(plasma)
         XCTAssertEqual(plasma.value as? String, "Now showing")
-        remote.press(.right)
+        remote.press(.down) // Nothing is directly below, so focus moves to the last scene.
         let ninth = card("ninth-shader", in: app)
         waitForFocus(ninth)
         XCTAssertTrue(ninth.label.contains("Updated"))
@@ -319,7 +333,7 @@ final class HolodeckUITests: XCTestCase {
         returnToPlayback(in: app)
 
         remote.press(.select)
-        XCTAssertTrue(app.alerts["Shader Request"].waitForExistence(timeout: 5), app.debugDescription)
+        waitForKeyboard(in: app)
     }
 
     func testLeftAndRightSwitchScenesDuringPlayback() {
@@ -375,7 +389,7 @@ final class HolodeckUITests: XCTestCase {
         let ids = ["plasma", "aurora", "waves", "kaleidoscope", "starfield", "chrome", "brushed-gold", "iridescent"]
         for (index, id) in ids.enumerated() {
             openPicker(in: app)
-            if index > 0 { remote.press(.right) }
+            if index > 0 { moveFocus(from: index - 1, to: index) }
             let item = card(id, in: app)
             XCTAssertTrue(item.waitForExistence(timeout: 5))
             waitForFocus(item)
@@ -588,15 +602,27 @@ final class HolodeckUITests: XCTestCase {
 
     private func browseToChrome(in app: XCUIApplication) {
         waitForFocus(card("plasma", in: app))
-        for id in ["aurora", "waves", "kaleidoscope", "starfield", "chrome"] {
-            remote.press(.right)
-            waitForFocus(card(id, in: app))
-        }
+        remote.press(.right)
+        waitForFocus(card("aurora", in: app))
+        remote.press(.down)
+        waitForFocus(card("chrome", in: app))
+    }
+
+    /// Moves between scenes by their position in the Gallery's four-column grid.
+    private func moveFocus(from start: Int, to end: Int) {
+        let (rows, columns) = (end / 4 - start / 4, end % 4 - start % 4)
+        for _ in 0..<abs(rows) { remote.press(rows > 0 ? .down : .up) }
+        for _ in 0..<abs(columns) { remote.press(columns > 0 ? .right : .left) }
     }
 
     private func waitForFocus(_ element: XCUIElement) {
         let focused = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hasFocus == true"), object: element)
         XCTAssertEqual(XCTWaiter.wait(for: [focused], timeout: 5), .completed, element.identifier)
+    }
+
+    /// Any filter will do, because Up leaves from the focused column.
+    private func waitForFilterFocus(in app: XCUIApplication) {
+        waitForFocus(app.buttons.matching(NSPredicate(format: "identifier ENDSWITH %@ AND hasFocus == YES", "-filter")).firstMatch)
     }
 
     private func waitForBackground(_ app: XCUIApplication) {
@@ -676,6 +702,16 @@ final class HolodeckUITests: XCTestCase {
         app.launch()
         XCTAssertTrue(playbackHint(in: app).waitForExistence(timeout: 15))
         openPicker(in: app)
+        waitForFocus(card("plasma", in: app))
+        for id in ["aurora", "waves", "kaleidoscope"] {
+            remote.press(.right)
+            waitForFocus(card(id, in: app))
+            remote.press(.up)
+            waitForFilterFocus(in: app)
+            remote.press(.down)
+            waitForFocus(card(id, in: app))
+        }
+        for _ in 0..<3 { remote.press(.left) }
         waitForFocus(card("plasma", in: app))
         remote.press(.up)
         let collection = app.buttons["collection-filter"]

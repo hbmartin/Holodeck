@@ -70,6 +70,13 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
     private let emptyResults = UILabel()
     private var chooser: UIAlertController?
     private let cardsFocusGuide = UIFocusGuide()
+    /// Fills the empty slots of a short last row, so Down reaches that row from every column.
+    private let lastRowFocusGuide = UIFocusGuide()
+    private lazy var lastRowFocusFrame = (
+        top: lastRowFocusGuide.topAnchor.constraint(equalTo: collectionView.contentLayoutGuide.topAnchor),
+        leading: lastRowFocusGuide.leadingAnchor.constraint(equalTo: collectionView.contentLayoutGuide.leadingAnchor),
+        width: lastRowFocusGuide.widthAnchor.constraint(equalToConstant: 0),
+        height: lastRowFocusGuide.heightAnchor.constraint(equalToConstant: 0))
     private weak var returnFocusButton: UIButton?
     private weak var chooserSourceButton: UIButton?
     private var startupShader: ShaderDefinition? { session.startupShader }
@@ -104,9 +111,11 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
     #endif
     private let collectionView: UICollectionView = {
         let layout = UICollectionViewFlowLayout()
-        layout.scrollDirection = .horizontal
-        layout.itemSize = CGSize(width: 320, height: 232)
-        layout.minimumLineSpacing = 24
+        layout.scrollDirection = .vertical
+        // Four columns fill a 1920-point screen between the safe area and the collection view's insets.
+        layout.itemSize = CGSize(width: 400, height: 260)
+        layout.minimumLineSpacing = 36
+        layout.minimumInteritemSpacing = 36
         return UICollectionView(frame: .zero, collectionViewLayout: layout)
     }()
 
@@ -120,7 +129,7 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
     override var canBecomeFirstResponder: Bool { true }
     override var preferredFocusEnvironments: [any UIFocusEnvironment] {
         guard pickerIsVisible, unavailableMessage == nil else { return [view] }
-        if let returnFocusButton, !returnFocusButton.isHidden { return [returnFocusButton] }
+        if let returnFocusButton, !returnFocusButton.isHidden, returnFocusButton.isEnabled { return [returnFocusButton] }
         if shaders.isEmpty {
             guard catalogService.usesLocalNetwork else { return [view] }
             return [preferredEmptyPickerControl]
@@ -133,7 +142,8 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
     override func didUpdateFocus(in context: UIFocusUpdateContext, with coordinator: UIFocusAnimationCoordinator) {
         super.didUpdateFocus(in: context, with: coordinator)
         rememberPickerFocus(context.nextFocusedView, heading: context.focusHeading)
-        // Focus returns here once a dialog that was open during activation closes.
+        if context.nextFocusedView === returnFocusButton { returnFocusButton = nil }
+        // Focus returns here once a dialog or keyboard that was open during activation closes.
         if needsFirstResponder, context.nextFocusedView?.isDescendant(of: view) == true { reclaimFirstResponder() }
         // Route Down from controls into the preferred card without intercepting Up from cards.
         updateCardsFocusGuide(focused: context.nextFocusedView)
@@ -194,6 +204,12 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
                     self.changeMacButton.isEnabled = self.requestsController?.blocksBrowsing != true
                     self.updateNewShaderButton()
                 }
+                requests.onInputClosed = { [weak self] in
+                    guard let self else { return }
+                    self.reclaimFirstResponder()
+                    self.setNeedsFocusUpdate()
+                    self.updateFocusIfNeeded()
+                }
                 requestsController = requests
             }
         } catch {
@@ -221,6 +237,7 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
         if active {
             // UIKit may clear the first responder when the app leaves the foreground.
             reclaimFirstResponder()
+            if requestsController?.isTyping == true { return }
             let focused = UIFocusSystem.focusSystem(for: view)?.focusedItem as? UIView
             if !hasRestoredFocus(focused) {
                 setNeedsFocusUpdate()
@@ -229,9 +246,9 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
         }
     }
 
-    /// Waits for an open dialog to close, because taking over from its text field ends editing.
+    /// Waits for an open dialog or keyboard to close, because taking over from its text field ends editing.
     private func reclaimFirstResponder() {
-        needsFirstResponder = presentedViewController.map { !$0.isBeingDismissed } ?? false
+        needsFirstResponder = requestsController?.isTyping == true || presentedViewController.map { !$0.isBeingDismissed } ?? false
         if !needsFirstResponder { becomeFirstResponder() }
     }
 
@@ -320,7 +337,7 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
         let clock = hintClock
         pendingMacChoiceTask = Task { [weak self] in
             while !Task.isCancelled, self?.localState.status == .chooseMac {
-                if let self, self.view.window != nil, self.presentedViewController == nil {
+                if let self, self.view.window != nil, self.presentedViewController == nil, self.requestsController?.isTyping != true {
                     self.pendingMacChoiceTask = nil
                     self.showMacChooser(automatic: true)
                     return
@@ -442,7 +459,8 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
         spinner.hidesWhenStopped = true
         spinner.color = .white
         spinner.accessibilityIdentifier = "shader-loading"
-        let statusRow = UIStackView(arrangedSubviews: [spinner, statusLabel])
+        statusLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        let statusRow = UIStackView(arrangedSubviews: [spinner, statusLabel, updateNotice])
         statusRow.accessibilityIdentifier = "shader-status-row"
         statusRow.spacing = 12
         statusRow.alignment = .center
@@ -472,7 +490,7 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
         localControls.addArrangedSubview(newShaderButton)
         localControls.spacing = 24
         localControls.isHidden = !catalogService.usesLocalNetwork
-        let heading = UIStackView(arrangedSubviews: [eyebrow, title, statusRow, updateNotice, localStatusLabel, localControls, filterControls])
+        let heading = UIStackView(arrangedSubviews: [eyebrow, title, statusRow, localStatusLabel, localControls, filterControls])
         heading.axis = .vertical
         heading.spacing = 8
         heading.translatesAutoresizingMaskIntoConstraints = false
@@ -481,9 +499,10 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
         collectionView.translatesAutoresizingMaskIntoConstraints = false
         collectionView.accessibilityIdentifier = "shader-cards"
         collectionView.backgroundColor = .clear
-        collectionView.clipsToBounds = false
-        collectionView.contentInset = UIEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
-        collectionView.showsHorizontalScrollIndicator = false
+        // The bottom inset keeps the last row clear of the safe area and the request progress message.
+        collectionView.contentInset = UIEdgeInsets(top: 16, left: 16, bottom: 160, right: 16)
+        collectionView.contentInsetAdjustmentBehavior = .never
+        collectionView.showsVerticalScrollIndicator = false
         collectionView.remembersLastFocusedIndexPath = false
         collectionView.dataSource = self
         collectionView.delegate = self
@@ -498,6 +517,8 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
         picker.contentView.addSubview(collectionView)
         picker.contentView.addLayoutGuide(cardsFocusGuide)
         cardsFocusGuide.preferredFocusEnvironments = [collectionView]
+        collectionView.addLayoutGuide(lastRowFocusGuide)
+        lastRowFocusGuide.isEnabled = false
         NSLayoutConstraint.activate([
             cardsFocusGuide.topAnchor.constraint(equalTo: filterControls.bottomAnchor),
             cardsFocusGuide.bottomAnchor.constraint(equalTo: collectionView.topAnchor),
@@ -505,15 +526,16 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
             cardsFocusGuide.trailingAnchor.constraint(equalTo: collectionView.trailingAnchor),
             picker.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             picker.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            picker.topAnchor.constraint(equalTo: view.topAnchor),
             picker.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             heading.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
             heading.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
-            heading.topAnchor.constraint(equalTo: picker.contentView.topAnchor, constant: 26),
+            heading.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
             collectionView.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
             collectionView.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
             collectionView.topAnchor.constraint(equalTo: heading.bottomAnchor, constant: 10),
-            collectionView.heightAnchor.constraint(equalToConstant: 272),
-            collectionView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -30)
+            collectionView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            lastRowFocusFrame.top, lastRowFocusFrame.leading, lastRowFocusFrame.width, lastRowFocusFrame.height
         ])
     }
 
@@ -558,9 +580,11 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
         guard unavailableMessage == nil else { return .system }
         if let dialog = presentedViewController {
             if dialog.isBeingPresented || dialog.isBeingDismissed { return .ignore }
-            // Other dialogs, including the request keyboard, handle their own Back press.
+            // Other dialogs handle their own Back press.
             return dialog === chooser ? .closeChooser : .system
         }
+        // The request keyboard handles its own Back press.
+        if requestsController?.isTyping == true { return .system }
         if pickerIsVisible {
             if pendingSelection != nil { return .closeGallery }
             // Without playback, Back can reveal startup loading but not a failed startup.
@@ -614,7 +638,7 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
         browsingShaderID = visibleShaders.indices.contains(preferredShaderIndexPath.item) ? visibleShaders[preferredShaderIndexPath.item].id : nil
         view.layoutIfNeeded()
         if unavailableMessage == nil, !visibleShaders.isEmpty {
-            collectionView.scrollToItem(at: preferredShaderIndexPath, at: .centeredHorizontally, animated: false)
+            collectionView.scrollToItem(at: preferredShaderIndexPath, at: .centeredVertically, animated: false)
             collectionView.layoutIfNeeded()
         }
         // Layout can deliver focus callbacks for the previously visible item.
@@ -684,11 +708,14 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
     @objc private func openRequestInput() {
         guard session.activeShader != nil, pendingSelection == nil else { return }
         requestsController?.compose()
+        // Focus comes back to New once the keyboard closes.
+        if pickerIsVisible, requestsController?.isTyping == true { returnFocusButton = newShaderButton }
     }
 
     private var acceptsPlaybackInput: Bool {
         sceneIsActive && sceneIsForeground && unavailableMessage == nil
             && !pickerIsVisible && presentedViewController == nil && requestsController?.blocksBrowsing != true
+            && requestsController?.isTyping != true
     }
 
     private var acceptsShaderInput: Bool { acceptsPlaybackInput && renderer?.acceptsInteraction == true }
@@ -848,6 +875,18 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
         chooseShader(visibleShaders[indexPath.item])
     }
 
+    func collectionView(_ collectionView: UICollectionView, willDisplay cell: UICollectionViewCell, forItemAt indexPath: IndexPath) {
+        guard indexPath.item == visibleShaders.count - 1 else { return }
+        let insets = collectionView.adjustedContentInset
+        let emptyWidth = collectionView.bounds.width - insets.left - insets.right - cell.frame.maxX
+        lastRowFocusFrame.top.constant = cell.frame.minY
+        lastRowFocusFrame.leading.constant = cell.frame.maxX
+        lastRowFocusFrame.width.constant = max(0, emptyWidth)
+        lastRowFocusFrame.height.constant = cell.frame.height
+        lastRowFocusGuide.preferredFocusEnvironments = [cell]
+        lastRowFocusGuide.isEnabled = emptyWidth > 0
+    }
+
     func indexPathForPreferredFocusedView(in collectionView: UICollectionView) -> IndexPath? {
         guard !visibleShaders.isEmpty else { return nil }
         return browsingIndexPath ?? preferredShaderIndexPath
@@ -882,7 +921,10 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
     }
 
     private func updateFilterControls() {
-        filterControls.isHidden = shaders.isEmpty || unavailableMessage != nil
+        // Hidden filters keep their space, so the cards below don't move.
+        let showsFilters = !shaders.isEmpty && unavailableMessage == nil
+        filterControls.alpha = showsFilters ? 1 : 0
+        filterControls.isUserInteractionEnabled = showsFilters
         collectionButton.setTitle("Collection: " + (collections.first { $0.id == collectionID }?.name ?? "All"), for: .normal)
         moodButton.setTitle("Mood: " + (mood.isEmpty ? "Any" : mood.capitalized), for: .normal)
         motionButton.setTitle("Motion: " + (motion.isEmpty ? "Any" : motion.capitalized), for: .normal)
@@ -923,18 +965,20 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
         browsingIndexPath = browsingShaderID.flatMap { id in visibleShaders.firstIndex { $0.id == id }.map { IndexPath(item: $0, section: 0) } }
         browsingIndexPath = browsingIndexPath ?? (visibleShaders.isEmpty ? nil : preferredShaderIndexPath)
         browsingShaderID = browsingIndexPath.map { visibleShaders[$0.item].id }
+        lastRowFocusGuide.isEnabled = false
         collectionView.reloadData()
         updateStatus()
         if pickerIsVisible {
             view.layoutIfNeeded()
-            if let browsingIndexPath { collectionView.scrollToItem(at: browsingIndexPath, at: .centeredHorizontally, animated: false) }
+            if let browsingIndexPath { collectionView.scrollToItem(at: browsingIndexPath, at: .centeredVertically, animated: false) }
             collectionView.layoutIfNeeded()
             if chooser?.presentingViewController == nil { restoreControlFocus(to: button ?? focusedControl) }
         }
     }
 
     private func restoreControlFocus(to button: UIButton? = nil) {
-        guard pickerIsVisible else { return }
+        // While the keyboard is open, focus stays there.
+        guard pickerIsVisible, requestsController?.isTyping != true else { return }
         returnFocusButton = button.map { $0.isHidden || !$0.isEnabled ? collectionButton : $0 }
         defer { returnFocusButton = nil }
         setNeedsFocusUpdate()
