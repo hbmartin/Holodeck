@@ -2189,8 +2189,10 @@ Make one candidate and return the schema. A host independently verifies and revi
                 self.save_recovery_state(pushResult={"sha": sha, "diagnostic": diagnostic, "rejected": refused})
             if self.confirm_publication(sha):
                 return
-            if final_attempt or refused or not result.returncode:
+            if refused or not result.returncode:
                 self.fail_retaining_candidate(diagnostic, unpublished_sha=sha)
+            if final_attempt:
+                raise CleanupError(f"{diagnostic}\nFix the connection or Git credentials, then choose Retry Recovery to push it again.")
 
     def check_verified_checkout(self, sha):
         manifest = self.checkpoint.get("commitManifest")

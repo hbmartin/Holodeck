@@ -914,8 +914,8 @@ else:
         self.assertEqual((self.job/'implementation-count').read_text(), '1')
         self.assertEqual(sum('read-only' in call['args'] for call in self.invocations()), 1)
 
-    def offline_git(self, worker, *, push_failures, fetch_fails=False):
-        """Fail pushes, and optionally fetches, the way Git does without a network."""
+    def offline_git(self, worker, *, push_failures, fetch_fails=False, push_error='fatal: Could not resolve host: github.com'):
+        """Fail pushes, and optionally fetches, the way Git does without a network or push access."""
         run_git = worker.git
         remaining = [push_failures]
 
@@ -924,7 +924,7 @@ else:
                 raise worker_module.OperationalError('Could not resolve host')
             if args[0] == 'push' and remaining[0]:
                 remaining[0] -= 1
-                return subprocess.CompletedProcess(args, 128, stdout='', stderr='fatal: Could not resolve host: github.com')
+                return subprocess.CompletedProcess(args, 128, stdout='', stderr=push_error)
             return run_git(*args, **kwargs)
 
         return patch.object(worker, 'git', side_effect=git)
@@ -954,14 +954,26 @@ else:
         self.assertEqual(self.git(self.remote, 'rev-parse', 'main').strip(), sha)
         self.assertIsNone(worker.checkpoint['pushResult'])
 
-    def test_repeated_push_failure_retains_the_local_commit(self):
+    def test_push_without_credentials_is_pushed_again_by_recovery(self):
+        # Credentials that can read but not push let the confirming fetch succeed.
         worker = worker_module.Worker(self.config, self.job)
-        with self.offline_git(worker, push_failures=2), patch.object(worker, 'prepare_publication'):
+        with self.offline_git(worker, push_failures=2, push_error='fatal: Authentication failed for origin'), \
+                patch.object(worker, 'prepare_publication'):
             failure = self.worker_failure(worker)
-        self.assertEqual(failure['failureKind'], 'requestFailedWithFilesRetained')
-        self.assertIn('Could not resolve host', failure['message'])
+        self.assertTrue(failure['recoveryRequired'])
+        self.assertIn('Authentication failed', failure['message'])
+        self.assertIn('Retry Recovery', failure['message'])
+        sha = worker.checkpoint['commitSHA']
+        self.assertIn(sha, failure['message'])
+        self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD').strip(), sha)
         self.assertEqual(self.git(self.remote, 'rev-parse', 'main').strip(), self.base_sha)
-        self.assertIn(self.git(self.root, 'rev-parse', 'HEAD').strip(), failure['message'])
+
+        code, events = self.run_worker()
+
+        self.assertEqual(code, 0, events)
+        self.assertEqual(self.result(events)['commitSHA'], sha)
+        self.assertEqual(self.git(self.remote, 'rev-parse', 'main').strip(), sha)
+        self.assertEqual((self.job/'implementation-count').read_text(), '1')
 
     def test_another_fetch_does_not_hide_a_published_commit(self):
         worker = worker_module.Worker(self.config, self.job)
