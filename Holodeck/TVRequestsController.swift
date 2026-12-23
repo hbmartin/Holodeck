@@ -63,7 +63,13 @@ final class TVRequestsController {
     private let inputDelegate = RequestInputDelegate()
     private var composer: RequestComposer?
     /// Text that still needs sending, filled in the next time the keyboard opens.
-    private var draft: Draft?
+    private var draft: Draft? {
+        didSet {
+            // Don't keep saying that the text is kept once it's gone.
+            guard draft == nil, banner?.contains(Self.keptText) == true else { return }
+            banner = nil; bannerUntil = .distantPast; displayProgress()
+        }
+    }
     /// The manual request the Mac hasn't confirmed yet.
     private var unconfirmed: ShaderRequest?
     private var isSubmittingManual = false
@@ -383,7 +389,7 @@ final class TVRequestsController {
                 if error is ShaderRequestError {
                     let keepsText = restoreDraft(for: request.id, resendsRequest: false)
                     if request.purpose == .creative { savePending(nil) }
-                    showBanner(error.localizedDescription + (keepsText ? "\nYour text is saved for the next request." : ""))
+                    showBanner(error.localizedDescription + (keepsText ? "\n" + Self.keptText : ""))
                 } else { connected = false; onLockChanged?() }
             }
         }

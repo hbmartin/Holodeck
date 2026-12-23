@@ -1717,6 +1717,32 @@ extension HolodeckTests {
         XCTAssertTrue(mac.submissions.isEmpty)
     }
 
+    func testDiscardingKeptTextClearsOnlyItsMessage() async throws {
+        let mac = try RequestMac()
+        let (presenter, controller, _) = try await requestController(mac)
+        func back(_ field: UITextField) {
+            field.delegate?.textFieldDidEndEditing?(field, reason: .cancelled)
+            field.resignFirstResponder()
+        }
+        for pressesDone in [false, true] {
+            try await interrupt(openKeyboard(controller, in: presenter), typing: "Make it warmer", controller)
+            XCTAssertTrue(requestMessage(in: presenter).contains("Your text is kept"))
+            let field = try await openKeyboard(controller, in: presenter)
+            if pressesDone { pressDone(field, typing: " ") } else { back(field) }
+            XCTAssertEqual(requestMessage(in: presenter), "")
+        }
+
+        mac.connected = false
+        try await waitUntil("the outage is noticed") { !controller.canInput }
+        controller.compose()
+        let unrelated = requestMessage(in: presenter)
+        XCTAssertFalse(unrelated.isEmpty)
+        mac.connected = true
+        try await waitUntil("the Mac reconnects") { controller.canInput }
+        back(try await openKeyboard(controller, in: presenter))
+        XCTAssertEqual(requestMessage(in: presenter), unrelated)
+    }
+
     func testDoneWhileDisconnectedKeepsTheTextAndFrame() async throws {
         let mac = try RequestMac()
         let (presenter, controller, _) = try await requestController(mac)
