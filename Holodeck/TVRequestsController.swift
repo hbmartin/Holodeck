@@ -16,18 +16,22 @@ private final class RequestComposer {
     weak var alert: UIAlertController?
     /// A request the Mac never received. Sending the same one again lets the Mac recognize a duplicate.
     let undelivered: ShaderRequest?
+    /// The undelivered request's scene, when a different one is playing now.
+    let earlierSceneName: String?
     var sceneName: String { didSet { updateMessage() } }
     var notice: String? { didSet { updateMessage() } }
     var capture: Task<ShaderRequestContext, any Error>?
     var captureFailed = false
     var sending: Task<Void, Never>?
 
-    init(alert: UIAlertController, sceneName: String, undelivered: ShaderRequest?, notice: String?) {
-        self.alert = alert; self.sceneName = sceneName; self.undelivered = undelivered; self.notice = notice
+    init(alert: UIAlertController, sceneName: String, undelivered: ShaderRequest?, earlierSceneName: String?, notice: String?) {
+        self.alert = alert; self.sceneName = sceneName; self.notice = notice
+        self.undelivered = undelivered; self.earlierSceneName = earlierSceneName
         updateMessage()
     }
     private func updateMessage() {
-        let guidance = "Watching \(sceneName). Describe a change or a new scene."
+        let guidance = earlierSceneName.map { "This request is about \($0). Change the text to ask about \(sceneName) instead." }
+            ?? "Watching \(sceneName). Describe a change or a new scene."
         alert?.message = notice.map { guidance + "\n\n" + $0 } ?? guidance
     }
     func cancel() { capture?.cancel(); sending?.cancel() }
@@ -214,8 +218,9 @@ final class TVRequestsController {
         composer?.cancel()
         let draft = draft
         let alert = UIAlertController(title: "Shader Request", message: nil, preferredStyle: .alert)
-        let composer = RequestComposer(alert: alert, sceneName: draft?.undelivered?.context?.name ?? shader.title,
-                                       undelivered: draft?.undelivered, notice: notice)
+        let earlierSceneName = draft?.undelivered?.context.flatMap { $0.shaderID == shader.id ? nil : $0.name }
+        let composer = RequestComposer(alert: alert, sceneName: shader.title, undelivered: draft?.undelivered,
+                                       earlierSceneName: earlierSceneName, notice: notice)
         self.composer = composer
         alert.addTextField { field in
             field.text = draft?.prompt
@@ -273,10 +278,9 @@ final class TVRequestsController {
     }
     /// Returns nil when the frame can't be captured. The capture reports its own failure.
     private func request(for prompt: String, from composer: RequestComposer) async -> ShaderRequest? {
-        if let undelivered = composer.undelivered {
-            return undelivered.prompt == prompt ? undelivered : ShaderRequest(prompt: prompt, context: undelivered.context)
-        }
-        if composer.captureFailed { startCapture(for: composer) }
+        if let undelivered = composer.undelivered, undelivered.prompt == prompt { return undelivered }
+        // Changed text is about the scene playing now, so it can't reuse an undelivered request's capture.
+        if composer.capture == nil || composer.captureFailed { startCapture(for: composer) }
         guard let context = try? await composer.capture?.value else { return nil }
         return ShaderRequest(prompt: prompt, context: context)
     }
