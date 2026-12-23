@@ -63,7 +63,13 @@ final class TVRequestsController {
     private let inputDelegate = RequestInputDelegate()
     private var composer: RequestComposer?
     /// Text that still needs sending, filled in the next time the keyboard opens.
-    private var draft: Draft?
+    private var draft: Draft? {
+        didSet {
+            // Don't keep saying that the text is kept once it's gone.
+            guard draft == nil, banner?.contains(Self.keptText) == true else { return }
+            banner = nil; bannerUntil = .distantPast; displayProgress()
+        }
+    }
     /// The manual request the Mac hasn't confirmed yet.
     private var unconfirmed: ShaderRequest?
     private var isSubmittingManual = false
@@ -231,7 +237,7 @@ final class TVRequestsController {
         input.text = draft?.prompt ?? ""
         input.placeholder = "Describe a change to \(shader.title) or a new scene"
         input.inputAccessoryView = earlierSceneLabel(playing: shader)
-        if composer.undelivered == nil { startCapture(for: composer) }
+        if composer.undelivered == nil { startCapture(of: shader.id, for: composer) }
         if !input.becomeFirstResponder() {
             composer.cancel()
             self.composer = nil
@@ -248,13 +254,18 @@ final class TVRequestsController {
         return label
     }
     @discardableResult
-    private func startCapture(for composer: RequestComposer) -> Task<ShaderRequestContext, any Error> {
+    private func startCapture(of scene: String?, for composer: RequestComposer) -> Task<ShaderRequestContext, any Error> {
         let capture = Task { [operations] in
-            do { return try await operations.capture() }
+            func attempt() async throws -> ShaderRequestContext {
+                let context = try await operations.capture()
+                guard context.shaderID == scene else { throw ShaderRequestError.unavailable("Another scene started playing first.") }
+                return context
+            }
+            do { return try await attempt() }
             catch {
                 // A performance capture may be finishing, or playback may have just resumed.
                 try await Task.sleep(for: .milliseconds(500))
-                return try await operations.capture()
+                return try await attempt()
             }
         }
         composer.capture = capture
@@ -284,6 +295,7 @@ final class TVRequestsController {
             guard let self, !Task.isCancelled, composer === self.composer else { return }
             self.composer = nil
             self.draft = Draft(prompt: prompt, undelivered: request)
+            self.showBanner(Self.keptText)
         }
     }
     private static func isBlank(_ text: String) -> Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -317,10 +329,12 @@ final class TVRequestsController {
     private static let keptText = "Your text is kept. Press Select during playback to try again."
     private func request(for prompt: String, from composer: RequestComposer) async throws -> ShaderRequest {
         if let undelivered = composer.undelivered, undelivered.prompt == prompt { return undelivered }
+        // The Gallery is usable while a capture is pending, so another scene can start.
+        let scene = session.activeShader?.id
         if let context = try? await composer.capture?.value { return ShaderRequest(prompt: prompt, context: context) }
         // Either the first capture failed, or changed text is now about the scene playing instead of the earlier one.
         try Task.checkCancellation()
-        return ShaderRequest(prompt: prompt, context: try await startCapture(for: composer).value)
+        return ShaderRequest(prompt: prompt, context: try await startCapture(of: scene, for: composer).value)
     }
     /// Waits out a brief disconnection, then returns the reason a request still can't be sent.
     private func inputProblem() async -> String? {
@@ -375,7 +389,7 @@ final class TVRequestsController {
                 if error is ShaderRequestError {
                     let keepsText = restoreDraft(for: request.id, resendsRequest: false)
                     if request.purpose == .creative { savePending(nil) }
-                    showBanner(error.localizedDescription + (keepsText ? "\nYour text is saved for the next request." : ""))
+                    showBanner(error.localizedDescription + (keepsText ? "\n" + Self.keptText : ""))
                 } else { connected = false; onLockChanged?() }
             }
         }

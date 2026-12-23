@@ -1667,6 +1667,7 @@ extension HolodeckTests {
         var field = try await openKeyboard(controller, in: presenter)
         try await waitUntil("the initial scene is captured") { mac.captures == 1 }
         try await interrupt(field, typing: "Make it warmer", controller)
+        XCTAssertTrue(requestMessage(in: presenter).contains("Your text is kept"))
         await session.select(TestCatalog.shaders[1]).value
         try mac.play(TestCatalog.shaders[1])
 
@@ -1708,11 +1709,38 @@ extension HolodeckTests {
         field.delegate?.textFieldDidEndEditing?(field, reason: .cancelled)
         XCTAssertFalse(controller.isTyping)
         try await waitUntil("the presenter takes over") { closed == 1 }
+        XCTAssertEqual(requestMessage(in: presenter), "")
         field.resignFirstResponder()
 
         field = try await openKeyboard(controller, in: presenter)
         XCTAssertEqual(field.text, "")
         XCTAssertTrue(mac.submissions.isEmpty)
+    }
+
+    func testDiscardingKeptTextClearsOnlyItsMessage() async throws {
+        let mac = try RequestMac()
+        let (presenter, controller, _) = try await requestController(mac)
+        func back(_ field: UITextField) {
+            field.delegate?.textFieldDidEndEditing?(field, reason: .cancelled)
+            field.resignFirstResponder()
+        }
+        for pressesDone in [false, true] {
+            try await interrupt(openKeyboard(controller, in: presenter), typing: "Make it warmer", controller)
+            XCTAssertTrue(requestMessage(in: presenter).contains("Your text is kept"))
+            let field = try await openKeyboard(controller, in: presenter)
+            if pressesDone { pressDone(field, typing: " ") } else { back(field) }
+            XCTAssertEqual(requestMessage(in: presenter), "")
+        }
+
+        mac.connected = false
+        try await waitUntil("the outage is noticed") { !controller.canInput }
+        controller.compose()
+        let unrelated = requestMessage(in: presenter)
+        XCTAssertFalse(unrelated.isEmpty)
+        mac.connected = true
+        try await waitUntil("the Mac reconnects") { controller.canInput }
+        back(try await openKeyboard(controller, in: presenter))
+        XCTAssertEqual(requestMessage(in: presenter), unrelated)
     }
 
     func testDoneWhileDisconnectedKeepsTheTextAndFrame() async throws {
@@ -1759,6 +1787,28 @@ extension HolodeckTests {
         try await waitUntil("the request is sent") { mac.submissions.count == 1 }
         XCTAssertEqual(mac.captures, 3)
         XCTAssertEqual(mac.submissions.first?.prompt, "Make it warmer")
+    }
+
+    func testRetriedCaptureDoesNotSendAnotherScene() async throws {
+        let mac = try RequestMac()
+        mac.captureFailures = 1
+        let (presenter, controller, session) = try await requestController(mac)
+        var field = try await openKeyboard(controller, in: presenter)
+        try await waitUntil("the first capture fails") { mac.captures == 1 }
+        pressDone(field, typing: "Make it warmer")
+        await session.select(TestCatalog.shaders[1]).value
+        try mac.play(TestCatalog.shaders[1])
+        try await waitUntil("the change is explained") {
+            requestMessage(in: presenter).contains("Another scene started playing first.\nYour text is kept")
+        }
+        XCTAssertTrue(mac.submissions.isEmpty)
+
+        field = try await openKeyboard(controller, in: presenter)
+        XCTAssertEqual(field.text, "Make it warmer")
+        XCTAssertNil(field.inputAccessoryView)
+        pressDone(field)
+        try await waitUntil("the request is sent") { mac.submissions.count == 1 }
+        XCTAssertEqual(mac.submissions[0].context?.shaderID, TestCatalog.shaders[1].id)
     }
 
     func testCaptureFailureIsExplainedAndKeepsTheText() async throws {
