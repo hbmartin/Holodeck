@@ -1181,12 +1181,15 @@ else:
         self.assertIn(sha, events[-1]['message'])
 
     def test_discard_keeps_a_commit_made_while_origin_answers(self):
+        self.assert_discard_keeps_a_concurrent_commit('fetch')
+
+    def assert_discard_keeps_a_concurrent_commit(self, command):
         sha = self.commit_without_publishing()
         worker = worker_module.Worker(self.config, self.job)
         run_git, newer = worker.git, []
 
         def git(*args, **kwargs):
-            if args[0] == 'fetch' and not newer:
+            if args[0] == command and not newer:
                 (self.root/'shaders/beta/body.metal').write_text('NEWER\n')
                 self.git(self.root, 'commit', '-am', 'Newer work')
                 newer.append(self.git(self.root, 'rev-parse', 'HEAD').strip())
@@ -1196,7 +1199,8 @@ else:
         with patch.object(worker, 'git', side_effect=git), contextlib.redirect_stdout(output):
             with self.assertRaisesRegex(worker_module.CleanupError, sha):
                 worker.discard()
-        self.assertEqual([self.git(self.root, 'rev-parse', 'HEAD').strip()], newer)
+        self.assertEqual(len(newer), 1)
+        self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD').strip(), newer[0])
         self.assertEqual(self.git(self.root, 'status', '--porcelain'), '')
         self.assertEqual((self.root/'shaders/beta/body.metal').read_text(), 'NEWER\n')
 
@@ -1211,6 +1215,9 @@ else:
             self.assertEqual(self.git(self.root, 'rev-parse', 'main').strip(), sha)
             self.assertEqual(self.git(self.root, 'rev-parse', 'other').strip(), tip)
             self.assertEqual(self.git(self.root, 'status', '--porcelain'), '')
+
+    def test_discard_leaves_nothing_staged_when_a_commit_lands_before_the_ref_update(self):
+        self.assert_discard_keeps_a_concurrent_commit('update-ref')
 
     def assert_discard_waits_for_origin(self, sha, final_head):
         self.git(self.root, 'remote', 'set-url', 'origin', self.base/'unreachable')
