@@ -986,16 +986,25 @@ class Worker:
     def drop_unpublished_commit(self, sha):
         # A push publishes every ancestor, so a discarded commit left on the branch would go out with the next request.
         base = self.checkpoint["base"]
-        head, ref = self.git("rev-parse", "HEAD", "--symbolic-full-name", "HEAD").splitlines()
         # Origin may have accepted a push without the reply arriving, so an unreachable origin stops here for recovery.
-        if head == base or self.confirm_publication(sha, expecting_publication=False):
+        if self.git("rev-parse", "HEAD").strip() == base or self.confirm_publication(sha, expecting_publication=False):
             return
-        if (head != sha or ref != self.checkpoint.get("headRef", ref)
-                or self.git("rev-list", "--parents", "-n", "1", sha).split() != [sha, base]):
+        # The branch can gain a commit while origin answers, and another request may own the checkout by now.
+        head, ref = self.git("rev-parse", "HEAD", "--symbolic-full-name", "HEAD").splitlines()
+        if (self.owner.exists() or head != sha or ref != self.checkpoint.get("headRef", ref)
+                or self.git("rev-list", "--parents", "-n", "1", sha).split() != [sha, base]
+                or not self.rewind_branch(sha, base)):
             emit("log", text=f"The discarded commit {sha} is still in the checkout. Remove it before the next push to keep it off main.")
             return
-        self.git("reset", "--keep", base)
         emit("log", text=f"Removed the discarded commit {sha} from the branch")
+
+    def rewind_branch(self, sha, base):
+        """Do what `git reset --keep` does, but only while the branch still points at sha."""
+        self.git("read-tree", "-m", "-u", sha, base)
+        moved = self.git("update-ref", "-m", "holodeck: discard " + self.request["id"], "HEAD", base, sha, check=False)
+        if moved.returncode:
+            self.git("read-tree", "-m", "-u", base, sha)
+        return not moved.returncode
 
     def git_tree(self, revision):
         tree = {}

@@ -1070,7 +1070,8 @@ else:
         self.assertEqual(code, 0, events)
         self.assertNotIn(sha, self.git(self.remote, 'rev-list', 'main').split())
 
-    def test_discard_removes_a_commit_that_origin_refused(self):
+    def leave_refused_commit(self):
+        """Fail a request on a refused push, which releases the checkout but keeps the commit."""
         hook = self.remote/'hooks/pre-receive'
         hook.parent.mkdir(exist_ok=True)
         hook.write_text('#!/bin/sh\nexit 1\n')
@@ -1081,18 +1082,61 @@ else:
         sha = self.git(self.root, 'rev-parse', 'HEAD').strip()
         self.assertNotEqual(sha, self.base_sha)
         self.assertIn(sha, events[-1]['message'])
-
-        # The host stopped before recording that failure, then access was revoked.
         self.name_job_after_request()
+        return sha
+
+    def test_discard_removes_a_commit_that_origin_refused(self):
+        # The host stopped before recording the refusal, then access was revoked.
+        self.leave_refused_commit()
+        (self.root/'shaders/beta/body.metal').write_text('UNCOMMITTED\n')
         code, events = self.run_worker(mode='discard')
         self.assertEqual(code, 0, events)
         self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD').strip(), self.base_sha)
-        self.assertEqual(self.git(self.root, 'status', '--porcelain'), '')
+        self.assertEqual(self.git(self.root, 'rev-parse', '--abbrev-ref', 'HEAD').strip(), 'main')
+        self.assertEqual((self.root/'shaders/alpha/body.metal').read_text(), 'ALPHA\n')
+        self.assertEqual(self.git(self.root, 'status', '--porcelain'), ' M shaders/beta/body.metal\n')
 
         # Repeating a finished discard has nothing left to check with origin.
         self.git(self.root, 'remote', 'set-url', 'origin', self.base/'unreachable')
         code, events = self.run_worker(mode='discard')
         self.assertEqual(code, 0, events)
+
+    def test_discard_keeps_a_commit_that_another_request_builds_on(self):
+        sha = self.leave_refused_commit()
+        owner = self.root/'.git/holodeck-request-owner.json'
+        owner.write_text(json.dumps({'id': str(uuid.uuid4()), 'directory': str(self.base/'other-request'), 'checkpointParked': False}))
+        saved = owner.read_bytes()
+        code, events = self.run_worker(mode='discard')
+        self.assertEqual(code, 0, events)
+        self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD').strip(), sha)
+        self.assertEqual(owner.read_bytes(), saved)
+        self.assertTrue(any(f'{sha} is still in the checkout' in event.get('text', '') for event in events), events)
+
+    def assert_discard_keeps_a_concurrent_commit(self, commits_before):
+        sha = self.commit_without_publishing()
+        worker = worker_module.Worker(self.config, self.job)
+        run_git, newer = worker.git, []
+
+        def git(*args, **kwargs):
+            if commits_before(args) and not newer:
+                (self.root/'shaders/beta/body.metal').write_text('NEWER\n')
+                self.git(self.root, 'commit', '-am', 'Newer work')
+                newer.append(self.git(self.root, 'rev-parse', 'HEAD').strip())
+            return run_git(*args, **kwargs)
+
+        output = io.StringIO()
+        with patch.object(worker, 'git', side_effect=git), contextlib.redirect_stdout(output):
+            worker.discard()
+        self.assertEqual([self.git(self.root, 'rev-parse', 'HEAD').strip()], newer)
+        self.assertEqual(self.git(self.root, 'status', '--porcelain'), '')
+        self.assertEqual((self.root/'shaders/beta/body.metal').read_text(), 'NEWER\n')
+        self.assertIn(f'{sha} is still in the checkout', output.getvalue())
+
+    def test_discard_keeps_a_commit_made_while_origin_answers(self):
+        self.assert_discard_keeps_a_concurrent_commit(lambda args: args[0] == 'fetch')
+
+    def test_discard_keeps_a_commit_made_as_the_branch_moves(self):
+        self.assert_discard_keeps_a_concurrent_commit(lambda args: args[:2] in (('read-tree', '-m'), ('reset', '--keep')))
 
     def assert_discard_waits_for_origin(self, sha, final_head):
         self.git(self.root, 'remote', 'set-url', 'origin', self.base/'unreachable')
