@@ -70,7 +70,7 @@ final class HolodeckTests: XCTestCase {
             let png = try RequestScreenshot.encode(pixels: Data([128,64,32,255]), width: 1, height: 1, bytesPerRow: 4)
             let context = ShaderRequestContext(shader: shader, screenshot: png, animationTime: 0, width: 1280, height: 720)
             var diagnostics: [String] = [], acknowledgements = 0
-            let operations = TVRequestOperations(control: { operation, payload in
+            let operations = TVRequestOperations(macID: { "fixture" }, control: { operation, payload, _ in
                 if scenario == "control" { throw ShaderRequestError.unavailable("Host temporarily busy") }
                 if operation == "requestActivated" {
                     if let diagnostic = payload.diagnostic { diagnostics.append(diagnostic) }
@@ -1533,12 +1533,13 @@ private nonisolated final class TVRecoveryChannel: LocalRequestConnection, @unch
 
 /// A scripted Mac for shader requests.
 @MainActor private final class RequestMac {
+    var id = "Mac A"
     var connected = true
     var losesSubmissions = false
     var captureFailures = 0
     private(set) var captures = 0
     private(set) var submissions: [ShaderRequest] = []
-    private var jobs: [ShaderRequestStatus] = []
+    var jobs: [ShaderRequestStatus] = []
     private(set) var context: ShaderRequestContext
 
     init() throws { context = try Self.capturedContext(of: TestCatalog.initialShader) }
@@ -1549,7 +1550,8 @@ private nonisolated final class TVRecoveryChannel: LocalRequestConnection, @unch
     }
 
     var operations: TVRequestOperations {
-        TVRequestOperations(control: { [self] operation, payload in
+        TVRequestOperations(macID: { self.id }, control: { [self] operation, payload, expectedMac in
+            guard expectedMac == id else { throw LocalCatalogError.disconnected }
             guard connected else { throw LocalCatalogError.timeout }
             if operation == "requestSubmit", let request = payload.request {
                 submissions.append(request)
@@ -1888,6 +1890,80 @@ extension HolodeckTests {
         return (field, presenter, controller, session)
     }
 
+    func testLateArrivalKeepsEditedPrompt() async throws {
+        let mac = try RequestMac()
+        let (field, _, controller, _) = try await reopenedDraftWithAnotherScenePlaying(mac)
+        field.text = "Different prompt"
+        mac.jobs = [ShaderRequestStatus(request: mac.submissions[0], deviceID: "TV")]
+        try await waitUntil("original arrives") { controller.blocksBrowsing }
+        mac.jobs[0].stage = .completed
+        try await waitUntil("original completes") { controller.canInput }
+        XCTAssertTrue(controller.isTyping)
+        XCTAssertEqual(field.text, "Different prompt")
+        XCTAssertNil(field.inputAccessoryView)
+        pressDone(field)
+        try await waitUntil("new prompt arrives") { mac.submissions.count == 2 }
+        XCTAssertEqual(mac.submissions[1].context, mac.context)
+        XCTAssertNotEqual(mac.submissions[1].id, mac.submissions[0].id)
+    }
+
+    func testLateArrivalClosesUnchangedRetry() async throws {
+        let mac = try RequestMac()
+        let (_, presenter, controller, _) = try await reopenedDraftWithAnotherScenePlaying(mac)
+        mac.jobs = [ShaderRequestStatus(request: mac.submissions[0], deviceID: "TV")]
+        mac.jobs[0].stage = .completed
+        try await waitUntil("retry closes") { !controller.isTyping }
+        let field = try await openKeyboard(controller, in: presenter)
+        XCTAssertEqual(field.text, "")
+        XCTAssertEqual(mac.submissions.count, 1)
+    }
+
+    func testReconnectingToAnotherMacKeepsDraftOnOriginalMac() async throws {
+        let mac = try RequestMac()
+        let (presenter, controller, session) = try await requestController(mac, reconnectTimeout: .seconds(8))
+        let field = try await openKeyboard(controller, in: presenter)
+        mac.connected = false
+        try await waitUntil("connection lost") { !controller.canInput }
+        pressDone(field, typing: "Only for A")
+        try await waitUntil("waiting for A") { requestMessage(in: presenter).contains("Reconnecting") }
+        let scene = TestCatalog.initialShader
+        let changed = ShaderDefinition(id: scene.id, title: scene.title, category: scene.category,
+            description: scene.description, colors: scene.colors, source: scene.source + "\n// Mac B")
+        await session.select(changed).value
+        try mac.play(changed)
+        mac.id = "Mac B"
+        mac.connected = true
+        try await waitUntil("B connected") { controller.canInput }
+        let other = try await openKeyboard(controller, in: presenter)
+        XCTAssertEqual(other.text, "")
+        XCTAssertTrue(mac.submissions.isEmpty)
+        mac.id = "Mac A"
+        try await waitUntil("A reconnected") { !controller.isTyping && controller.canInput }
+        let original = try await openKeyboard(controller, in: presenter)
+        XCTAssertEqual(original.text, "Only for A")
+        XCTAssertNotNil(original.inputAccessoryView)
+        pressDone(original)
+        try await waitUntil("A receives the original request") { mac.submissions.count == 1 }
+        XCTAssertEqual(mac.submissions[0].context?.sourceHash, scene.sourceHash)
+    }
+
+    func testEditedRetryRejectsNewSourceUnderSameID() async throws {
+        let mac = try RequestMac()
+        let (field, presenter, controller, session) = try await reopenedDraftWithAnotherScenePlaying(mac)
+        mac.captureFailures = mac.captures + 1
+        pressDone(field, typing: "Make this one slower")
+        try await waitUntil("first capture fails") { mac.captures == mac.captureFailures }
+        let scene = TestCatalog.shaders[1]
+        let changed = ShaderDefinition(id: scene.id, title: scene.title, category: scene.category,
+            description: scene.description, colors: scene.colors, source: scene.source + "\n// updated")
+        await session.select(changed).value
+        try mac.play(changed)
+        try await waitUntil("change explained") { requestMessage(in: presenter).contains("Another scene") }
+        XCTAssertEqual(mac.submissions.count, 1)
+        let reopened = try await openKeyboard(controller, in: presenter)
+        XCTAssertEqual(reopened.text, "Make this one slower")
+    }
+
     func testChangedDraftIsAboutTheScenePlayingNow() async throws {
         let mac = try RequestMac()
         let (field, _, _, _) = try await reopenedDraftWithAnotherScenePlaying(mac)
@@ -1924,6 +2000,7 @@ extension HolodeckTests {
         try await waitUntil("the Mac reconnects") { controller.canInput }
         let field = try await openKeyboard(controller, in: presenter)
         XCTAssertEqual(field.text, "Make this one slower")
+        XCTAssertNotNil(field.inputAccessoryView)
         pressDone(field, typing: "Make this one much slower")
         try await waitUntil("the edited draft is sent") { mac.submissions.count == 2 }
         XCTAssertEqual(mac.captures, 3)

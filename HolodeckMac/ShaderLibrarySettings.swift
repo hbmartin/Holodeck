@@ -516,6 +516,10 @@ struct ShaderLibrarySettings: View {
             }
             Section("Approved TVs") {
                 if library.serverState.approved.isEmpty { Text("No approved TVs.").foregroundStyle(.secondary) }
+                else {
+                    Text("Revoking access stops delivery to that TV. A running request can still push its changes. The next queued request can publish any commits left on this branch.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
                 ForEach(library.serverState.approved) { tv in
                     HStack { Text(tv.name); Spacer(); Button("Revoke") { library.revoke(tv.id) } }
                 }

@@ -151,6 +151,15 @@ def git_file_mode(mode):
     return "100755" if mode & stat.S_IXUSR else "100644"
 
 
+def main_ref_rejected(output):
+    # push --porcelain writes flag, source:destination and summary as tab-separated fields.
+    for line in output.splitlines():
+        fields = line.split("\t", 2)
+        if len(fields) == 3 and fields[0] == "!" and fields[1].endswith(":refs/heads/main"):
+            return fields[2].startswith(("[rejected]", "[remote rejected]"))
+    return False
+
+
 def git_diagnostic(command, result):
     lines = [f"git {command} exited with status {result.returncode}"]
     for name in ("stdout", "stderr"):
@@ -219,7 +228,8 @@ class Worker:
         self.ignore_case = values.get("core.ignorecase") == "true"
 
     def git(self, *args, check=True, raw=False, input=None):
-        result = managed_run([*self.git_arguments, *args], self.root, self.env, timeout=60, input=input, text=not raw)
+        env = dict(self.env, LC_ALL="C") if args[0] == "push" else self.env
+        result = managed_run([*self.git_arguments, *args], self.root, env, timeout=60, input=input, text=not raw)
         if check and result.returncode:
             raise OperationalError(git_diagnostic(args[0], result))
         return result.stdout if check else result
@@ -389,9 +399,11 @@ class Worker:
         owner_id = record.get("id")
         return isinstance(request_id, str) and isinstance(owner_id, str) and owner_id.lower() == request_id.lower()
 
-    def mark_checkout(self, *, parked):
-        write(self.owner, {"id": self.request["id"], "directory": str(self.directory),
-                           "checkpointParked": parked}, durable=True)
+    def mark_checkout(self, *, parked, inspecting=False):
+        record = {"id": self.request["id"], "directory": str(self.directory), "checkpointParked": parked}
+        if inspecting:
+            record["inspecting"] = True
+        write(self.owner, record, durable=True)
 
     def has_pending_cleanup(self, owner):
         return (owner.get("checkpointParked") or "pendingShaderDirectories" in owner
@@ -458,6 +470,10 @@ class Worker:
     def clean(self, revision=None):
         owner = self.owned_record()
         if owner is None:
+            return False
+        if owner.get("inspecting") is True:
+            # Releasing a read-only claim must not authorize deleting a parked candidate.
+            self.owner.unlink()
             return False
         cleanup = self.directory / "checkout-cleanup.json"
         pending = self.read_record(cleanup)
@@ -780,7 +796,23 @@ class Worker:
         return bool(conflicts)
 
     def restore_owned_patch(self):
-        self.check_candidate_head()
+        # Recheck under the claim. Only patch restoration authorizes destructive cleanup.
+        try:
+            self.mark_checkout(parked=True, inspecting=True)
+            self.check_candidate_head()
+            if self.git("status", "--porcelain", "--untracked-files=all").strip() or self.raw_workspace_changes():
+                raise CleanupError("The checkout changed during baseline validation. External edits were preserved.")
+            self.mark_checkout(parked=True)
+        except BaseException as error:
+            # The marker may already have been replaced when directory sync fails.
+            # No workspace writes have started, so release either phase without a reset.
+            try:
+                self.owner.unlink(missing_ok=True)
+            except OSError as release_error:
+                raise CleanupError(f"Could not release checkout inspection: {release_error}") from release_error
+            if isinstance(error, OSError):
+                raise CleanupError(f"Could not claim the checkout. Retry Recovery to restore the candidate: {error}") from error
+            raise
         conflicted = self.restore_patch()
         repair = self.checkpoint.get("verificationRepair")
         if conflicted and repair:
@@ -934,7 +966,6 @@ class Worker:
                 if self.git("status", "--porcelain", "--untracked-files=all").strip():
                     raise OperationalError("Managed checkout has external uncommitted changes. They have been preserved.")
                 self.check_checkout_head(head)
-                self.mark_checkout(parked=True)
             self.prepare_baseline(tree)
             repair = self.checkpoint.get("verificationRepair") or {}
             if repair.get("pending") and repair.get("base") == head:
@@ -1886,7 +1917,6 @@ Make one candidate and return the schema. A host independently verifies and revi
         if pending or invalid:
             # Keep the exact candidate parked until classification can finish.
             self.park_checkpoint()
-            self.mark_checkout(parked=True)
             if pending:
                 self.probe_candidate_failure(repair)
                 self.save(verificationRepair={**repair, "pending": False}, durable=True)
@@ -2184,7 +2214,7 @@ Make one candidate and return the schema. A host independently verifies and revi
         for final_attempt in (False, True):
             try:
                 with self.timed("push") as timing:
-                    result = self.git("push", "origin", sha + ":refs/heads/main", check=False)
+                    result = self.git("push", "origin", "--porcelain", sha + ":refs/heads/main", check=False)
                     if result.returncode:
                         timing["outcome"] = "failed"
             except subprocess.TimeoutExpired:
@@ -2193,7 +2223,7 @@ Make one candidate and return the schema. A host independently verifies and revi
                 raise CleanupError(f"Push timed out for {sha}. Choose Retry Recovery to confirm publication.") from None
             diagnostic = f"Commit {sha} remains local. Git could not confirm publication."
             # Only a refused ref is final. Recovery pushes again after a network or credential failure.
-            refused = bool(result.returncode and re.search(r"\[(?:remote )?rejected\]", result.stderr))
+            refused = bool(result.returncode and main_ref_rejected(result.stdout))
             if result.returncode:
                 detail = git_diagnostic("push", result)
                 emit("log", text=detail)
