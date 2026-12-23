@@ -10,31 +10,23 @@ struct TVRequestOperations {
     }
 }
 
-/// One open Shader Request dialog. It stays open until its request can be sent.
+/// One Shader Request, from opening the keyboard until its text is sent or put away.
 @MainActor
 private final class RequestComposer {
-    weak var alert: UIAlertController?
     /// A request the Mac never received. Sending the same one again lets the Mac recognize a duplicate.
     let undelivered: ShaderRequest?
-    /// The undelivered request's scene, when a different one is playing now.
-    let earlierSceneName: String?
-    var sceneName: String { didSet { updateMessage() } }
-    var notice: String? { didSet { updateMessage() } }
     var capture: Task<ShaderRequestContext, any Error>?
-    var captureFailed = false
     var sending: Task<Void, Never>?
 
-    init(alert: UIAlertController, sceneName: String, undelivered: ShaderRequest?, earlierSceneName: String?, notice: String?) {
-        self.alert = alert; self.sceneName = sceneName; self.notice = notice
-        self.undelivered = undelivered; self.earlierSceneName = earlierSceneName
-        updateMessage()
-    }
-    private func updateMessage() {
-        let guidance = earlierSceneName.map { "This request is about \($0). Change the text to ask about \(sceneName) instead." }
-            ?? "Watching \(sceneName). Describe a change or a new scene."
-        alert?.message = notice.map { guidance + "\n\n" + $0 } ?? guidance
-    }
+    init(undelivered: ShaderRequest?) { self.undelivered = undelivered }
     func cancel() { capture?.cancel(); sending?.cancel() }
+}
+
+/// Reports why the keyboard closed. tvOS uses `.cancelled` only when Back closes it.
+@MainActor
+private final class RequestInputDelegate: NSObject, UITextFieldDelegate {
+    var onEnd: ((UITextField.DidEndEditingReason) -> Void)?
+    func textFieldDidEndEditing(_ textField: UITextField, reason: UITextField.DidEndEditingReason) { onEnd?(reason) }
 }
 
 @MainActor
@@ -51,6 +43,8 @@ final class TVRequestsController {
     private let defaults: UserDefaults?
     private let covered: () -> Bool
     var onLockChanged: (() -> Void)?
+    /// Runs after the keyboard closes, so the presenter can take focus and remote presses back.
+    var onInputClosed: (() -> Void)?
     private var pollTask: Task<Void, Never>?
     private var foreground = false
     private var connected = false
@@ -63,8 +57,11 @@ final class TVRequestsController {
     private var deliveries: Set<UUID> = []
     private var answering: Set<UUID> = []
     private let reconnectTimeout: Duration
+    /// Stays hidden. Editing it opens the full-screen keyboard without a dialog.
+    private let input = UITextField()
+    private let inputDelegate = RequestInputDelegate()
     private var composer: RequestComposer?
-    /// Finished text that still needs sending, offered the next time the dialog opens.
+    /// Text that still needs sending, filled in the next time the keyboard opens.
     private var draft: Draft?
     /// The manual request the Mac hasn't confirmed yet.
     private var unconfirmed: ShaderRequest?
@@ -86,6 +83,9 @@ final class TVRequestsController {
     private var ticker: Timer?
     var blocksBrowsing: Bool { connected && (pendingManual != nil || jobs.contains { $0.blocksBrowsing }) }
     var canInput: Bool { supported && enabled && connected && !blocksBrowsing }
+    /// The keyboard is open.
+    var isTyping: Bool { composer.map { $0.sending == nil } ?? false }
+    private var isCovered: Bool { composer != nil || covered() }
     var availabilityMessage = "Connect to a configured Mac to submit requests."
 
     init(presenter: UIViewController, renderer: Renderer, client: LocalCatalogClient,
@@ -112,6 +112,14 @@ final class TVRequestsController {
             label.topAnchor.constraint(equalTo: overlay.contentView.topAnchor, constant: 18),
             label.bottomAnchor.constraint(equalTo: overlay.contentView.bottomAnchor, constant: -18)
         ])
+        input.isHidden = true
+        input.accessibilityIdentifier = "shader-request-input"
+        input.returnKeyType = .done
+        input.delegate = inputDelegate
+        // Only the keyboard's Done key sends this event. Editing also ends when the field loses focus.
+        input.addAction(UIAction { [weak self] _ in self?.send() }, for: .editingDidEndOnExit)
+        inputDelegate.onEnd = { [weak self] reason in self?.inputEnded(reason) }
+        presenter.view.addSubview(input)
         ticker = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.displayProgress() }
         }
@@ -159,13 +167,13 @@ final class TVRequestsController {
             let reply = try await operations.requestControl(operation: "requestStatus")
             connected = true; enabled = reply.enabled; availabilityMessage = reply.message
             var current = reply.jobs
-            var offersDraft = false
+            var lostRequest = false
             // While a submission is in flight, its absence doesn't mean the Mac missed it.
             if let pendingManual, !isSubmittingManual, !current.contains(where: { $0.id == pendingManual }) {
                 let specific = try await operations.requestControl(operation: "requestStatus", payload: .init(requestID: pendingManual))
                 current += specific.jobs
                 if specific.jobs.isEmpty {
-                    offersDraft = restoreDraft(for: pendingManual, resendsRequest: true)
+                    lostRequest = restoreDraft(for: pendingManual, resendsRequest: true)
                     savePending(nil)
                 }
             }
@@ -180,7 +188,7 @@ final class TVRequestsController {
                 await session.refresh(force: true).value
             }
             onLockChanged?(); displayProgress()
-            if offersDraft { offerDraft() }
+            if lostRequest { showBanner("Your request didn’t reach your Mac.\n" + Self.keptText) }
             for job in current {
                 if job.stage.terminal, seenTerminal.insert(job.id).inserted {
                     if pendingManual == job.id { savePending(nil) }
@@ -196,7 +204,7 @@ final class TVRequestsController {
                     }
                 } else if job.stage == .awaitingClarification {
                     offerClarification(job)
-                } else if job.stage == .awaitingActivation, !covered(), !deliveries.contains(job.id) {
+                } else if job.stage == .awaitingActivation, !isCovered, !deliveries.contains(job.id) {
                     await deliver(job)
                 }
             }
@@ -211,38 +219,35 @@ final class TVRequestsController {
             onLockChanged?(); displayProgress()
         }
     }
-    func compose(notice: String? = nil) {
+    /// Opens the keyboard. Text from a request that couldn't be sent is filled in.
+    func compose() {
         guard canInput, let presenter else { showBanner(availabilityMessage); return }
         // A scene that is still loading would make the request about the previous one.
-        guard presenter.presentedViewController == nil, session.pendingSelection == nil, let shader = session.activeShader else { return }
-        composer?.cancel()
-        let draft = draft
-        let alert = UIAlertController(title: "Shader Request", message: nil, preferredStyle: .alert)
-        let earlierSceneName = draft?.undelivered?.context.flatMap { $0.shaderID == shader.id ? nil : $0.name }
-        let composer = RequestComposer(alert: alert, sceneName: shader.title, undelivered: draft?.undelivered,
-                                       earlierSceneName: earlierSceneName, notice: notice)
+        guard composer == nil, presenter.presentedViewController == nil, session.pendingSelection == nil,
+              let shader = session.activeShader else { return }
+        let composer = RequestComposer(undelivered: draft?.undelivered)
         self.composer = composer
-        alert.addTextField { field in
-            field.text = draft?.prompt
-            field.placeholder = "What would you like to see?"
-            field.accessibilityIdentifier = "shader-request-input"
-            field.returnKeyType = .done
-            // Only the keyboard's Done key sends this event. Editing also ends when the field loses focus.
-            field.addAction(UIAction { [weak self, weak composer, weak field] _ in
-                guard let self, let composer else { return }
-                self.send(field?.text ?? "", from: composer)
-            }, for: .editingDidEndOnExit)
-        }
-        alert.addAction(UIAlertAction(title: "Back", style: .cancel) { [weak self, weak composer] _ in
-            composer?.cancel()
-            self?.composer = nil
-            self?.draft = nil
-        })
+        input.text = draft?.prompt
+        input.placeholder = "Describe a change to \(shader.title) or a new scene"
+        input.inputAccessoryView = earlierSceneLabel(playing: shader)
         if composer.undelivered == nil { startCapture(for: composer) }
-        presenter.present(alert, animated: true)
+        if !input.becomeFirstResponder() {
+            composer.cancel()
+            self.composer = nil
+            showBanner("Couldn’t open the keyboard. Try again.")
+        }
     }
-    private func startCapture(for composer: RequestComposer) {
-        composer.captureFailed = false
+    /// Explains saved text that is about a different scene from the one playing.
+    private func earlierSceneLabel(playing shader: ShaderDefinition) -> UIView? {
+        guard let context = draft?.undelivered?.context, context.shaderID != shader.id else { return nil }
+        let label = UILabel(frame: CGRect(x: 0, y: 0, width: 0, height: 60))
+        label.text = "This request is about \(context.name). Change the text to ask about \(shader.title) instead."
+        label.font = .systemFont(ofSize: 29, weight: .medium)
+        label.textAlignment = .center
+        return label
+    }
+    @discardableResult
+    private func startCapture(for composer: RequestComposer) -> Task<ShaderRequestContext, any Error> {
         let capture = Task { [operations] in
             do { return try await operations.capture() }
             catch {
@@ -252,63 +257,69 @@ final class TVRequestsController {
             }
         }
         composer.capture = capture
-        Task { [weak composer] in
-            do { composer?.sceneName = try await capture.value.name }
-            catch {
-                guard !capture.isCancelled else { return }
-                composer?.captureFailed = true
-                composer?.notice = "Couldn’t capture the scene. \(error.localizedDescription) Your text is kept. Press Done in the text field to try again."
-            }
+        return capture
+    }
+    private func inputEnded(_ reason: UITextField.DidEndEditingReason) {
+        let ended = composer
+        if reason == .cancelled, isTyping { putAway(keeping: nil) }
+        // The Done key's own event can follow the end of editing.
+        Task { [weak self] in
+            guard let self else { return }
+            // Something else closed the keyboard, such as Control Center.
+            if let ended, ended === self.composer, self.isTyping { self.putAway(keeping: self.input.text) }
+            self.onInputClosed?()
         }
     }
-    private func send(_ prompt: String, from composer: RequestComposer) {
-        guard composer === self.composer, composer.sending == nil,
-              !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        composer.notice = nil
-        composer.sending = Task { [weak self] in
-            defer { composer.sending = nil }
-            guard let self, var request = await self.request(for: prompt, from: composer) else { return }
-            if let problem = await self.inputProblem(for: composer) { composer.notice = problem; return }
-            if let original = composer.undelivered, original.prompt != prompt, !self.matchesPlayback(request.context) {
-                self.startCapture(for: composer)
-                guard let refreshed = await self.request(for: prompt, from: composer) else { return }
-                request = refreshed
-                if let problem = await self.inputProblem(for: composer) { composer.notice = problem; return }
-                guard self.matchesPlayback(request.context) else {
-                    composer.notice = "The scene changed. Your text is kept. Press Done to try again."
-                    return
-                }
-            }
-            guard !Task.isCancelled, composer === self.composer else { return }
-            self.composer = nil
-            self.draft = nil
-            composer.alert?.dismiss(animated: true)
-            self.submit(request)
+    /// Ends the current request without sending it.
+    private func putAway(keeping text: String?) {
+        guard let composer else { return }
+        composer.cancel()
+        self.composer = nil
+        draft = text.flatMap { Self.isBlank($0) ? nil : Draft(prompt: $0, undelivered: composer.undelivered) }
+    }
+    private static func isBlank(_ text: String) -> Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    private func send() {
+        guard let composer, composer.sending == nil else { return }
+        let prompt = input.text ?? ""
+        if Self.isBlank(prompt) { putAway(keeping: nil) }
+        else {
+            showBanner("Sending your request…")
+            composer.sending = Task { [weak self] in await self?.send(prompt, from: composer) }
+        }
+        input.resignFirstResponder()
+    }
+    private func send(_ prompt: String, from composer: RequestComposer) async {
+        var request: ShaderRequest?
+        var problem: String?
+        do {
+            request = try await self.request(for: prompt, from: composer)
+            problem = await inputProblem()
+        } catch { problem = "Couldn’t capture the scene. \(error.localizedDescription)" }
+        guard !Task.isCancelled, composer === self.composer else { return }
+        self.composer = nil
+        if let request, problem == nil {
+            draft = nil
+            submit(request)
+        } else {
+            draft = Draft(prompt: prompt, undelivered: request)
+            showBanner((problem ?? availabilityMessage) + "\n" + Self.keptText)
         }
     }
-    private func matchesPlayback(_ context: ShaderRequestContext?) -> Bool {
-        guard let context, let shader = session.activeShader else { return false }
-        return context.shaderID == shader.id && context.sourceHash == shader.sourceHash
-    }
-    /// Returns nil when the frame can't be captured. The capture reports its own failure.
-    private func request(for prompt: String, from composer: RequestComposer) async -> ShaderRequest? {
+    private static let keptText = "Your text is kept. Press Select during playback to try again."
+    private func request(for prompt: String, from composer: RequestComposer) async throws -> ShaderRequest {
         if let undelivered = composer.undelivered, undelivered.prompt == prompt { return undelivered }
-        // Changed text is about the scene playing now, so it can't reuse an undelivered request's capture.
-        if composer.capture == nil || composer.captureFailed { startCapture(for: composer) }
-        guard let context = try? await composer.capture?.value else { return nil }
-        return ShaderRequest(prompt: prompt, context: context)
+        if let context = try? await composer.capture?.value { return ShaderRequest(prompt: prompt, context: context) }
+        // Either the first capture failed, or changed text is now about the scene playing instead of the earlier one.
+        try Task.checkCancellation()
+        return ShaderRequest(prompt: prompt, context: try await startCapture(for: composer).value)
     }
     /// Waits out a brief disconnection, then returns the reason a request still can't be sent.
-    private func inputProblem(for composer: RequestComposer) async -> String? {
+    private func inputProblem() async -> String? {
         let deadline = ContinuousClock.now.advanced(by: reconnectTimeout)
         while !canInput, !Task.isCancelled {
-            if connected, supported {
-                return enabled ? "Another request is still in progress. Your text is kept." : availabilityMessage
-            }
-            guard ContinuousClock.now < deadline else {
-                return "Your Mac isn’t connected. Your text is kept. Press Done in the text field again after it reconnects."
-            }
-            composer.notice = "Reconnecting to your Mac…"
+            if connected, supported { return enabled ? "Another request is still in progress." : availabilityMessage }
+            guard ContinuousClock.now < deadline else { return "Your Mac isn’t connected." }
+            showBanner("Reconnecting to your Mac…")
             do { try await Task.sleep(for: .milliseconds(100)) } catch { return nil }
         }
         return nil
@@ -320,11 +331,6 @@ final class TVRequestsController {
         draft = Draft(prompt: request.prompt, undelivered: resendsRequest ? request : nil)
         return true
     }
-    private func offerDraft() {
-        if canInput, !covered(), session.pendingSelection == nil {
-            compose(notice: "This request didn’t reach your Mac. Press Done in the text field to send it again.")
-        } else { showBanner("Your request didn’t reach your Mac. Your text is saved for the next request.") }
-    }
     private func confirmDeliveries(in jobs: [ShaderRequestStatus]) {
         func arrived(_ request: ShaderRequest?) -> Bool { request.map { sent in jobs.contains { $0.id == sent.id } } ?? false }
         if arrived(unconfirmed) { unconfirmed = nil }
@@ -333,7 +339,7 @@ final class TVRequestsController {
         if let composer, arrived(composer.undelivered) {
             composer.cancel()
             self.composer = nil
-            composer.alert?.dismiss(animated: true)
+            input.resignFirstResponder()
         }
     }
     @discardableResult
@@ -350,6 +356,7 @@ final class TVRequestsController {
                 jobs += reply.jobs.filter { incoming in !jobs.contains { $0.id == incoming.id } }
                 connected = true
                 if unconfirmed?.id == request.id { unconfirmed = nil }
+                if request.purpose == .creative { banner = nil; bannerUntil = .distantPast }
                 if request.purpose == .performance, let context = request.context {
                     showBanner("Requesting performance improvements for \(context.name)…")
                 }
@@ -366,7 +373,7 @@ final class TVRequestsController {
     }
     private func offerClarification(_ job: ShaderRequestStatus) {
         guard !answering.contains(job.id), let question = job.clarification,
-              let presenter, presenter.presentedViewController == nil, foreground, !covered() else { return }
+              let presenter, presenter.presentedViewController == nil, foreground, !isCovered else { return }
         let alert = UIAlertController(title: "One detail needed", message: question.question, preferredStyle: .alert)
         func answer(_ text: String) {
             answering.insert(job.id)
@@ -446,7 +453,7 @@ final class TVRequestsController {
             _ = try await operations.requestControl(operation: "requestActivated", payload: .init(requestID: job.id, sourceHash: output.sourceHash))
             monitor.reset(at: ProcessInfo.processInfo.systemUptime)
         } catch {
-            guard foreground, !covered() else { return }
+            guard foreground, !isCovered else { return }
             if error is ShaderDeliveryDefect {
                 _ = try? await operations.requestControl(operation: "requestActivated", payload: .init(requestID: job.id, diagnostic: error.localizedDescription))
                 requestedDeliveries.remove(job.id)
@@ -457,7 +464,7 @@ final class TVRequestsController {
         }
     }
     private func presented(time: Double, gpu: Double?, deliveredFrames: Int = 1) {
-        guard foreground, connected, enabled, !covered(), !blocksBrowsing, let shader = session.activeShader else {
+        guard foreground, connected, enabled, !isCovered, !blocksBrowsing, let shader = session.activeShader else {
             monitor.reset(at: time); return
         }
         if measuringHash != shader.sourceHash { measuringHash = shader.sourceHash; monitor.reset(at: time) }
@@ -484,7 +491,7 @@ final class TVRequestsController {
                       context: context, performance: evidence, parentRequestID: origin == .manual ? optimizationRequests[context.shaderID] : nil)
     }
     private func offerPerformanceRetry(context: ShaderRequestContext, evidence: PerformanceEvidence) {
-        guard let presenter, presenter.presentedViewController == nil else { return }
+        guard let presenter, presenter.presentedViewController == nil, composer == nil else { return }
         let alert = UIAlertController(title: "This shader is still slow", message: "Request another performance improvement for \(context.name)?", preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "Retry", style: .default) { [weak self] _ in
             guard let self else { return }; self.submit(self.performanceRequest(context: context, evidence: evidence, origin: .manual))
@@ -498,9 +505,10 @@ final class TVRequestsController {
             label.text = "\(job.message) · \(Int(Date().timeIntervalSince(job.createdAt)))s\n\(job.request.prompt)"
         } else if pendingManual != nil, !connected {
             label.text = "Reconnecting to your Mac. Your request continues; cached Gallery browsing is available."
-        } else if let job = jobs.first(where: { !$0.stage.terminal && $0.request.purpose == .performance }) {
-            label.text = "Optimizing \(job.request.context?.name ?? "scene") · \(job.message)"
         } else if bannerUntil > Date() { label.text = banner }
+        else if let job = jobs.first(where: { !$0.stage.terminal && $0.request.purpose == .performance }) {
+            label.text = "Optimizing \(job.request.context?.name ?? "scene") · \(job.message)"
+        }
         else { label.text = nil }
         overlay.isHidden = label.text == nil
     }

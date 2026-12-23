@@ -331,16 +331,17 @@ final class HolodeckTests: XCTestCase {
     }
 
     func testInitialActivationKeepsPickerAndBrowsingPosition() async throws {
-        let (controller, compiler, pipeline) = try await controlledController()
+        let (controller, compiler, pipeline) = try await controlledController(size: Self.scrollingGallery)
         try await waitForRequest("plasma", in: compiler)
         let initial = try XCTUnwrap(controller.shaderSelectionTask)
         controller.openPickerFromRemote()
         let collection: UICollectionView = try findView("shader-cards", in: controller)
         let index = IndexPath(item: 5, section: 0)
-        collection.scrollToItem(at: index, at: .centeredHorizontally, animated: false)
+        collection.scrollToItem(at: index, at: .centeredVertically, animated: false)
         collection.layoutIfNeeded()
         XCTAssertNotNil(collection.cellForItem(at: index))
         let offset = collection.contentOffset
+        XCTAssertGreaterThan(offset.y, 0, "The grid must scroll for this check")
 
         await compiler.complete("plasma", pipeline: pipeline)
         try await waitForSelection(initial)
@@ -376,14 +377,15 @@ final class HolodeckTests: XCTestCase {
     }
 
     func testInitialFailureKeepsPickerAndBrowsingPosition() async throws {
-        let (controller, compiler, _) = try await controlledController()
+        let (controller, compiler, _) = try await controlledController(size: Self.scrollingGallery)
         try await waitForRequest("plasma", in: compiler)
         let initial = try XCTUnwrap(controller.shaderSelectionTask)
         controller.openPickerFromRemote()
         let collection: UICollectionView = try findView("shader-cards", in: controller)
-        collection.scrollToItem(at: IndexPath(item: 5, section: 0), at: .centeredHorizontally, animated: false)
+        collection.scrollToItem(at: IndexPath(item: 5, section: 0), at: .centeredVertically, animated: false)
         collection.layoutIfNeeded()
         let offset = collection.contentOffset
+        XCTAssertGreaterThan(offset.y, 0, "The grid must scroll for this check")
         await compiler.fail("plasma")
         try await waitForSelection(initial)
         let picker: UIView = try findView("shader-picker", in: controller)
@@ -514,7 +516,7 @@ final class HolodeckTests: XCTestCase {
         try await waitForNoDialog(in: controller)
         XCTAssertEqual(controller.backAction, .system)
 
-        let dialog = UIAlertController(title: "Shader Request", message: nil, preferredStyle: .alert)
+        let dialog = UIAlertController(title: "One detail needed", message: nil, preferredStyle: .alert)
         dialog.addAction(UIAlertAction(title: "Back", style: .cancel))
         controller.present(dialog, animated: true)
         try await waitForDialog(in: controller)
@@ -866,7 +868,7 @@ final class HolodeckTests: XCTestCase {
 
     func testBackRestartsRememberedStartupAndPreservesBrowsing() async throws {
         let preferences = PreferenceSpy(id: "waves")
-        let (controller, compiler, pipeline) = try await controlledController(preferences: preferences.client)
+        let (controller, compiler, pipeline) = try await controlledController(size: Self.scrollingGallery, preferences: preferences.client)
         try await waitForRequest("waves", occurrence: 1, in: compiler)
         let initial = try XCTUnwrap(controller.shaderSelectionTask)
         controller.openPickerFromRemote()
@@ -883,9 +885,10 @@ final class HolodeckTests: XCTestCase {
         controller.openPickerFromRemote()
         let spinner: UIActivityIndicatorView = try findView("shader-loading", in: controller)
         XCTAssertTrue(spinner.isAnimating, "Resumed startup keeps its spinner when reopened")
-        collection.scrollToItem(at: IndexPath(item: 5, section: 0), at: .centeredHorizontally, animated: false)
+        collection.scrollToItem(at: IndexPath(item: 5, section: 0), at: .centeredVertically, animated: false)
         collection.layoutIfNeeded()
         let offset = collection.contentOffset
+        XCTAssertGreaterThan(offset.y, 0, "The grid must scroll for this check")
         await compiler.complete("waves", occurrence: 2, pipeline: pipeline)
         try await waitForSelection(resumed)
         XCTAssertEqual(collection.contentOffset, offset)
@@ -1014,18 +1017,30 @@ final class HolodeckTests: XCTestCase {
         return try XCTUnwrap(search(controller.view), "Missing \(identifier)")
     }
 
+    /// Fits two columns, so the eight test scenes need scrolling.
+    private static let scrollingGallery = CGSize(width: 1280, height: 720)
+
     private func checkPickerLayout(_ controller: GameViewController, size: CGSize) throws -> CGRect {
         controller.view.layoutIfNeeded()
         XCTAssertEqual(controller.view.bounds.size, size)
         XCTAssertEqual(controller.view.safeAreaInsets, UIEdgeInsets(top: 60, left: 90, bottom: 60, right: 90))
         let collection: UICollectionView = try findView("shader-cards", in: controller)
         let layout = try XCTUnwrap(collection.collectionViewLayout as? UICollectionViewFlowLayout)
-        XCTAssertEqual(layout.itemSize, CGSize(width: 320, height: 232))
+        XCTAssertEqual(layout.itemSize, CGSize(width: 400, height: 260))
+        let picker: UIView = try findView("shader-picker", in: controller)
+        XCTAssertEqual(picker.frame, controller.view.bounds, "The Gallery fills the screen")
+        if size.width == 1920 {
+            let slots = try (0..<5).map { try XCTUnwrap(collection.layoutAttributesForItem(at: IndexPath(item: $0, section: 0))).frame }
+            XCTAssertEqual(Set(slots.prefix(4).map(\.minY)), [0], "Four cards share the first row")
+            XCTAssertEqual(slots[4].minX, slots[0].minX)
+            XCTAssertGreaterThan(slots[4].minY, slots[0].maxY)
+        }
         XCTAssertGreaterThan(collection.bounds.height - collection.adjustedContentInset.top
                              - collection.adjustedContentInset.bottom, layout.itemSize.height)
         let first = try XCTUnwrap(collection.cellForItem(at: IndexPath(item: 0, section: 0)))
         let frame = first.convert(first.bounds, to: controller.view)
         let visible = collection.convert(collection.bounds, to: controller.view)
+        XCTAssertEqual(visible.maxY, size.height, accuracy: 0.5, "Cards scroll to the bottom of the screen")
         let safe = controller.view.safeAreaLayoutGuide.layoutFrame
         let expanded = CGRect(x: frame.midX - first.bounds.width * 1.045 / 2,
                               y: frame.midY - first.bounds.height * 1.045 / 2,
@@ -1411,7 +1426,7 @@ private nonisolated final class TVRecoveryChannel: LocalRequestConnection, @unch
     func setActive(_ active: Bool) {}
 }
 
-/// A scripted Mac for the request dialog.
+/// A scripted Mac for shader requests.
 @MainActor private final class RequestMac {
     var connected = true
     var losesSubmissions = false
@@ -1490,141 +1505,175 @@ extension HolodeckTests {
         }
     }
 
-    private func requestDialog(in presenter: UIViewController) async throws -> (UIAlertController, UITextField) {
-        try await waitForDialog(in: presenter)
-        let alert = try XCTUnwrap(presenter.presentedViewController as? UIAlertController)
-        XCTAssertEqual(alert.title, "Shader Request")
-        return (alert, try XCTUnwrap(alert.textFields?.first))
+    /// Opens the keyboard and returns its hidden text field.
+    private func openKeyboard(_ controller: TVRequestsController, in presenter: UIViewController) async throws -> UITextField {
+        // An earlier keyboard may still be closing.
+        try await waitForNoDialog(in: presenter)
+        controller.compose()
+        XCTAssertTrue(controller.isTyping, "The keyboard opens without a dialog")
+        XCTAssertFalse(presenter.presentedViewController is UIAlertController)
+        return try XCTUnwrap(presenter.view.subviewsRecursive.compactMap { $0 as? UITextField }
+            .first { $0.accessibilityIdentifier == "shader-request-input" })
+    }
+
+    private func pressDone(_ field: UITextField, typing text: String? = nil) {
+        if let text { field.text = text }
+        field.sendActions(for: .editingDidEndOnExit)
+    }
+
+    private func requestMessage(in presenter: UIViewController) -> String {
+        guard let overlay = presenter.view.subviewsRecursive.first(where: { $0.accessibilityIdentifier == "request-progress" }),
+              !overlay.isHidden else { return "" }
+        return overlay.subviewsRecursive.compactMap { ($0 as? UILabel)?.text }.joined()
     }
 
     func testOnlyDoneSubmitsTheTypedPrompt() async throws {
         let mac = try RequestMac()
         let (presenter, controller, _) = try await requestController(mac)
-        controller.compose()
-        let (_, field) = try await requestDialog(in: presenter)
+        var field = try await openKeyboard(controller, in: presenter)
         field.text = "Make it"
-        NotificationCenter.default.post(name: UITextField.textDidEndEditingNotification, object: field, userInfo: [
-            UITextField.didEndEditingReasonUserInfoKey: UITextField.DidEndEditingReason.committed.rawValue])
-        field.sendActions(for: .editingDidEnd)
+        field.resignFirstResponder() // Control Center can end editing like this.
+        try await waitUntil("the keyboard closes") { !controller.isTyping }
         try await Task.sleep(for: .milliseconds(300))
         XCTAssertTrue(mac.submissions.isEmpty)
-        XCTAssertNotNil(presenter.presentedViewController)
 
-        field.text = "  "
-        field.sendActions(for: .editingDidEndOnExit)
+        field = try await openKeyboard(controller, in: presenter)
+        XCTAssertEqual(field.text, "Make it", "An interruption keeps the text")
+        pressDone(field, typing: "  ")
+        XCTAssertFalse(controller.isTyping)
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertTrue(mac.submissions.isEmpty)
 
-        field.text = "Make it warmer"
-        field.sendActions(for: .editingDidEndOnExit)
+        field = try await openKeyboard(controller, in: presenter)
+        XCTAssertEqual(field.text, "")
+        pressDone(field, typing: "Make it warmer")
         try await waitUntil("the request is sent") { mac.submissions.count == 1 }
         XCTAssertEqual(mac.submissions.first?.prompt, "Make it warmer")
-        try await waitForNoDialog(in: presenter)
     }
 
-    func testDoneWhileDisconnectedKeepsTheDialogAndText() async throws {
+    func testBackDiscardsTheTypedText() async throws {
         let mac = try RequestMac()
         let (presenter, controller, _) = try await requestController(mac)
-        controller.compose()
-        let (alert, field) = try await requestDialog(in: presenter)
+        var closed = 0
+        controller.onInputClosed = { closed += 1 }
+        var field = try await openKeyboard(controller, in: presenter)
         field.text = "Make it warmer"
+        field.delegate?.textFieldDidEndEditing?(field, reason: .cancelled)
+        XCTAssertFalse(controller.isTyping)
+        try await waitUntil("the presenter takes over") { closed == 1 }
+        field.resignFirstResponder()
+
+        field = try await openKeyboard(controller, in: presenter)
+        XCTAssertEqual(field.text, "")
+        XCTAssertTrue(mac.submissions.isEmpty)
+    }
+
+    func testDoneWhileDisconnectedKeepsTheTextAndFrame() async throws {
+        let mac = try RequestMac()
+        let (presenter, controller, _) = try await requestController(mac)
+        var field = try await openKeyboard(controller, in: presenter)
         mac.connected = false
         try await waitUntil("the outage is noticed") { !controller.canInput }
-        field.sendActions(for: .editingDidEndOnExit)
-        try await waitUntil("the outage is explained") { alert.message?.contains("isn’t connected") == true }
-        XCTAssertTrue(presenter.presentedViewController === alert)
-        XCTAssertEqual(field.text, "Make it warmer")
+        pressDone(field, typing: "Make it warmer")
+        try await waitUntil("the outage is explained") { requestMessage(in: presenter).contains("isn’t connected") }
+        XCTAssertTrue(requestMessage(in: presenter).contains("Your text is kept"))
+        XCTAssertTrue(mac.submissions.isEmpty)
 
         mac.connected = true
         try await waitUntil("the Mac reconnects") { controller.canInput }
-        field.sendActions(for: .editingDidEndOnExit)
+        field = try await openKeyboard(controller, in: presenter)
+        XCTAssertEqual(field.text, "Make it warmer")
+        pressDone(field)
         try await waitUntil("the request is sent") { mac.submissions.count == 1 }
         XCTAssertEqual(mac.submissions.first?.prompt, "Make it warmer")
+        XCTAssertEqual(mac.captures, 1, "Unchanged text keeps the original frame")
     }
 
     func testDoneDuringABriefDisconnectionSendsAfterReconnecting() async throws {
         let mac = try RequestMac()
         let (presenter, controller, _) = try await requestController(mac, reconnectTimeout: .seconds(8))
-        controller.compose()
-        let (_, field) = try await requestDialog(in: presenter)
-        field.text = "Make it warmer"
+        let field = try await openKeyboard(controller, in: presenter)
         mac.connected = false
         try await waitUntil("the outage is noticed") { !controller.canInput }
-        field.sendActions(for: .editingDidEndOnExit)
-        try await Task.sleep(for: .milliseconds(200))
+        pressDone(field, typing: "Make it warmer")
+        try await waitUntil("the wait is explained") { requestMessage(in: presenter).contains("Reconnecting to your Mac") }
         XCTAssertTrue(mac.submissions.isEmpty)
         mac.connected = true
         try await waitUntil("the request is sent") { mac.submissions.count == 1 }
-        try await waitForNoDialog(in: presenter)
     }
 
-    func testCaptureFailureIsShownBeforeDoneAndDoneRetriesIt() async throws {
+    func testDoneRetriesAFailedCapture() async throws {
         let mac = try RequestMac()
         mac.captureFailures = 2
         let (presenter, controller, _) = try await requestController(mac)
-        controller.compose()
-        let (alert, field) = try await requestDialog(in: presenter)
-        field.text = "Make it warmer"
-        try await waitUntil("the failure is explained") { alert.message?.contains("Couldn’t capture the scene. Frame capture failed.") == true }
-        XCTAssertEqual(mac.captures, 2, "One automatic retry")
-        XCTAssertEqual(field.text, "Make it warmer")
-        field.sendActions(for: .editingDidEndOnExit)
+        let field = try await openKeyboard(controller, in: presenter)
+        try await waitUntil("the capture fails twice") { mac.captures == 2 }
+        pressDone(field, typing: "Make it warmer")
         try await waitUntil("the request is sent") { mac.submissions.count == 1 }
         XCTAssertEqual(mac.captures, 3)
         XCTAssertEqual(mac.submissions.first?.prompt, "Make it warmer")
     }
 
-    func testRequestThatNeverReachedTheMacIsOfferedAgain() async throws {
+    func testCaptureFailureIsExplainedAndKeepsTheText() async throws {
+        let mac = try RequestMac()
+        mac.captureFailures = 4
+        let (presenter, controller, _) = try await requestController(mac)
+        var field = try await openKeyboard(controller, in: presenter)
+        pressDone(field, typing: "Make it warmer")
+        try await waitUntil("the failure is explained") {
+            requestMessage(in: presenter).contains("Couldn’t capture the scene. Frame capture failed.")
+        }
+        XCTAssertTrue(mac.submissions.isEmpty)
+        field = try await openKeyboard(controller, in: presenter)
+        XCTAssertEqual(field.text, "Make it warmer")
+        pressDone(field)
+        try await waitUntil("the request is sent") { mac.submissions.count == 1 }
+    }
+
+    func testRequestThatNeverReachedTheMacIsKeptForAnotherTry() async throws {
         let mac = try RequestMac()
         mac.losesSubmissions = true
         let (presenter, controller, _) = try await requestController(mac)
-        controller.compose()
-        let (first, field) = try await requestDialog(in: presenter)
-        field.text = "Make it warmer"
-        field.sendActions(for: .editingDidEndOnExit)
+        var field = try await openKeyboard(controller, in: presenter)
+        pressDone(field, typing: "Make it warmer")
         try await waitUntil("the first attempt is lost") { mac.submissions.count == 1 }
         mac.losesSubmissions = false
-        try await waitUntil("the request is offered again") {
-            presenter.presentedViewController != nil && presenter.presentedViewController !== first
-        }
-        let (alert, retry) = try await requestDialog(in: presenter)
-        XCTAssertTrue(alert.message?.contains("didn’t reach your Mac") == true)
-        XCTAssertEqual(retry.text, "Make it warmer")
-        retry.sendActions(for: .editingDidEndOnExit)
+        try await waitUntil("the loss is explained") { requestMessage(in: presenter).contains("didn’t reach your Mac") }
+        XCTAssertFalse(controller.isTyping, "The keyboard waits for Select")
+
+        field = try await openKeyboard(controller, in: presenter)
+        XCTAssertEqual(field.text, "Make it warmer")
+        XCTAssertNil(field.inputAccessoryView)
+        pressDone(field)
         try await waitUntil("the request is sent again") { mac.submissions.count == 2 }
         XCTAssertEqual(mac.submissions[0], mac.submissions[1], "The Mac recognizes an identical request")
         XCTAssertEqual(mac.captures, 1)
     }
 
-    /// Loses a request about the initial scene, then waits for it to be offered while the second scene plays.
-    private func offeredDraftWithAnotherScenePlaying(_ mac: RequestMac) async throws
-        -> (UIAlertController, UITextField, TVRequestsController, ViewerSession) {
+    /// Loses a request about the initial scene, then reopens it while the second scene plays.
+    private func reopenedDraftWithAnotherScenePlaying(_ mac: RequestMac) async throws
+        -> (UITextField, UIViewController, TVRequestsController, ViewerSession) {
         mac.losesSubmissions = true
         let (presenter, controller, session) = try await requestController(mac)
-        controller.compose()
-        let (first, field) = try await requestDialog(in: presenter)
+        var field = try await openKeyboard(controller, in: presenter)
         try await waitUntil("the initial scene is captured") { mac.captures == 1 }
-        // Switching here keeps the next status poll from offering the draft before the scene changes.
         await session.select(TestCatalog.shaders[1]).value
         try mac.play(TestCatalog.shaders[1])
-        field.text = "Make it warmer"
-        field.sendActions(for: .editingDidEndOnExit)
+        pressDone(field, typing: "Make it warmer")
         try await waitUntil("the first attempt is lost") { mac.submissions.count == 1 }
         XCTAssertEqual(mac.submissions[0].context?.shaderID, TestCatalog.initialShader.id)
         mac.losesSubmissions = false
-        try await waitUntil("the request is offered again") {
-            presenter.presentedViewController != nil && presenter.presentedViewController !== first
-        }
-        let (alert, retry) = try await requestDialog(in: presenter)
-        XCTAssertTrue(alert.message?.contains("This request is about \(TestCatalog.initialShader.title)") == true)
-        return (alert, retry, controller, session)
+        try await waitUntil("the loss is explained") { requestMessage(in: presenter).contains("didn’t reach your Mac") }
+        field = try await openKeyboard(controller, in: presenter)
+        let explanation = try XCTUnwrap(field.inputAccessoryView as? UILabel)
+        XCTAssertTrue(explanation.text?.contains("This request is about \(TestCatalog.initialShader.title)") == true)
+        return (field, presenter, controller, session)
     }
 
     func testChangedDraftIsAboutTheScenePlayingNow() async throws {
         let mac = try RequestMac()
-        let (_, field, _, _) = try await offeredDraftWithAnotherScenePlaying(mac)
-        field.text = "Make this one slower"
-        field.sendActions(for: .editingDidEndOnExit)
+        let (field, _, _, _) = try await reopenedDraftWithAnotherScenePlaying(mac)
+        pressDone(field, typing: "Make this one slower")
         try await waitUntil("the changed request is sent") { mac.submissions.count == 2 }
         XCTAssertEqual(mac.submissions[1].prompt, "Make this one slower")
         XCTAssertEqual(mac.submissions[1].context?.shaderID, TestCatalog.shaders[1].id)
@@ -1642,12 +1691,11 @@ extension HolodeckTests {
 
     private func checkEditedDraftRetry(sourceOnly: Bool) async throws {
         let mac = try RequestMac()
-        let (alert, field, controller, session) = try await offeredDraftWithAnotherScenePlaying(mac)
+        let (reopened, presenter, controller, session) = try await reopenedDraftWithAnotherScenePlaying(mac)
         mac.connected = false
         try await waitUntil("the outage is noticed") { !controller.canInput }
-        field.text = "Make this one slower"
-        field.sendActions(for: .editingDidEndOnExit)
-        try await waitUntil("the edited draft cannot send") { alert.message?.contains("isn’t connected") == true }
+        pressDone(reopened, typing: "Make this one slower")
+        try await waitUntil("the edited draft cannot send") { requestMessage(in: presenter).contains("isn’t connected") }
         XCTAssertEqual(mac.captures, 2)
         let current = TestCatalog.shaders[1]
         let next = sourceOnly ? ShaderDefinition(id: current.id, title: current.title, category: current.category,
@@ -1656,7 +1704,9 @@ extension HolodeckTests {
         try mac.play(next)
         mac.connected = true
         try await waitUntil("the Mac reconnects") { controller.canInput }
-        field.sendActions(for: .editingDidEndOnExit)
+        let field = try await openKeyboard(controller, in: presenter)
+        XCTAssertEqual(field.text, "Make this one slower")
+        pressDone(field, typing: "Make this one much slower")
         try await waitUntil("the edited draft is sent") { mac.submissions.count == 2 }
         XCTAssertEqual(mac.captures, 3)
         XCTAssertEqual(mac.submissions[1].context, mac.context)
@@ -1664,21 +1714,20 @@ extension HolodeckTests {
 
     func testUnchangedDraftKeepsItsOriginalScene() async throws {
         let mac = try RequestMac()
-        let (_, field, _, _) = try await offeredDraftWithAnotherScenePlaying(mac)
-        field.sendActions(for: .editingDidEndOnExit)
+        let (field, _, _, _) = try await reopenedDraftWithAnotherScenePlaying(mac)
+        pressDone(field)
         try await waitUntil("the request is sent again") { mac.submissions.count == 2 }
         XCTAssertEqual(mac.submissions[0], mac.submissions[1])
         XCTAssertEqual(mac.captures, 1)
     }
 
-    func testRequestDialogWaitsForALoadingScene() async throws {
+    func testKeyboardWaitsForALoadingScene() async throws {
         let mac = try RequestMac()
         let (presenter, controller, session) = try await requestController(mac)
         let selection = session.select(TestCatalog.shaders[1])
         controller.compose()
-        XCTAssertNil(presenter.presentedViewController)
+        XCTAssertFalse(controller.isTyping)
         await selection.value
-        controller.compose()
-        _ = try await requestDialog(in: presenter)
+        _ = try await openKeyboard(controller, in: presenter)
     }
 }
