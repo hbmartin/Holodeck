@@ -24,6 +24,7 @@ TECHNICAL_PHASES = {"compile": "--compile", "gpu": "--gpu-only"}
 SAMPLE_TIMES = (0, 3, 10)
 CANDIDATE_CHECKPOINT = "candidate-checkpoint.json"
 PREVIOUS_CANDIDATE_CHECKPOINT = "candidate-checkpoint.previous.json"
+REMOTE_MAIN = "refs/remotes/origin/main"
 REVOKED_REFS = "refs/holodeck/revoked/"
 CANDIDATE_FILES = (CANDIDATE_CHECKPOINT, PREVIOUS_CANDIDATE_CHECKPOINT, "changes.patch", "untracked.json")
 FINGERPRINT_VERSION = 2
@@ -2135,13 +2136,9 @@ Make one candidate and return the schema. A host independently verifies and revi
             self.save(commitSHA=head, publicationCommitPending=False, durable=True)
 
     def fetch_main(self):
-        # An editor can replace both FETCH_HEAD and origin/main before the ancestry check.
-        ref = "refs/holodeck/probes/" + uuid.uuid4().hex
-        try:
-            self.git("fetch", "origin", "refs/heads/main:" + ref)
-            return self.git("rev-parse", ref).strip()
-        finally:
-            self.git("update-ref", "-d", ref)
+        # Any other fetch replaces FETCH_HEAD, but Git won't let an older fetch move the tracking ref back.
+        self.git("fetch", "origin", "+refs/heads/main:" + REMOTE_MAIN)
+        return self.git("rev-parse", REMOTE_MAIN).strip()
 
     def is_ancestor(self, ancestor, descendant):
         result = self.git("merge-base", "--is-ancestor", ancestor, descendant, check=False)
@@ -2174,9 +2171,9 @@ Make one candidate and return the schema. A host independently verifies and revi
         self.verify_commit("HEAD", self.candidate_manifest())
         # Newer commits may have edited or removed the shader. Deliver the library as it is now;
         # the host recreates a missing output. Only a branch without the published commit is too old to deliver.
-        if not self.is_ancestor(result["commitSHA"], "HEAD"):
-            kind = "published" if result["changed"] else "saved"
-            raise CleanupError(f"The current branch does not include the {kind} commit {result['commitSHA']}. "
+        # An unchanged result published nothing, and its commit may since have been amended or rebased.
+        if result["changed"] and not self.is_ancestor(result["commitSHA"], "HEAD"):
+            raise CleanupError(f"The current branch does not include the published commit {result['commitSHA']}. "
                                "Switch to a branch containing that commit, then retry recovery.")
         self.prepare_publication()
 

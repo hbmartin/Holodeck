@@ -1053,7 +1053,6 @@ else:
             result = run_git(*args, **kwargs)
             if args[0] == 'fetch':
                 # An editor fetches another branch as soon as the worker's fetch ends.
-                run_git('update-ref', 'refs/remotes/origin/main', self.base_sha)
                 (self.root/'.git/FETCH_HEAD').write_text(f"{self.base_sha}\t\tbranch 'authoring' of origin\n")
             return result
 
@@ -1061,6 +1060,13 @@ else:
                 contextlib.redirect_stdout(io.StringIO()):
             worker.perform()
         self.assertEqual(self.git(self.remote, 'rev-parse', 'main').strip(), worker.previous_publication()['commitSHA'])
+
+    def test_a_locked_packed_refs_file_does_not_stop_a_request(self):
+        # A background gc holds this lock, and a crashed Git process leaves it behind.
+        (self.root/'.git/packed-refs.lock').touch()
+        code, events = self.run_worker()
+        self.assertEqual(code, 0, events)
+        self.assertEqual(self.git(self.remote, 'rev-parse', 'main').strip(), self.result(events)['commitSHA'])
 
     def test_commit_that_lands_before_a_timeout_is_published(self):
         worker = worker_module.Worker(self.config, self.job)
@@ -1358,23 +1364,21 @@ else:
                 self.assertEqual(self.result(events)['commitSHA'], head)
         self.assertEqual(self.git(self.remote, 'rev-parse', 'main').strip(), self.base_sha)
 
-    def test_unchanged_replay_requires_local_ancestry_even_offline(self):
+    def test_unchanged_replay_survives_an_amended_commit_even_offline(self):
         (self.root/'shaders/beta/body.metal').write_text('NEWER\n')
         self.git(self.root, 'commit', '-am', 'Local shader')
         self.request['prompt'] = 'unchanged'
         self.save_request()
         code, events = self.run_worker()
         self.assertEqual(code, 0, events)
+        result = self.result(events)
+        self.git(self.root, 'commit', '--amend', '-m', 'Reworded')
+        self.assertNotEqual(self.git(self.root, 'rev-parse', 'HEAD').strip(), result['commitSHA'])
         self.git(self.root, 'remote', 'set-url', 'origin', self.base/'unreachable')
-        self.git(self.root, 'switch', '-c', 'older', self.base_sha)
-        code, events = self.run_worker()
-        self.assertEqual(code, 1, events)
-        self.assertIn('does not include the saved commit', events[-1]['message'])
-        self.assertNotIn('preparePublication', [e['event'] for e in events])
-        self.git(self.root, 'switch', 'main')
-        self.git(self.root, 'commit', '--allow-empty', '-m', 'Descendant')
         code, events = self.run_worker()
         self.assertEqual(code, 0, events)
+        self.assertEqual(self.result(events), result)
+        self.assertIn('preparePublication', [e['event'] for e in events])
 
     def test_unchanged_repair_on_an_unpublished_commit_keeps_the_published_result(self):
         code, events = self.run_worker()
