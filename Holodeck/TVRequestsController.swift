@@ -152,6 +152,7 @@ final class TVRequestsController {
         monitor.reset(at: ProcessInfo.processInfo.systemUptime)
         pollTask?.cancel(); pollTask = nil
         if value {
+            if bannerUntil == .distantFuture { bannerUntil = Date().addingTimeInterval(Self.bannerDuration) }
             deliveryNonce = UUID().uuidString; requestedDeliveries.removeAll()
             pollTask = Task { [weak self] in
                 while !Task.isCancelled {
@@ -582,7 +583,13 @@ final class TVRequestsController {
         alert.addAction(UIAlertAction(title: "Dismiss", style: .cancel) { [weak self] _ in self?.dismissedShaders.insert(context.shaderID) })
         presenter.present(alert, animated: true)
     }
-    private func showBanner(_ message: String) { banner = message; bannerUntil = Date().addingTimeInterval(12); displayProgress() }
+    private static let bannerDuration: TimeInterval = 12
+    private func showBanner(_ message: String) {
+        banner = message
+        // A message that arrives in the background starts its time when the app returns.
+        bannerUntil = foreground ? Date().addingTimeInterval(Self.bannerDuration) : .distantFuture
+        displayProgress()
+    }
     private func displayProgress() {
         if let job = jobs.first(where: { $0.blocksBrowsing }), connected {
             label.text = "\(job.message) · \(Int(Date().timeIntervalSince(job.createdAt)))s\n\(job.request.prompt)"
