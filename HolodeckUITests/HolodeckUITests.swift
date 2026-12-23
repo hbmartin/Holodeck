@@ -651,7 +651,8 @@ final class HolodeckUITests: XCTestCase {
         let picker = app.otherElements["shader-picker"]
         let predicate = NSPredicate(format: "exists == YES AND value == %@", "Now showing")
         for _ in 0..<3 {
-            if !picker.exists { openPicker(in: app) }
+            // The wait below covers a Gallery that closes before anything sees it open.
+            if !picker.exists { remote.press(.menu) }
             let playing = XCTNSPredicateExpectation(predicate: predicate, object: card(id, in: app))
             if XCTWaiter.wait(for: [playing], timeout: 5) == .completed { return }
         }
