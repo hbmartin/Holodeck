@@ -322,6 +322,20 @@ final class HolodeckUITests: XCTestCase {
         XCTAssertTrue(app.alerts["Shader Request"].waitForExistence(timeout: 5), app.debugDescription)
     }
 
+    func testLeftAndRightSwitchScenesDuringPlayback() {
+        let app = launchShowcase()
+        remote.press(.right)
+        openPickerWhenPlaying("aurora", in: app)
+        returnToPlayback("aurora", in: app)
+        remote.press(.left)
+        openPickerWhenPlaying("plasma", in: app)
+        // Arrow presses in the Gallery still move focus without changing playback.
+        waitForFocus(card("plasma", in: app))
+        remote.press(.right)
+        waitForFocus(card("aurora", in: app))
+        XCTAssertEqual(card("plasma", in: app).value as? String, "Now showing")
+    }
+
     func testBackFromGalleryLeavesTheAppAndKeepsThePlayingScene() {
         let app = launchShowcase()
         openPicker(in: app)
@@ -630,6 +644,19 @@ final class HolodeckUITests: XCTestCase {
     private func openPicker(in app: XCUIApplication, whilePlaying: Bool = true) {
         remote.press(whilePlaying ? .menu : .select)
         XCTAssertTrue(app.otherElements["shader-picker"].waitForExistence(timeout: 5))
+    }
+
+    /// A Gallery opened while a scene loads closes when that scene starts, so it may need opening again.
+    private func openPickerWhenPlaying(_ id: String, in app: XCUIApplication) {
+        let picker = app.otherElements["shader-picker"]
+        let predicate = NSPredicate(format: "exists == YES AND value == %@", "Now showing")
+        for _ in 0..<3 {
+            // The wait below covers a Gallery that closes before anything sees it open.
+            if !picker.exists { remote.press(.menu) }
+            let playing = XCTNSPredicateExpectation(predicate: predicate, object: card(id, in: app))
+            if XCTWaiter.wait(for: [playing], timeout: 5) == .completed { return }
+        }
+        XCTFail("\(id) never started playing: \(app.debugDescription)")
     }
 
     /// Select on the playing scene closes the Gallery. Back would leave the app.
