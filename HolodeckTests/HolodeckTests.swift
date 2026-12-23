@@ -486,6 +486,60 @@ final class HolodeckTests: XCTestCase {
         XCTAssertTrue(status.text?.hasPrefix("Now showing Plasma") == true)
     }
 
+    func testBackTreatsTheGalleryAsTheTopLevel() async throws {
+        let (controller, compiler, pipeline) = try await controlledController()
+        try await waitForRequest("plasma", in: compiler)
+        let initial = try XCTUnwrap(controller.shaderSelectionTask)
+        XCTAssertEqual(controller.backAction, .system, "Nothing is playing yet")
+        controller.openPickerFromRemote()
+        XCTAssertEqual(controller.backAction, .closeGallery, "Back reveals startup loading")
+        await compiler.complete("plasma", pipeline: pipeline)
+        try await waitForSelection(initial)
+        XCTAssertEqual(controller.backAction, .system, "Back leaves from the Gallery")
+
+        let cards: UICollectionView = try findView("shader-cards", in: controller)
+        controller.collectionView(cards, didSelectItemAt: IndexPath(item: 1, section: 0))
+        XCTAssertEqual(controller.backAction, .closeGallery, "Back cancels a loading scene")
+        controller.closePickerFromRemote()
+        XCTAssertEqual(controller.backAction, .openGallery)
+        controller.openPickerFromRemote()
+
+        let button: UIButton = try findView("collection-filter", in: controller)
+        button.sendActions(for: .primaryActionTriggered)
+        XCTAssertEqual(controller.backAction, .ignore, "The chooser is still opening")
+        try await waitForDialog(in: controller)
+        XCTAssertEqual(controller.backAction, .closeChooser)
+        controller.closePickerFromRemote()
+        XCTAssertEqual(controller.backAction, .ignore, "A second press must not leave the app")
+        try await waitForNoDialog(in: controller)
+        XCTAssertEqual(controller.backAction, .system)
+
+        let dialog = UIAlertController(title: "Shader Request", message: nil, preferredStyle: .alert)
+        dialog.addAction(UIAlertAction(title: "Back", style: .cancel))
+        controller.present(dialog, animated: true)
+        try await waitForDialog(in: controller)
+        XCTAssertEqual(controller.backAction, .system, "The dialog handles its own Back press")
+        dialog.dismiss(animated: true)
+        XCTAssertEqual(controller.backAction, .ignore)
+        try await waitForNoDialog(in: controller)
+    }
+
+    func testSelectingThePlayingSceneClosesTheGalleryWithoutRestartingIt() async throws {
+        let (controller, compiler, pipeline) = try await controlledController()
+        try await waitForRequest("plasma", in: compiler)
+        let initial = try XCTUnwrap(controller.shaderSelectionTask)
+        await compiler.complete("plasma", pipeline: pipeline)
+        try await waitForSelection(initial)
+        controller.openPickerFromRemote()
+        let cards: UICollectionView = try findView("shader-cards", in: controller)
+        controller.collectionView(cards, didSelectItemAt: IndexPath(item: 0, section: 0))
+        let picker: UIView = try findView("shader-picker", in: controller)
+        XCTAssertTrue(picker.isHidden)
+        XCTAssertEqual(controller.shaderSelectionTask, initial, "The playing scene must not reload")
+        let requests = await compiler.requestCount("plasma")
+        XCTAssertEqual(requests, 1)
+    }
+
     func testPlayPauseIsLeftToTheSystemUnlessTheSceneReadsInput() async throws {
         for acceptsInteraction in [false, true] {
             let (controller, compiler, pipeline) = try await controlledController()
@@ -746,8 +800,7 @@ final class HolodeckTests: XCTestCase {
         XCTAssertTrue(preferences.writes.isEmpty)
         let plasmaRequests = await compiler.requestCount("plasma")
         XCTAssertEqual(plasmaRequests, 0)
-        let menu = try XCTUnwrap(controller.view.gestureRecognizers?.first { $0.allowedPressTypes.contains(NSNumber(value: UIPress.PressType.menu.rawValue)) })
-        XCTAssertFalse(menu.isEnabled, "Idle recovery must pass Back to the system")
+        XCTAssertEqual(controller.backAction, .system, "Idle recovery must pass Back to the system")
         controller.closePickerFromRemote()
         XCTAssertFalse(picker.isHidden, "Recovery remains visible if invoked directly")
         XCTAssertTrue(status.text?.contains("Couldn’t load Aurora") == true)
@@ -756,9 +809,9 @@ final class HolodeckTests: XCTestCase {
         controller.collectionView(collection, didSelectItemAt: IndexPath(item: 2, section: 0))
         try await waitForRequest("waves", in: compiler)
         let canceled = try XCTUnwrap(controller.shaderSelectionTask)
-        XCTAssertTrue(menu.isEnabled, "Pending recovery selection handles the first Back")
+        XCTAssertEqual(controller.backAction, .closeGallery, "Pending recovery selection handles the first Back")
         controller.closePickerFromRemote()
-        XCTAssertFalse(menu.isEnabled)
+        XCTAssertEqual(controller.backAction, .system)
         XCTAssertFalse(picker.isHidden)
         await compiler.complete("waves", pipeline: pipeline)
         try await waitForSelection(canceled)

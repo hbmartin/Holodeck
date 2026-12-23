@@ -83,7 +83,10 @@ final class HolodeckUITests: XCTestCase {
         XCTAssertTrue(progress.waitForExistence(timeout: 5))
         remote.press(.select)
         XCTAssertFalse(app.alerts["Shader Request"].exists)
-        remote.press(.menu)
+        remote.press(.menu) // The Gallery is locked, so Back leaves while the Mac keeps working.
+        waitForBackground(app)
+        app.activate()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 5))
         XCTAssertFalse(app.otherElements["shader-picker"].exists)
         let completion = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Already matches:")).firstMatch
         XCTAssertTrue(completion.waitForExistence(timeout: 30), app.debugDescription)
@@ -150,6 +153,55 @@ final class HolodeckUITests: XCTestCase {
         XCTAssertTrue(completion.waitForExistence(timeout: 30), app.debugDescription)
     }
 
+    func testControlCenterWhileTypingKeepsThePromptUnsent() {
+        let app = isolatedApp()
+        app.launchArguments.append("--ui-test-shader-requests")
+        app.launch()
+        openPlaybackInput(in: app)
+        enterShaderPrompt(in: app, text: "Make it")
+        remote.press(.home, forDuration: 1.5)
+        let system = XCUIApplication(bundleIdentifier: "com.apple.TVSystemUIService")
+        let controlCenter = controlCenterButton(in: system)
+        XCTAssertTrue(controlCenter.waitForExistence(timeout: 5))
+        remote.press(.menu)
+        XCTAssertTrue(controlCenter.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
+        let progress = app.descendants(matching: .any).matching(identifier: "request-progress").firstMatch
+        XCTAssertFalse(progress.waitForExistence(timeout: 3), "Leaving the text field must not submit")
+        XCTAssertTrue(app.alerts["Shader Request"].exists, app.debugDescription)
+
+        if !app.buttons["done"].exists { remote.press(.select) }
+        app.typeText(" warmer\n")
+        XCTAssertTrue(app.alerts["Shader Request"].waitForNonExistence(timeout: 5), app.debugDescription)
+        let sent = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Make it warmer")).firstMatch
+        XCTAssertTrue(sent.waitForExistence(timeout: 5), "The typed text survives the interruption")
+        openPickerAfterCompletion(in: app)
+    }
+
+    func testOnScreenDoneKeySubmitsTheRequest() {
+        let app = isolatedApp()
+        app.launchArguments.append("--ui-test-shader-requests")
+        app.launch()
+        openPlaybackInput(in: app)
+        enterShaderPrompt(in: app, text: "Make it warmer")
+        let done = app.buttons["done"].firstMatch
+        XCTAssertTrue(done.waitForExistence(timeout: 5), app.debugDescription)
+        for _ in 0..<6 where !done.hasFocus { remote.press(.down) }
+        XCTAssertTrue(done.hasFocus, app.debugDescription)
+        remote.press(.select)
+        XCTAssertTrue(app.alerts["Shader Request"].waitForNonExistence(timeout: 5), app.debugDescription)
+        let progress = app.descendants(matching: .any).matching(identifier: "request-progress").firstMatch
+        XCTAssertTrue(progress.waitForExistence(timeout: 5))
+    }
+
+    /// Confirms that remote presses reach playback again after a dialog.
+    private func openPickerAfterCompletion(in app: XCUIApplication) {
+        let completion = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Already matches:")).firstMatch
+        XCTAssertTrue(completion.waitForExistence(timeout: 30), app.debugDescription)
+        openPicker(in: app)
+        XCTAssertEqual(card("plasma", in: app).value as? String, "Now showing")
+    }
+
     private func waitForAvailableRequest(in app: XCUIApplication) -> XCUIElement {
         XCTAssertTrue(playbackHint(in: app).waitForExistence(timeout: 15))
         openPicker(in: app)
@@ -161,8 +213,7 @@ final class HolodeckUITests: XCTestCase {
 
     private func openPlaybackInput(in app: XCUIApplication) {
         _ = waitForAvailableRequest(in: app)
-        remote.press(.menu)
-        XCTAssertTrue(app.otherElements["shader-picker"].waitForNonExistence(timeout: 5))
+        returnToPlayback(in: app)
         remote.press(.select)
         XCTAssertTrue(app.alerts["Shader Request"].waitForExistence(timeout: 5), app.debugDescription)
     }
@@ -187,8 +238,7 @@ final class HolodeckUITests: XCTestCase {
         let active = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "Now showing"), object: plasma)
         XCTAssertEqual(XCTWaiter.wait(for: [active], timeout: 10), .completed)
         waitForFocus(plasma)
-        remote.press(.menu)
-        XCTAssertTrue(app.otherElements["shader-picker"].waitForNonExistence(timeout: 5))
+        returnToPlayback(in: app)
     }
 
     func testFirstLaunchOfflineShowsRetryWithoutShaders() {
@@ -261,31 +311,32 @@ final class HolodeckUITests: XCTestCase {
         app.launchArguments.append("--ui-test-shader-requests")
         app.launch()
         _ = waitForAvailableRequest(in: app)
-        let picker = app.otherElements["shader-picker"]
-        remote.press(.menu)
-        XCTAssertTrue(picker.waitForNonExistence(timeout: 5))
+        returnToPlayback(in: app)
 
         remote.press(.playPause)
         openPicker(in: app)
         XCTAssertEqual(card("plasma", in: app).value as? String, "Now showing")
-        remote.press(.menu)
-        XCTAssertTrue(picker.waitForNonExistence(timeout: 5))
+        returnToPlayback(in: app)
 
         remote.press(.select)
         XCTAssertTrue(app.alerts["Shader Request"].waitForExistence(timeout: 5), app.debugDescription)
     }
 
-    func testBackDismissesWithoutChangingShader() {
+    func testBackFromGalleryLeavesTheAppAndKeepsThePlayingScene() {
         let app = launchShowcase()
         openPicker(in: app)
         remote.press(.right)
+        waitForFocus(card("aurora", in: app))
         remote.press(.menu)
-        XCTAssertTrue(app.otherElements["shader-picker"].waitForNonExistence(timeout: 5))
-        let leavesForeground = XCTNSPredicateExpectation(predicate: NSPredicate(format: "state != %d", XCUIApplication.State.runningForeground.rawValue), object: app)
-        leavesForeground.isInverted = true
-        XCTAssertEqual(XCTWaiter.wait(for: [leavesForeground], timeout: 2), .completed)
-        openPicker(in: app)
+        waitForBackground(app)
+        app.activate()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 5))
+        XCTAssertTrue(app.otherElements["shader-picker"].waitForExistence(timeout: 5))
         XCTAssertEqual(card("plasma", in: app).value as? String, "Now showing")
+        waitForFocus(card("aurora", in: app))
+        remote.press(.left)
+        returnToPlayback(in: app)
+        openPicker(in: app)
         waitForFocus(card("plasma", in: app))
     }
 
@@ -581,6 +632,14 @@ final class HolodeckUITests: XCTestCase {
         XCTAssertTrue(app.otherElements["shader-picker"].waitForExistence(timeout: 5))
     }
 
+    /// Select on the playing scene closes the Gallery. Back would leave the app.
+    private func returnToPlayback(_ id: String = "plasma", in app: XCUIApplication) {
+        waitForFocus(card(id, in: app))
+        XCTAssertEqual(card(id, in: app).value as? String, "Now showing")
+        remote.press(.select)
+        XCTAssertTrue(app.otherElements["shader-picker"].waitForNonExistence(timeout: 5))
+    }
+
     private func card(_ id: String, in app: XCUIApplication) -> XCUIElement {
         app.descendants(matching: .any).matching(identifier: "shader-\(id)").firstMatch
     }
@@ -648,9 +707,7 @@ final class HolodeckUITests: XCTestCase {
         waitForFocus(collection)
         remote.press(.down)
         waitForFocus(card("plasma", in: app)) // Empty results reset to the active shader.
-        XCTAssertEqual(card("plasma", in: app).value as? String, "Now showing")
-        remote.press(.menu)
-        XCTAssertTrue(app.otherElements["shader-picker"].waitForNonExistence(timeout: 5))
+        returnToPlayback(in: app)
     }
 
     func testRefreshDoesNotRestoreAnOldFilterButtonFocus() {
