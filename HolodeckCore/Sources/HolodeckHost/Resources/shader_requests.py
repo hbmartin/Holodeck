@@ -998,13 +998,12 @@ class Worker:
         if self.confirm_publication(sha, expecting_publication=False):
             self.git("update-ref", "-d", marker, sha)
             return
+        # Keep the marker after manual cleanup. A tag or reflog can bring the commit back.
         branches = self.git("for-each-ref", "--contains", sha, "--format=%(refname)", "refs/heads/").splitlines()
         recorded = self.checkpoint.get("headRef")
         if recorded in branches or self.is_ancestor(sha, "HEAD"):
             branch = recorded if recorded in branches else "HEAD"
             raise CleanupError(f"Remove revoked commit {sha} from {branch} while preserving newer work, then choose Retry Recovery.")
-        if not branches:
-            self.git("update-ref", "-d", marker, sha)
 
     def check_revoked_commits(self, sha):
         blocked = self.git("for-each-ref", "--merged", sha, "--format=%(objectname)", REVOKED_REFS).splitlines()
