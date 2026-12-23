@@ -173,7 +173,9 @@ public actor LocalCatalogClient {
     public func requestMacID() -> String? { pairing?.id }
 
     /// Control traffic uses a second approved TLS connection; catalog transfers keep their existing channel.
-    public func requestControl(operation: String, payload: ShaderRequestControl = .init()) async throws -> ShaderRequestControlReply {
+    public func requestControl(operation: String, payload: ShaderRequestControl = .init(),
+                               expectedMacID: String? = nil) async throws -> ShaderRequestControlReply {
+        if let expectedMacID, pairing?.id != expectedMacID { throw LocalCatalogError.disconnected }
         guard state.requestsSupported, let saved = pairing, let token = saved.token, connection != nil else {
             throw ShaderRequestError.unavailable("Connect to a configured Holodeck Mac to submit requests.")
         }

@@ -888,8 +888,7 @@ else:
             if args[0] == 'fetch' and worker.checkpoint.get('commitSHA'):
                 raise worker_module.OperationalError('Cannot contact origin')
             if push_rejected and args[:2] == ('push', 'origin'):
-                return subprocess.CompletedProcess(args, 1, stdout='',
-                                                   stderr=' ! [remote rejected] main -> main (protected branch hook declined)')
+                return subprocess.CompletedProcess(args, 1, stdout='!\tHEAD:refs/heads/main\t[remote rejected] (hook declined)', stderr='')
             return run_git(*args, **kwargs)
 
         with patch.object(worker, 'git', side_effect=git), patch.object(worker, 'prepare_publication'):
@@ -989,6 +988,64 @@ else:
             self.assertIn('uncommitted changes', self.worker_failure(worker)['message'])
         self.assertEqual(shader.read_text(), 'USER EDIT\n')
         self.assertFalse(worker.owner.exists())
+
+    def test_save_after_clean_status_survives_failed_baseline_inspection(self):
+        worker = worker_module.Worker(self.config, self.job)
+        shader = self.root/'shaders/alpha/body.metal'
+        run_git = worker.git
+
+        def git(*args, **kwargs):
+            result = run_git(*args, **kwargs)
+            if args[0] == 'status' and not result.strip():
+                self.assertFalse(worker.owner.exists())
+                shader.write_bytes(b'USER EDIT\n')
+            return result
+
+        with patch.object(worker, 'git', side_effect=git):
+            self.assertIn('checkout bytes differ', self.worker_failure(worker)['message'])
+        self.assertEqual(shader.read_bytes(), b'USER EDIT\n')
+        self.assertFalse(worker.owner.exists())
+
+    def test_save_during_validation_stops_before_restoration(self):
+        worker = worker_module.Worker(self.config, self.job)
+        note = self.root/'local-notes'
+        with patch.object(worker, 'validate_baseline', side_effect=lambda: note.write_text('keep')):
+            self.assertIn('External edits were preserved', self.worker_failure(worker)['message'])
+        self.assertEqual(note.read_text(), 'keep')
+        self.assertFalse(worker.owner.exists())
+
+    def test_tracked_save_after_final_status_survives_checkout_claim(self):
+        worker = worker_module.Worker(self.config, self.job)
+        shader = self.root/'shaders/alpha/body.metal'
+        run_git = worker.git
+
+        def git(*args, **kwargs):
+            result = run_git(*args, **kwargs)
+            if args[0] == 'status' and worker.owner.exists() and not result.strip():
+                shader.write_bytes(b'USER EDIT\r\n')
+            return result
+
+        with patch.object(worker, 'git', side_effect=git):
+            self.assertIn('External edits were preserved', self.worker_failure(worker)['message'])
+        self.assertEqual(shader.read_bytes(), b'USER EDIT\r\n')
+        self.assertFalse(worker.owner.exists())
+
+    def test_recovery_releases_inspection_without_resetting_edits(self):
+        worker = worker_module.Worker(self.config, self.job)
+        worker.request = self.request
+        worker.mark_checkout(parked=True, inspecting=True)
+        shader = self.root/'shaders/alpha/body.metal'
+        shader.write_bytes(b'USER EDIT\n')
+        restarted = worker_module.Worker(self.config, self.job)
+        restarted.request = self.request
+        self.assertTrue(restarted.clean())
+        self.assertEqual(shader.read_bytes(), b'USER EDIT\n')
+        self.assertFalse(worker.owner.exists())
+
+    def test_push_refusal_requires_main_ref_status(self):
+        self.assertTrue(worker_module.main_ref_rejected('!\tHEAD:refs/heads/main\t[rejected] (fetch first)'))
+        self.assertFalse(worker_module.main_ref_rejected('!\tHEAD:refs/heads/main\t[remote failure] (lost connection)'))
+        self.assertFalse(worker_module.main_ref_rejected('!\tHEAD:refs/tags/main\t[remote rejected] (hook declined)'))
 
     def test_branch_switch_at_same_commit_prevents_checkout_claim(self):
         worker = worker_module.Worker(self.config, self.job)
@@ -1378,7 +1435,7 @@ else:
 
         def git(*args, **kwargs):
             if args[:2] == ('push', 'origin'):
-                return subprocess.CompletedProcess(args, 1, stdout='', stderr='[remote rejected] protected branch')
+                return subprocess.CompletedProcess(args, 1, stdout='!\tHEAD:refs/heads/main\t[remote rejected] (protected branch)', stderr='')
             return run_git(*args, **kwargs)
 
         with patch.object(worker, 'git', side_effect=git), patch.object(worker, 'prepare_publication'), \
