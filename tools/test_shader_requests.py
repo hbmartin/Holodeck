@@ -1127,7 +1127,8 @@ else:
         output = io.StringIO()
         with patch.object(worker, 'git', side_effect=git), contextlib.redirect_stdout(output):
             worker.discard()
-        self.assertEqual([self.git(self.root, 'rev-parse', 'HEAD').strip()], newer)
+        self.assertEqual(len(newer), 1)
+        self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD').strip(), newer[0])
         self.assertEqual(self.git(self.root, 'status', '--porcelain'), '')
         self.assertEqual((self.root/'shaders/beta/body.metal').read_text(), 'NEWER\n')
         self.assertIn(f'{sha} is still in the checkout', output.getvalue())
@@ -1137,6 +1138,9 @@ else:
 
     def test_discard_keeps_a_commit_made_as_the_branch_moves(self):
         self.assert_discard_keeps_a_concurrent_commit(lambda args: args[:2] in (('read-tree', '-m'), ('reset', '--keep')))
+
+    def test_discard_leaves_nothing_staged_when_a_commit_lands_before_the_ref_update(self):
+        self.assert_discard_keeps_a_concurrent_commit(lambda args: args[0] == 'update-ref')
 
     def assert_discard_waits_for_origin(self, sha, final_head):
         self.git(self.root, 'remote', 'set-url', 'origin', self.base/'unreachable')
