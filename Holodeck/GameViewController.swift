@@ -84,6 +84,7 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
     private var browsingIndexPath: IndexPath?
     private lazy var selectGesture = UITapGestureRecognizer(target: self, action: #selector(selectFromRemote))
     private lazy var menuGesture = UITapGestureRecognizer(target: self, action: #selector(menuFromRemote))
+    private var needsFirstResponder = false
     private lazy var playbackPan = UIPanGestureRecognizer(target: self, action: #selector(dragShader(_:)))
     private lazy var playPauseGesture = UITapGestureRecognizer(target: self, action: #selector(playPausePressed))
     #if DEBUG
@@ -120,6 +121,8 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
     override func didUpdateFocus(in context: UIFocusUpdateContext, with coordinator: UIFocusAnimationCoordinator) {
         super.didUpdateFocus(in: context, with: coordinator)
         rememberPickerFocus(context.nextFocusedView, heading: context.focusHeading)
+        // Focus returns here once a dialog that was open during activation closes.
+        if needsFirstResponder, context.nextFocusedView?.isDescendant(of: view) == true { reclaimFirstResponder() }
         // Route Down from controls into the preferred card without intercepting Up from cards.
         updateCardsFocusGuide(focused: context.nextFocusedView)
     }
@@ -200,13 +203,19 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
         if unavailableMessage != nil { (view as? MTKView)?.isPaused = true }
         if active {
             // UIKit may clear the first responder when the app leaves the foreground.
-            becomeFirstResponder()
+            reclaimFirstResponder()
             let focused = UIFocusSystem.focusSystem(for: view)?.focusedItem as? UIView
             if !hasRestoredFocus(focused) {
                 setNeedsFocusUpdate()
                 updateFocusIfNeeded()
             } else { emptyPickerRestoration.pending = false }
         }
+    }
+
+    /// Waits for an open dialog to close, because taking over from its text field ends editing.
+    private func reclaimFirstResponder() {
+        needsFirstResponder = presentedViewController.map { !$0.isBeingDismissed } ?? false
+        if !needsFirstResponder { becomeFirstResponder() }
     }
 
     private var preferredEmptyPickerControl: UIButton {
@@ -528,7 +537,7 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
     }
 
     private func updateNewShaderButton() {
-        newShaderButton.isEnabled = session.activeShader != nil && requestsController?.canInput == true
+        newShaderButton.isEnabled = session.activeShader != nil && pendingSelection == nil && requestsController?.canInput == true
     }
 
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
@@ -625,7 +634,7 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
     }
 
     @objc private func openRequestInput() {
-        guard session.activeShader != nil else { return }
+        guard session.activeShader != nil, pendingSelection == nil else { return }
         requestsController?.compose()
     }
 
