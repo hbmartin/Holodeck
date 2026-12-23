@@ -248,6 +248,9 @@ final class TVRequestsController {
                             attemptedVersions.insert(context.shaderID + ":" + context.sourceHash)
                         }
                     }
+                } else if Task.isCancelled {
+                    // Sending from a cancelled poll would close the connection the next poll uses.
+                    continue
                 } else if job.stage == .awaitingClarification {
                     offerClarification(job)
                 } else if job.stage == .awaitingActivation, !isCovered, !deliveries.contains(job.id) {

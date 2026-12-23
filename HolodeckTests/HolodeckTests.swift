@@ -1543,6 +1543,7 @@ private nonisolated final class TVRecoveryChannel: LocalRequestConnection, @unch
     var captureFailures = 0
     private(set) var captures = 0
     private(set) var submissions: [ShaderRequest] = []
+    private(set) var deliveryAttempts = 0
     var jobs: [ShaderRequestStatus] = []
     private(set) var context: ShaderRequestContext
 
@@ -1555,6 +1556,7 @@ private nonisolated final class TVRecoveryChannel: LocalRequestConnection, @unch
 
     var operations: TVRequestOperations {
         TVRequestOperations(macID: { self.id }, control: { [self] operation, payload, expectedMac in
+            if operation == "requestDelivery" { deliveryAttempts += 1 }
             guard expectedMac == id else { throw LocalCatalogError.disconnected }
             guard connected else { throw LocalCatalogError.timeout }
             if operation == "requestSubmit", let request = payload.request {
@@ -2006,8 +2008,14 @@ extension HolodeckTests {
             controller.setForeground(false)
         }
         mac.jobs[0].stage = .failed; mac.jobs[0].message = "No faster version was found."
+        var ready = ShaderRequestStatus(request: ShaderRequest(purpose: .performance, origin: .automatic, prompt: "Faster",
+                                                               context: mac.context), deviceID: "TV")
+        ready.stage = .awaitingActivation
+        ready.result = ShaderRequestResult(outputKind: .edited, shaderID: mac.context.shaderID, changed: true, summary: "Fixture")
+        mac.jobs.insert(ready, at: 0)
         mac.revision = "next"
         try await waitUntil("the failure is explained") { requestMessage(in: presenter).contains("No faster version was found.") }
+        XCTAssertEqual(mac.deliveryAttempts, 0, "A cancelled poll leaves delivery to the next one")
     }
 
     func testEditedRetryRejectsNewSourceUnderSameID() async throws {
