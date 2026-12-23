@@ -267,14 +267,28 @@ final class TVRequestsController {
         composer.notice = nil
         composer.sending = Task { [weak self] in
             defer { composer.sending = nil }
-            guard let self, let request = await self.request(for: prompt, from: composer) else { return }
+            guard let self, var request = await self.request(for: prompt, from: composer) else { return }
             if let problem = await self.inputProblem(for: composer) { composer.notice = problem; return }
+            if let original = composer.undelivered, original.prompt != prompt, !self.matchesPlayback(request.context) {
+                self.startCapture(for: composer)
+                guard let refreshed = await self.request(for: prompt, from: composer) else { return }
+                request = refreshed
+                if let problem = await self.inputProblem(for: composer) { composer.notice = problem; return }
+                guard self.matchesPlayback(request.context) else {
+                    composer.notice = "The scene changed. Your text is kept. Press Done to try again."
+                    return
+                }
+            }
             guard !Task.isCancelled, composer === self.composer else { return }
             self.composer = nil
             self.draft = nil
             composer.alert?.dismiss(animated: true)
             self.submit(request)
         }
+    }
+    private func matchesPlayback(_ context: ShaderRequestContext?) -> Bool {
+        guard let context, let shader = session.activeShader else { return false }
+        return context.shaderID == shader.id && context.sourceHash == shader.sourceHash
     }
     /// Returns nil when the frame can't be captured. The capture reports its own failure.
     private func request(for prompt: String, from composer: RequestComposer) async -> ShaderRequest? {

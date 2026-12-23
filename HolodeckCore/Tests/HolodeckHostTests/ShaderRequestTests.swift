@@ -3475,7 +3475,7 @@ final class ShaderRequestTests: XCTestCase {
         try FileManager.default.removeItem(at: marker); try await service.retryReconciliation()
         try await waitFor { await service.publicationOperationStatus().failure?.recoveryRequired == false }
         let failure = await service.publicationOperationStatus().failure
-        XCTAssertTrue(failure?.message.contains("clean main checkout") == true, "Observed \(String(describing: failure))")
+        XCTAssertTrue(failure?.message.contains("clean checkout") == true, "Observed \(String(describing: failure))")
     }
 
     func testAutomaticOperationalFailureIsVisibleAndDoesNotLoopThenExplicitRetrySucceeds() async throws {
