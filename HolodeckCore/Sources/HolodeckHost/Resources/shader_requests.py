@@ -24,7 +24,7 @@ TECHNICAL_PHASES = {"compile": "--compile", "gpu": "--gpu-only"}
 SAMPLE_TIMES = (0, 3, 10)
 CANDIDATE_CHECKPOINT = "candidate-checkpoint.json"
 PREVIOUS_CANDIDATE_CHECKPOINT = "candidate-checkpoint.previous.json"
-REMOTE_MAIN = "refs/remotes/origin/main"
+FETCHED_MAIN = "refs/holodeck/main"
 REVOKED_REFS = "refs/holodeck/revoked/"
 CANDIDATE_FILES = (CANDIDATE_CHECKPOINT, PREVIOUS_CANDIDATE_CHECKPOINT, "changes.patch", "untracked.json")
 FINGERPRINT_VERSION = 2
@@ -2136,9 +2136,9 @@ Make one candidate and return the schema. A host independently verifies and revi
             self.save(commitSHA=head, publicationCommitPending=False, durable=True)
 
     def fetch_main(self):
-        # Any other fetch replaces FETCH_HEAD, but Git won't let an older fetch move the tracking ref back.
-        self.git("fetch", "origin", "+refs/heads/main:" + REMOTE_MAIN)
-        return self.git("rev-parse", REMOTE_MAIN).strip()
+        # Only the worker writes this ref. Another fetch can replace FETCH_HEAD or move origin/main back to an older tip.
+        self.git("fetch", "origin", "+refs/heads/main:" + FETCHED_MAIN)
+        return self.git("rev-parse", FETCHED_MAIN).strip()
 
     def is_ancestor(self, ancestor, descendant):
         result = self.git("merge-base", "--is-ancestor", ancestor, descendant, check=False)

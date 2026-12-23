@@ -1046,20 +1046,22 @@ else:
         self.assertEqual(self.git(self.remote, 'rev-parse', 'main').strip(), worker.previous_publication()['commitSHA'])
 
     def test_another_fetch_does_not_hide_a_published_commit(self):
-        worker = worker_module.Worker(self.config, self.job)
-        run_git = worker.git
+        for attempt in ('push', 'redelivery'):
+            worker = worker_module.Worker(self.config, self.job)
+            run_git = worker.git
 
-        def git(*args, **kwargs):
-            result = run_git(*args, **kwargs)
-            if args[0] == 'fetch':
-                # An editor fetches another branch as soon as the worker's fetch ends.
-                (self.root/'.git/FETCH_HEAD').write_text(f"{self.base_sha}\t\tbranch 'authoring' of origin\n")
-            return result
+            def git(*args, **kwargs):
+                result = run_git(*args, **kwargs)
+                if args[0] == 'fetch':
+                    # A slower editor fetch, answered before the push, finishes as soon as the worker's fetch ends.
+                    run_git('update-ref', 'refs/remotes/origin/main', self.base_sha)
+                    (self.root/'.git/FETCH_HEAD').write_text(f"{self.base_sha}\t\tbranch 'authoring' of origin\n")
+                return result
 
-        with patch.object(worker, 'git', side_effect=git), patch.object(worker, 'prepare_publication'), \
-                contextlib.redirect_stdout(io.StringIO()):
-            worker.perform()
-        self.assertEqual(self.git(self.remote, 'rev-parse', 'main').strip(), worker.previous_publication()['commitSHA'])
+            with self.subTest(attempt=attempt), patch.object(worker, 'git', side_effect=git), \
+                    patch.object(worker, 'prepare_publication'), contextlib.redirect_stdout(io.StringIO()):
+                worker.perform()
+                self.assertEqual(self.git(self.remote, 'rev-parse', 'main').strip(), worker.previous_publication()['commitSHA'])
 
     def test_a_locked_packed_refs_file_does_not_stop_a_request(self):
         # A background gc holds this lock, and a crashed Git process leaves it behind.
