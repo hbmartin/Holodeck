@@ -1003,7 +1003,8 @@ class Worker:
         self.git("read-tree", "-m", "-u", sha, base)
         moved = self.git("update-ref", "-m", "holodeck: discard " + self.request["id"], "HEAD", base, sha, check=False)
         if moved.returncode:
-            self.git("read-tree", "-m", "-u", base, sha)
+            # A commit made since the first read-tree matches the files it left, so restore the current HEAD, not sha.
+            self.git("read-tree", "-m", "-u", base, self.git("rev-parse", "HEAD").strip())
         return not moved.returncode
 
     def git_tree(self, revision):
