@@ -1533,8 +1533,12 @@ private nonisolated final class TVRecoveryChannel: LocalRequestConnection, @unch
 
 /// A scripted Mac for shader requests.
 @MainActor private final class RequestMac {
-    var id = "Mac A"
+    /// Nil while the TV has no approved Mac.
+    var id: String? = "Mac A"
     var connected = true
+    var revision: String?
+    /// Runs when a submission leaves the TV, before the Mac answers.
+    var onSubmit: (() -> Void)?
     var losesSubmissions = false
     var captureFailures = 0
     private(set) var captures = 0
@@ -1555,11 +1559,12 @@ private nonisolated final class TVRecoveryChannel: LocalRequestConnection, @unch
             guard connected else { throw LocalCatalogError.timeout }
             if operation == "requestSubmit", let request = payload.request {
                 submissions.append(request)
+                onSubmit?()
                 if losesSubmissions { throw LocalCatalogError.timeout }
                 jobs.append(ShaderRequestStatus(request: request, deviceID: "TV"))
             }
             let matching = payload.requestID.map { id in jobs.filter { $0.id == id } } ?? jobs
-            return ShaderRequestControlReply(enabled: true, message: "Ready", jobs: matching)
+            return ShaderRequestControlReply(enabled: true, message: "Ready", jobs: matching, publicationRevision: revision)
         }, capture: { [self] in
             captures += 1
             if captures <= captureFailures { throw ShaderRequestError.unavailable("Frame capture failed.") }
@@ -1570,7 +1575,8 @@ private nonisolated final class TVRecoveryChannel: LocalRequestConnection, @unch
 
 @MainActor
 extension HolodeckTests {
-    private func requestController(_ mac: RequestMac, reconnectTimeout: Duration = .milliseconds(200)) async throws
+    private func requestController(_ mac: RequestMac, reconnectTimeout: Duration = .milliseconds(200),
+                                   defaults: UserDefaults? = nil) async throws
         -> (UIViewController, TVRequestsController, ViewerSession) {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let renderer = try makeRenderer(view: MTKView(frame: .zero, device: device))
@@ -1589,7 +1595,7 @@ extension HolodeckTests {
         try await waitForExpectation(appeared)
 
         let controller = TVRequestsController(presenter: presenter, renderer: renderer, client: LocalCatalogClient(), session: session,
-            defaults: nil, covered: { presenter.presentedViewController != nil }, operations: mac.operations, reconnectTimeout: reconnectTimeout)
+            defaults: defaults, covered: { presenter.presentedViewController != nil }, operations: mac.operations, reconnectTimeout: reconnectTimeout)
         addTeardownBlock { @MainActor in
             controller.setForeground(false)
             let dismissed = XCTestExpectation(description: "Presenter disappears")
@@ -1945,6 +1951,63 @@ extension HolodeckTests {
         pressDone(original)
         try await waitUntil("A receives the original request") { mac.submissions.count == 1 }
         XCTAssertEqual(mac.submissions[0].context?.sourceHash, scene.sourceHash)
+    }
+
+    private func requestDefaults() throws -> UserDefaults {
+        let suite = "requests-" + UUID().uuidString
+        addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        return try XCTUnwrap(UserDefaults(suiteName: suite))
+    }
+
+    func testLeavingAMacHidesItsPendingRequestUntilItReturns() async throws {
+        for losesRequestSupport in [false, true] {
+            let mac = try RequestMac()
+            let (presenter, controller, _) = try await requestController(mac, defaults: requestDefaults())
+            pressDone(try await openKeyboard(controller, in: presenter), typing: "Make it warmer")
+            try await waitUntil("the request runs") { controller.blocksBrowsing }
+            mac.connected = false
+            try await waitUntil("the outage is explained") { requestMessage(in: presenter).contains("Reconnecting to your Mac") }
+            var state = LocalClientState(); state.status = .connected("Another Mac")
+            if losesRequestSupport { controller.applyConnection(state) } else { mac.id = nil }
+            try await waitUntil("the old request is hidden") { requestMessage(in: presenter).isEmpty }
+
+            mac.id = "Mac A"; mac.connected = true
+            state.requestsSupported = true
+            controller.applyConnection(state)
+            try await waitUntil("the request returns with its Mac") { controller.blocksBrowsing }
+            XCTAssertEqual(mac.submissions.count, 1)
+            controller.setForeground(false)
+        }
+    }
+
+    func testLostRequestIsExplainedAfterReturningToItsMac() async throws {
+        let mac = try RequestMac()
+        let (presenter, controller, _) = try await requestController(mac, defaults: requestDefaults())
+        mac.losesSubmissions = true
+        mac.onSubmit = { mac.id = "Mac B" }
+        pressDone(try await openKeyboard(controller, in: presenter), typing: "Make it warmer")
+        try await waitUntil("B connects") { mac.submissions.count == 1 && controller.canInput }
+        XCTAssertFalse(requestMessage(in: presenter).contains("didn’t reach your Mac"))
+        mac.onSubmit = nil; mac.losesSubmissions = false
+        mac.id = "Mac A"
+        try await waitUntil("the loss is explained") { requestMessage(in: presenter).contains("didn’t reach your Mac") }
+        let field = try await openKeyboard(controller, in: presenter)
+        XCTAssertEqual(field.text, "Make it warmer")
+    }
+
+    func testLeavingDuringARefreshKeepsAFinishedJobsResult() async throws {
+        let mac = try RequestMac()
+        let (presenter, controller, session) = try await requestController(mac)
+        mac.jobs = [ShaderRequestStatus(request: ShaderRequest(purpose: .performance, origin: .automatic, prompt: "Faster",
+                                                               context: mac.context), deviceID: "TV")]
+        try await waitUntil("the job is shown") { requestMessage(in: presenter).contains("Optimizing") }
+        session.onEvent = { event in
+            guard case .catalogLoading = event else { return }
+            controller.setForeground(false)
+        }
+        mac.jobs[0].stage = .failed; mac.jobs[0].message = "No faster version was found."
+        mac.revision = "next"
+        try await waitUntil("the failure is explained") { requestMessage(in: presenter).contains("No faster version was found.") }
     }
 
     func testEditedRetryRejectsNewSourceUnderSameID() async throws {

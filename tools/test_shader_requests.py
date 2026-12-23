@@ -1010,9 +1010,35 @@ else:
         worker = worker_module.Worker(self.config, self.job)
         note = self.root/'local-notes'
         with patch.object(worker, 'validate_baseline', side_effect=lambda: note.write_text('keep')):
-            self.assertIn('External edits were preserved', self.worker_failure(worker)['message'])
+            failure = self.worker_failure(worker)
+        self.assertIn('External edits were preserved', failure['message'])
+        self.assertEqual(failure['failureKind'], 'operational')
+        self.assertFalse(failure['recoveryRequired'], 'A new request has nothing to recover')
         self.assertEqual(note.read_text(), 'keep')
         self.assertFalse(worker.owner.exists())
+
+    def test_failed_claim_of_a_new_request_needs_no_recovery(self):
+        worker = worker_module.Worker(self.config, self.job)
+        with patch.object(worker, 'validate_baseline'), \
+                patch.object(worker, 'mark_checkout', side_effect=OSError('ownership write failed')):
+            failure = self.worker_failure(worker)
+        self.assertIn('ownership write failed', failure['message'])
+        self.assertFalse(failure['recoveryRequired'])
+
+    def test_save_during_candidate_probe_keeps_the_candidate_for_recovery(self):
+        worker = self.ignored_worker()
+        worker.save(attemptID='initial', outcome={'shaderID': 'alpha'})
+        worker_module.write(self.job/'baseline-workspace.json', worker.candidate_manifest(compare_baseline=False))
+        shader = self.root/'shaders/alpha/body.metal'
+        shader.write_bytes(b'CANDIDATE\n')
+        note = self.root/'local-notes'
+        failure = worker_module.VerificationError('new GPU failure', command=['unused'], phase='gpu')
+        with patch.object(worker, 'probe_candidate_failure', side_effect=lambda repair: note.write_text('keep')), \
+                self.assertRaisesRegex(worker_module.CleanupError, 'Retry Recovery.*External edits were preserved'):
+            worker.remember_verification_failure(failure, {'shaderID': 'alpha'}, 'verification')
+        self.assertEqual(note.read_text(), 'keep')
+        self.assertFalse(worker.owner.exists())
+        self.assertIn(b'+CANDIDATE', worker.read_candidate_checkpoint()[0])
 
     def test_tracked_save_after_final_status_survives_checkout_claim(self):
         worker = worker_module.Worker(self.config, self.job)
@@ -1054,7 +1080,7 @@ else:
                 raise OSError('ownership write failed')
             mark(parked=parked, inspecting=True)
 
-        with patch.object(worker, 'perform', side_effect=worker.restore_owned_patch), \
+        with patch.object(worker, 'perform', side_effect=worker.synchronize), \
                 patch.object(worker, 'mark_checkout', side_effect=fail_promotion):
             failure = self.worker_failure(worker)
         self.assertTrue(failure['recoveryRequired'])
@@ -1077,8 +1103,9 @@ else:
             sync(path)
 
         with patch.object(worker_module, 'sync_directory', side_effect=fail_promoted_marker):
-            with self.assertRaisesRegex(worker_module.CleanupError, 'directory sync failed'):
-                worker.restore_owned_patch()
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    self.assertRaisesRegex(worker_module.CleanupError, 'directory sync failed'):
+                worker.synchronize()
         self.assertFalse(worker.owner.exists())
         shader.write_bytes(b'USER EDIT\n')
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(worker_module.CleanupError, 'uncommitted'):

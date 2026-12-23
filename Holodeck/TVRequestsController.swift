@@ -171,7 +171,7 @@ final class TVRequestsController {
         if let pendingKey { defaults?.set(id?.uuidString, forKey: pendingKey) }
         onLockChanged?(); displayProgress()
     }
-    private func switchHost(to mac: String) {
+    private func switchHost(to mac: String?) {
         if let hostID {
             if let composer {
                 let text = input.text ?? ""
@@ -192,14 +192,16 @@ final class TVRequestsController {
         isSubmittingManual = false
         jobs = []
         banner = nil
-        draft = savedDrafts.removeValue(forKey: mac)
+        draft = mac.flatMap { savedDrafts.removeValue(forKey: $0) }
         pendingManual = pendingKey.flatMap { defaults?.string(forKey: $0) }.flatMap(UUID.init(uuidString:))
     }
+    /// Stops waiting for a Mac that is no longer in use. Its request and text come back when it does.
+    private func leavePendingHost() { if pendingManual != nil { switchHost(to: nil) } }
     private func poll() async {
         guard foreground else { return }
         do {
-            guard supported else { connected = false; onLockChanged?(); return }
-            guard let mac = await operations.macID() else { throw LocalCatalogError.disconnected }
+            guard supported else { leavePendingHost(); connected = false; onLockChanged?(); return }
+            guard let mac = await operations.macID() else { leavePendingHost(); throw LocalCatalogError.disconnected }
             try Task.checkCancellation()
             if hostID != mac { switchHost(to: mac) }
             let reply = try await operations.requestControl(operation: "requestStatus", mac: mac)
@@ -213,7 +215,8 @@ final class TVRequestsController {
                 try Task.checkCancellation()
                 current += specific.jobs
                 if specific.jobs.isEmpty {
-                    lostRequest = restoreDraft(for: pendingManual, resendsRequest: true)
+                    // After a switch to another Mac and back, the draft is already restored.
+                    lostRequest = restoreDraft(for: pendingManual, resendsRequest: true) || draft?.undelivered?.id == pendingManual
                     savePending(nil)
                 }
             }
@@ -226,8 +229,8 @@ final class TVRequestsController {
             confirmDeliveries(in: current)
             if let revision = reply.publicationRevision, revision != lastRevision {
                 lastRevision = revision
+                // Finished jobs are reported only once, so handle them below even if this poll was cancelled.
                 await session.refresh(force: true).value
-                try Task.checkCancellation()
             }
             onLockChanged?(); displayProgress()
             if lostRequest { showBanner("Your request didn’t reach your Mac.\n" + Self.keptText) }

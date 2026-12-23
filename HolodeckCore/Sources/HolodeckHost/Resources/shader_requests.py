@@ -801,7 +801,7 @@ class Worker:
             self.mark_checkout(parked=True, inspecting=True)
             self.check_candidate_head()
             if self.git("status", "--porcelain", "--untracked-files=all").strip() or self.raw_workspace_changes():
-                raise CleanupError("The checkout changed during baseline validation. External edits were preserved.")
+                raise OperationalError("The checkout changed during baseline validation. External edits were preserved.")
             self.mark_checkout(parked=True)
         except BaseException as error:
             # The marker may already have been replaced when directory sync fails.
@@ -811,7 +811,7 @@ class Worker:
             except OSError as release_error:
                 raise CleanupError(f"Could not release checkout inspection: {release_error}") from release_error
             if isinstance(error, OSError):
-                raise CleanupError(f"Could not claim the checkout. Retry Recovery to restore the candidate: {error}") from error
+                raise OperationalError(f"Could not claim the checkout: {error}") from error
             raise
         conflicted = self.restore_patch()
         repair = self.checkpoint.get("verificationRepair")
@@ -1920,7 +1920,12 @@ Make one candidate and return the schema. A host independently verifies and revi
             if pending:
                 self.probe_candidate_failure(repair)
                 self.save(verificationRepair={**repair, "pending": False}, durable=True)
-            self.restore_owned_patch()
+            try:
+                self.restore_owned_patch()
+            except (CleanupError, SupervisionError):
+                raise
+            except (CandidateError, OSError, OperationalError, subprocess.TimeoutExpired) as error:
+                raise CleanupError(f"Could not restore the saved shader candidate. Retry Recovery to resume: {error}") from error
 
     def pause_for_implementation_reply_limit(self, diagnostic, *, checkpoint_saved=False):
         try:
