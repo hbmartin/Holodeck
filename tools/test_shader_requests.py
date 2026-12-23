@@ -1046,21 +1046,29 @@ else:
         self.assertEqual(self.git(self.remote, 'rev-parse', 'main').strip(), worker.previous_publication()['commitSHA'])
 
     def test_another_fetch_does_not_hide_a_published_commit(self):
-        worker = worker_module.Worker(self.config, self.job)
-        run_git = worker.git
+        for attempt in ('push', 'redelivery'):
+            worker = worker_module.Worker(self.config, self.job)
+            run_git = worker.git
 
-        def git(*args, **kwargs):
-            result = run_git(*args, **kwargs)
-            if args[0] == 'fetch':
-                # An editor fetches another branch as soon as the worker's fetch ends.
-                run_git('update-ref', 'refs/remotes/origin/main', self.base_sha)
-                (self.root/'.git/FETCH_HEAD').write_text(f"{self.base_sha}\t\tbranch 'authoring' of origin\n")
-            return result
+            def git(*args, **kwargs):
+                result = run_git(*args, **kwargs)
+                if args[0] == 'fetch':
+                    # A slower editor fetch, answered before the push, finishes as soon as the worker's fetch ends.
+                    run_git('update-ref', 'refs/remotes/origin/main', self.base_sha)
+                    (self.root/'.git/FETCH_HEAD').write_text(f"{self.base_sha}\t\tbranch 'authoring' of origin\n")
+                return result
 
-        with patch.object(worker, 'git', side_effect=git), patch.object(worker, 'prepare_publication'), \
-                contextlib.redirect_stdout(io.StringIO()):
-            worker.perform()
-        self.assertEqual(self.git(self.remote, 'rev-parse', 'main').strip(), worker.previous_publication()['commitSHA'])
+            with self.subTest(attempt=attempt), patch.object(worker, 'git', side_effect=git), \
+                    patch.object(worker, 'prepare_publication'), contextlib.redirect_stdout(io.StringIO()):
+                worker.perform()
+                self.assertEqual(self.git(self.remote, 'rev-parse', 'main').strip(), worker.previous_publication()['commitSHA'])
+
+    def test_a_locked_packed_refs_file_does_not_stop_a_request(self):
+        # A background gc holds this lock, and a crashed Git process leaves it behind.
+        (self.root/'.git/packed-refs.lock').touch()
+        code, events = self.run_worker()
+        self.assertEqual(code, 0, events)
+        self.assertEqual(self.git(self.remote, 'rev-parse', 'main').strip(), self.result(events)['commitSHA'])
 
     def test_commit_that_lands_before_a_timeout_is_published(self):
         worker = worker_module.Worker(self.config, self.job)
@@ -1118,35 +1126,40 @@ else:
         if owner.exists():
             owner.write_text(json.dumps({**json.loads(owner.read_text()), 'directory': str(directory)}))
 
-    def test_discard_keeps_an_unpublished_commit_out_of_later_pushes(self):
+    def discard_leaving_commit(self, sha, state='is not on origin/main'):
+        head, status = self.git(self.root, 'rev-parse', 'HEAD'), self.git(self.root, 'status', '--porcelain')
+        code, events = self.run_worker(mode='discard')
+        self.assertEqual(code, 0, events)
+        self.assertEqual(events[-1]['event'], 'discarded')
+        self.assertIn(f'Commit {sha} {state}. If main still has it', events[-1]['message'])
+        self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD'), head)
+        self.assertEqual(self.git(self.root, 'status', '--porcelain'), status)
+
+    def run_next_request(self, prompt):
+        self.job = self.base/'next-request'
+        self.job.mkdir()
+        self.request.update(id=str(uuid.uuid4()), prompt=prompt)
+        self.save_request()
+        code, events = self.run_worker()
+        self.assertEqual(code, 0, events)
+        return self.git(self.remote, 'rev-list', 'main').split()
+
+    def test_discard_names_an_unpublished_commit_for_the_user_to_remove(self):
         self.request['prompt'] = 'new'
         self.save_request()
         sha = self.commit_without_publishing()
-
-        code, events = self.run_worker(mode='discard')
-
-        self.assertEqual(code, 1, events)
-        self.assertTrue(events[-1]['recoveryRequired'])
-        self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD').strip(), sha)
-        self.assertEqual(self.git(self.root, 'status', '--porcelain'), '')
+        self.discard_leaving_commit(sha)
+        self.assertFalse((self.root/'.git/holodeck-request-owner.json').exists())
         self.assertTrue((self.root/'shaders/gamma').exists())
-        self.git(self.root, 'tag', 'before-cleanup', sha)
-        self.git(self.root, 'reset', '--keep', self.base_sha)
-        code, events = self.run_worker(mode='discard')
-        self.assertEqual(code, 0, events)
+        self.discard_leaving_commit(sha)
 
-        self.job = self.base/'next-request'
-        self.job.mkdir()
-        self.request.update(id=str(uuid.uuid4()), prompt='edit')
-        self.save_request()
-        self.git(self.root, 'switch', '-c', 'restored', 'before-cleanup')
-        code, events = self.run_worker()
-        self.assertEqual(code, 1, events)
-        self.assertIn(sha, events[-1]['message'])
-        self.git(self.root, 'switch', 'main')
-        code, events = self.run_worker()
-        self.assertEqual(code, 0, events)
-        self.assertNotIn(sha, self.git(self.remote, 'rev-list', 'main').split())
+        self.git(self.root, 'reset', '--keep', self.base_sha)
+        self.assertNotIn(sha, self.run_next_request('edit'))
+
+    def test_next_request_publishes_a_discarded_commit_left_on_the_branch(self):
+        sha = self.commit_without_publishing()
+        self.discard_leaving_commit(sha)
+        self.assertIn(sha, self.run_next_request('new'))
 
     def leave_refused_commit(self):
         """Fail a request on a refused push, which releases the checkout but keeps the commit."""
@@ -1167,92 +1180,35 @@ else:
         # The host stopped before recording the refusal, then access was revoked.
         sha = self.leave_refused_commit()
         (self.root/'shaders/beta/body.metal').write_text('UNCOMMITTED\n')
-        code, events = self.run_worker(mode='discard')
-        self.assertEqual(code, 1, events)
-        self.assertIn(sha, events[-1]['message'])
-        self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD').strip(), sha)
-        self.assertEqual(self.git(self.root, 'rev-parse', '--abbrev-ref', 'HEAD').strip(), 'main')
+        self.discard_leaving_commit(sha)
         self.assertEqual((self.root/'shaders/alpha/body.metal').read_text(), 'EDIT\n')
         self.assertEqual(self.git(self.root, 'status', '--porcelain'), ' M shaders/beta/body.metal\n')
 
-    def test_discard_keeps_a_commit_that_another_request_builds_on(self):
+    def test_discard_leaves_another_requests_ownership_alone(self):
         sha = self.leave_refused_commit()
         owner = self.root/'.git/holodeck-request-owner.json'
         owner.write_text(json.dumps({'id': str(uuid.uuid4()), 'directory': str(self.base/'other-request'), 'checkpointParked': False}))
         saved = owner.read_bytes()
-        code, events = self.run_worker(mode='discard')
-        self.assertEqual(code, 1, events)
-        self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD').strip(), sha)
+        self.discard_leaving_commit(sha)
         self.assertEqual(owner.read_bytes(), saved)
-        self.assertIn(sha, events[-1]['message'])
 
-    def test_discard_keeps_a_commit_made_while_origin_answers(self):
-        self.assert_discard_keeps_a_concurrent_commit('fetch')
-
-    def assert_discard_keeps_a_concurrent_commit(self, command):
+    def test_discard_names_the_recorded_branch_after_a_switch(self):
         sha = self.commit_without_publishing()
-        worker = worker_module.Worker(self.config, self.job)
-        run_git, newer = worker.git, []
+        self.git(self.root, 'switch', '-c', 'other', self.base_sha)
+        self.discard_leaving_commit(sha)
+        self.assertEqual(self.git(self.root, 'rev-parse', 'main').strip(), sha)
 
-        def git(*args, **kwargs):
-            if args[0] == command and not newer:
-                (self.root/'shaders/beta/body.metal').write_text('NEWER\n')
-                self.git(self.root, 'commit', '-am', 'Newer work')
-                newer.append(self.git(self.root, 'rev-parse', 'HEAD').strip())
-            return run_git(*args, **kwargs)
-
-        output = io.StringIO()
-        with patch.object(worker, 'git', side_effect=git), contextlib.redirect_stdout(output):
-            with self.assertRaisesRegex(worker_module.CleanupError, sha):
-                worker.discard()
-        self.assertEqual(len(newer), 1)
-        self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD').strip(), newer[0])
-        self.assertEqual(self.git(self.root, 'status', '--porcelain'), '')
+    def test_discard_keeps_newer_work_on_top_of_the_commit(self):
+        sha = self.commit_without_publishing()
+        (self.root/'shaders/beta/body.metal').write_text('NEWER\n')
+        self.git(self.root, 'commit', '-am', 'Newer work')
+        self.discard_leaving_commit(sha)
         self.assertEqual((self.root/'shaders/beta/body.metal').read_text(), 'NEWER\n')
 
-    def test_discard_checks_recorded_branch_after_switch(self):
+    def test_discard_of_a_commit_finishes_offline(self):
         sha = self.commit_without_publishing()
-        self.git(self.root, 'switch', '-c', 'other')
-        for tip in (sha, self.base_sha):
-            self.git(self.root, 'reset', '--keep', tip)
-            code, events = self.run_worker(mode='discard')
-            self.assertEqual(code, 1, events)
-            self.assertIn('refs/heads/main', events[-1]['message'])
-            self.assertEqual(self.git(self.root, 'rev-parse', 'main').strip(), sha)
-            self.assertEqual(self.git(self.root, 'rev-parse', 'other').strip(), tip)
-            self.assertEqual(self.git(self.root, 'status', '--porcelain'), '')
-
-    def test_discard_leaves_nothing_staged_when_a_commit_lands_before_the_ref_update(self):
-        self.assert_discard_keeps_a_concurrent_commit('update-ref')
-
-    def assert_discard_waits_for_origin(self, sha, final_head):
         self.git(self.root, 'remote', 'set-url', 'origin', self.base/'unreachable')
-        code, events = self.run_worker(mode='discard')
-        self.assertEqual(code, 1, events)
-        self.assertTrue(events[-1]['recoveryRequired'])
-        self.assertIn('Retry Recovery', events[-1]['message'])
-        self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD').strip(), sha)
-
-        self.git(self.root, 'remote', 'set-url', 'origin', self.remote)
-        if final_head != sha:
-            self.git(self.root, 'reset', '--keep', final_head)
-        code, events = self.run_worker(mode='discard')
-        self.assertEqual(code, 0, events)
-        self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD').strip(), final_head)
-
-    def test_offline_discard_recovers_after_manual_cleanup(self):
-        self.assert_discard_waits_for_origin(self.commit_without_publishing(), self.base_sha)
-
-    def test_offline_discard_keeps_a_commit_whose_push_reply_was_lost(self):
-        sha = self.commit_without_publishing()
-        # The push reached origin, but the reply never updated origin/main in this checkout.
-        self.git(self.base, 'clone', self.root, self.base/'other')
-        self.git(self.base/'other', 'push', self.remote, sha + ':refs/heads/main')
-        self.assert_discard_waits_for_origin(sha, sha)
-
-        # The branch still matches origin/main, so the next request can start.
-        worker = worker_module.Worker(self.config, self.job)
-        worker.require_current_main()
+        self.discard_leaving_commit(sha, state='could not be checked against origin/main')
 
     def test_discard_without_a_commit_works_offline(self):
         worker = worker_module.Worker(self.config, self.job)
@@ -1266,33 +1222,14 @@ else:
         self.assertEqual(self.git(self.root, 'status', '--porcelain'), '')
 
     def test_discard_keeps_a_published_commit(self):
+        # The push reached origin, but the reply never updated origin/main in this checkout.
         sha = self.commit_without_publishing()
         self.git(self.base, 'clone', self.root, self.base/'other')
         self.git(self.base/'other', 'push', self.remote, sha + ':refs/heads/main')
         code, events = self.run_worker(mode='discard')
         self.assertEqual(code, 0, events)
+        self.assertIsNone(events[-1]['message'])
         self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD').strip(), sha)
-
-    def test_discard_reports_a_commit_that_newer_work_depends_on(self):
-        sha = self.commit_without_publishing()
-        (self.root/'.git/holodeck-request-owner.json').unlink()
-        self.git(self.root, 'commit', '--allow-empty', '-m', 'Newer work')
-        head = self.git(self.root, 'rev-parse', 'HEAD')
-        code, events = self.run_worker(mode='discard')
-        self.assertEqual(code, 1, events)
-        self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD'), head)
-        self.assertIn(sha, events[-1]['message'])
-        self.job = self.base/'next-request'
-        self.job.mkdir()
-        self.request.update(id=str(uuid.uuid4()), prompt='new')
-        self.save_request()
-        code, events = self.run_worker()
-        self.assertEqual(code, 1, events)
-        self.assertIn(sha, events[-1]['message'])
-        worker = worker_module.Worker(self.config, self.job)
-        with self.assertRaisesRegex(worker_module.CleanupError, sha):
-            worker.push_verified_commit(head.strip())
-        self.assertEqual(self.git(self.remote, 'rev-parse', 'main').strip(), self.base_sha)
 
     def advance_remote(self, name='shaders/beta/body.metal', text='UPSTREAM\n'):
         upstream = self.base/'upstream'
@@ -1358,23 +1295,21 @@ else:
                 self.assertEqual(self.result(events)['commitSHA'], head)
         self.assertEqual(self.git(self.remote, 'rev-parse', 'main').strip(), self.base_sha)
 
-    def test_unchanged_replay_requires_local_ancestry_even_offline(self):
+    def test_unchanged_replay_survives_an_amended_commit_even_offline(self):
         (self.root/'shaders/beta/body.metal').write_text('NEWER\n')
         self.git(self.root, 'commit', '-am', 'Local shader')
         self.request['prompt'] = 'unchanged'
         self.save_request()
         code, events = self.run_worker()
         self.assertEqual(code, 0, events)
+        result = self.result(events)
+        self.git(self.root, 'commit', '--amend', '-m', 'Reworded')
+        self.assertNotEqual(self.git(self.root, 'rev-parse', 'HEAD').strip(), result['commitSHA'])
         self.git(self.root, 'remote', 'set-url', 'origin', self.base/'unreachable')
-        self.git(self.root, 'switch', '-c', 'older', self.base_sha)
-        code, events = self.run_worker()
-        self.assertEqual(code, 1, events)
-        self.assertIn('does not include the saved commit', events[-1]['message'])
-        self.assertNotIn('preparePublication', [e['event'] for e in events])
-        self.git(self.root, 'switch', 'main')
-        self.git(self.root, 'commit', '--allow-empty', '-m', 'Descendant')
         code, events = self.run_worker()
         self.assertEqual(code, 0, events)
+        self.assertEqual(self.result(events), result)
+        self.assertIn('preparePublication', [e['event'] for e in events])
 
     def test_unchanged_repair_on_an_unpublished_commit_keeps_the_published_result(self):
         code, events = self.run_worker()

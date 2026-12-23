@@ -8055,7 +8055,7 @@ extension ShaderRequestTests {
         if sys.argv[1]=='discard':
             (job/'cleanup-started').touch()
             while (job/'hold-cleanup').exists(): time.sleep(.005)
-            (job/'owned-patch').unlink(missing_ok=True); emit('discarded')
+            (job/'owned-patch').unlink(missing_ok=True); emit('discarded',message='Commit abc is not on origin/main.')
         else:
             (job/'owned-patch').write_bytes(b'exact retained patch')
             (job/'worker-started').touch()
@@ -8094,6 +8094,8 @@ extension ShaderRequestTests {
         try FileManager.default.removeItem(at: jobA.appendingPathComponent("hold-cleanup"))
         try await waitFor { RequestProcessIdentity.evidenceExists(jobB.appendingPathComponent("worker-started")) }
         XCTAssertFalse(RequestProcessIdentity.evidenceExists(jobA.appendingPathComponent("owned-patch")))
+        let cleaned = await service.allJobs().first { $0.id == a.id }
+        XCTAssertEqual(cleaned?.message, "TV access was revoked; any pushed commit remains\nCommit abc is not on origin/main.")
         await service.suspend(); try await waitFor { !(await service.hasActiveCheckoutWork) }
     }
 }
