@@ -97,6 +97,8 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
     private var needsFirstResponder = false
     private lazy var playbackPan = UIPanGestureRecognizer(target: self, action: #selector(dragShader(_:)))
     private lazy var playPauseGesture = UITapGestureRecognizer(target: self, action: #selector(playPausePressed))
+    private lazy var previousSceneGesture = UITapGestureRecognizer(target: self, action: #selector(previousScenePressed))
+    private lazy var nextSceneGesture = UITapGestureRecognizer(target: self, action: #selector(nextScenePressed))
     #if DEBUG
     var playPauseTestAction: (() -> Void)?
     #endif
@@ -158,6 +160,12 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
         playPauseGesture.allowedPressTypes = [NSNumber(value: UIPress.PressType.playPause.rawValue)]
         playPauseGesture.delegate = self
         view.addGestureRecognizer(playPauseGesture)
+        for (gesture, press) in [(previousSceneGesture, UIPress.PressType.leftArrow), (nextSceneGesture, .rightArrow)] {
+            gesture.allowedTouchTypes = []
+            gesture.allowedPressTypes = [NSNumber(value: press.rawValue)]
+            gesture.delegate = self
+            view.addGestureRecognizer(gesture)
+        }
         guard let metalView = view as? MTKView else {
             showUnavailable(RendererStartupError.metalUnavailable.localizedDescription)
             return
@@ -564,6 +572,8 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive press: UIPress) -> Bool {
+        // The Gallery and dialogs need arrow presses to move focus.
+        if isSceneGesture(gestureRecognizer) { return canSwitchScenes }
         guard gestureRecognizer === menuGesture else { return true }
         // Decide when the press begins. A dialog can finish closing before it ends.
         receivedBackAction = backAction
@@ -572,6 +582,7 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
 
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         if gestureRecognizer === menuGesture { return true }
+        if isSceneGesture(gestureRecognizer) { return canSwitchScenes }
         #if DEBUG
         if gestureRecognizer === playPauseGesture, playPauseTestAction != nil { return true }
         #endif
@@ -675,9 +686,17 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
         requestsController?.compose()
     }
 
-    private var acceptsShaderInput: Bool {
-        sceneIsActive && sceneIsForeground && unavailableMessage == nil && renderer?.acceptsInteraction == true
+    private var acceptsPlaybackInput: Bool {
+        sceneIsActive && sceneIsForeground && unavailableMessage == nil
             && !pickerIsVisible && presentedViewController == nil && requestsController?.blocksBrowsing != true
+    }
+
+    private var acceptsShaderInput: Bool { acceptsPlaybackInput && renderer?.acceptsInteraction == true }
+
+    private var canSwitchScenes: Bool { acceptsPlaybackInput && session.activeShader != nil }
+
+    private func isSceneGesture(_ gesture: UIGestureRecognizer) -> Bool {
+        gesture === previousSceneGesture || gesture === nextSceneGesture
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
@@ -685,6 +704,7 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
         guard gestureRecognizer === playbackPan || otherGestureRecognizer === playbackPan else { return false }
         let buttonGesture = gestureRecognizer === playbackPan ? otherGestureRecognizer : gestureRecognizer
         return buttonGesture === selectGesture || buttonGesture === menuGesture || buttonGesture === playPauseGesture
+            || isSceneGesture(buttonGesture)
     }
 
     @objc private func dragShader(_ pan: UIPanGestureRecognizer) {
@@ -705,6 +725,20 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
         #endif
         guard acceptsShaderInput else { return }
         renderer?.triggerInteractionRipple()
+    }
+
+    @objc private func previousScenePressed() { switchScene(by: -1) }
+    @objc private func nextScenePressed() { switchScene(by: 1) }
+
+    /// Plays the neighboring scene in the Gallery's filtered order, wrapping at either end.
+    func switchScene(by offset: Int) {
+        // Count from a scene that is still loading so quick presses keep advancing.
+        guard canSwitchScenes, let current = pendingSelection?.shader ?? session.activeShader else { return }
+        let scenes = visibleShaders
+        guard !scenes.isEmpty else { return }
+        // Filters or a catalog update can leave the current scene out. Start from the end being entered.
+        let index = scenes.firstIndex { $0.id == current.id }.map { $0 + offset } ?? (offset > 0 ? 0 : -1)
+        chooseShader(scenes[(index + scenes.count) % scenes.count])
     }
 
     @objc func openPickerFromRemote() {

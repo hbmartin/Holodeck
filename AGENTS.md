@@ -2,7 +2,7 @@
 
 ## Interactive Siri Remote testing
 
-Use the Apple TV Simulator remote to exercise button routes. During playback, Menu/Back opens the Gallery, and Select opens Shader Request when requests are available. Inside the Gallery, Select plays the focused scene, or returns to the scene that is already playing, and Menu/Back leaves the app. During a manual request the Gallery is locked, so Menu/Back also leaves the app.
+Use the Apple TV Simulator remote to exercise button routes. During playback, Menu/Back opens the Gallery, and Select opens Shader Request when requests are available. Left and Right play the previous and next scenes in the Gallery's filtered order. Inside the Gallery, Select plays the focused scene, or returns to the scene that is already playing, and Menu/Back leaves the app. During a manual request the Gallery is locked, so Menu/Back also leaves the app, and Left and Right do nothing.
 
 ## Interactive shader authoring
 
