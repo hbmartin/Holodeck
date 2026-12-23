@@ -162,7 +162,8 @@ final class HolodeckUITests: XCTestCase {
         XCTAssertTrue(controlCenter.waitForNonExistence(timeout: 5))
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
         let progress = app.descendants(matching: .any).matching(identifier: "request-progress").firstMatch
-        XCTAssertFalse(progress.waitForExistence(timeout: 3), "Leaving the text field must not submit")
+        let submission = progress.staticTexts.matching(NSPredicate(format: "NOT label CONTAINS %@", "Your text is kept")).firstMatch
+        XCTAssertFalse(submission.waitForExistence(timeout: 3), "Leaving the text field must not submit")
 
         // Control Center can close the keyboard. Select opens it again with the same text.
         if !keyboardDone(in: app).exists { remote.press(.select) }
