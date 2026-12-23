@@ -291,11 +291,14 @@ final class TVRequestsController {
     private func keep(_ prompt: String, from composer: RequestComposer) {
         if Self.isBlank(prompt) { discard(); return }
         composer.finishing = Task { [weak self] in
-            let request = try? await self?.request(for: prompt, from: composer)
+            var request: ShaderRequest?
+            var message = Self.keptText
+            do { request = try await self?.request(for: prompt, from: composer) }
+            catch { message = Self.captureProblem(error) + "\n" + message }
             guard let self, !Task.isCancelled, composer === self.composer else { return }
             self.composer = nil
             self.draft = Draft(prompt: prompt, undelivered: request)
-            self.showBanner(Self.keptText)
+            self.showBanner(message)
         }
     }
     private static func isBlank(_ text: String) -> Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -315,7 +318,7 @@ final class TVRequestsController {
         do {
             request = try await self.request(for: prompt, from: composer)
             problem = await inputProblem()
-        } catch { problem = "Couldn’t capture the scene. \(error.localizedDescription)" }
+        } catch { problem = Self.captureProblem(error) }
         guard !Task.isCancelled, composer === self.composer else { return }
         self.composer = nil
         if let request, problem == nil {
@@ -327,6 +330,7 @@ final class TVRequestsController {
         }
     }
     private static let keptText = "Your text is kept. Press Select during playback to try again."
+    private static func captureProblem(_ error: any Error) -> String { "Couldn’t capture the scene. \(error.localizedDescription)" }
     private func request(for prompt: String, from composer: RequestComposer) async throws -> ShaderRequest {
         if let undelivered = composer.undelivered, undelivered.prompt == prompt { return undelivered }
         // The Gallery is usable while a capture is pending, so another scene can start.
