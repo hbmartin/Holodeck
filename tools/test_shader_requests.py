@@ -1038,9 +1038,31 @@ else:
         shader.write_bytes(b'USER EDIT\n')
         restarted = worker_module.Worker(self.config, self.job)
         restarted.request = self.request
-        self.assertTrue(restarted.clean())
+        self.assertFalse(restarted.clean())
         self.assertEqual(shader.read_bytes(), b'USER EDIT\n')
         self.assertFalse(worker.owner.exists())
+
+    def test_failed_ownership_write_keeps_parked_candidate_for_recovery(self):
+        worker = self.ignored_worker()
+        shader = self.root/'shaders/alpha/body.metal'
+        shader.write_bytes(b'CANDIDATE\n')
+        worker.park()
+        mark = worker.mark_checkout
+
+        def fail_promotion(*, parked, inspecting=False):
+            if not inspecting:
+                raise OSError('ownership write failed')
+            mark(parked=parked, inspecting=True)
+
+        with patch.object(worker, 'perform', side_effect=worker.restore_owned_patch), \
+                patch.object(worker, 'mark_checkout', side_effect=fail_promotion):
+            failure = self.worker_failure(worker)
+        self.assertTrue(failure['recoveryRequired'])
+        self.assertIn('ownership write failed', failure['message'])
+        self.assertIn(b'+CANDIDATE', worker.read_candidate_checkpoint()[0])
+        with contextlib.redirect_stdout(io.StringIO()):
+            worker.synchronize()
+        self.assertEqual(shader.read_bytes(), b'CANDIDATE\n')
 
     def test_push_refusal_requires_main_ref_status(self):
         self.assertTrue(worker_module.main_ref_rejected('!\tHEAD:refs/heads/main\t[rejected] (fetch first)'))

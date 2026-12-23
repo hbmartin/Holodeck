@@ -472,9 +472,9 @@ class Worker:
         if owner is None:
             return False
         if owner.get("inspecting") is True:
-            # A crash before patch restoration leaves only a read-only claim to release.
+            # Releasing a read-only claim must not authorize deleting a parked candidate.
             self.owner.unlink()
-            return True
+            return False
         cleanup = self.directory / "checkout-cleanup.json"
         pending = self.read_record(cleanup)
         revision = revision or self.checkpoint.get("base", "HEAD")
@@ -797,13 +797,16 @@ class Worker:
 
     def restore_owned_patch(self):
         # Recheck under the claim. Only patch restoration authorizes destructive cleanup.
-        self.mark_checkout(parked=True, inspecting=True)
         try:
+            self.mark_checkout(parked=True, inspecting=True)
             self.check_candidate_head()
             if self.git("status", "--porcelain", "--untracked-files=all").strip() or self.raw_workspace_changes():
                 raise CleanupError("The checkout changed during baseline validation. External edits were preserved.")
-        except BaseException:
-            self.owner.unlink(missing_ok=True)
+            self.mark_checkout(parked=True)
+        except OSError as error:
+            raise CleanupError(f"Could not claim the checkout. Retry Recovery to restore the candidate: {error}") from error
+        except CleanupError:
+            self.clean()
             raise
         self.mark_checkout(parked=True)
         conflicted = self.restore_patch()
