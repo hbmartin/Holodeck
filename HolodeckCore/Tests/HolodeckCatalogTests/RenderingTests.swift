@@ -20,7 +20,7 @@ final class RenderingTests: XCTestCase {
         let queue = try XCTUnwrap(device.makeCommandQueue())
         var materials: [[Float]] = []
         for shader in TestCatalog.shaders {
-            let pipeline = try await compiler.pipeline(for: shader)
+            let pipeline = try await compiler.pipeline(for: shader).state
             let first = try render(device: device, queue: queue, pipeline: pipeline, time: 0)
             let later = try render(device: device, queue: queue, pipeline: pipeline, time: 6)
             XCTAssertTrue(first.allSatisfy { $0.isFinite && $0 >= 0 && $0 <= 1 }, shader.title)
@@ -53,7 +53,7 @@ final class RenderingTests: XCTestCase {
         let compiler = ShaderCompiler(device: device, pixelFormat: .rgba32Float)
         let queue = try XCTUnwrap(device.makeCommandQueue())
         for shader in snapshot.shaders {
-            let pipeline = try await compiler.pipeline(for: shader)
+            let pipeline = try await compiler.pipeline(for: shader).state
             let first = try render(device: device, queue: queue, pipeline: pipeline, time: 0)
             let later = try render(device: device, queue: queue, pipeline: pipeline, time: 6)
             XCTAssertTrue(first.allSatisfy { $0.isFinite && (0...1).contains($0) }, shader.title)
@@ -77,7 +77,7 @@ final class RenderingTests: XCTestCase {
         let compiler = ShaderCompiler(device: try XCTUnwrap(MTLCreateSystemDefaultDevice()))
         let first = try await compiler.pipeline(for: TestCatalog.initialShader)
         let again = try await compiler.pipeline(for: TestCatalog.initialShader)
-        XCTAssertTrue(first === again)
+        XCTAssertTrue(first.state === again.state)
     }
     private let width = 640
     private let height = 360

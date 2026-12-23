@@ -486,6 +486,22 @@ final class HolodeckTests: XCTestCase {
         XCTAssertTrue(status.text?.hasPrefix("Now showing Plasma") == true)
     }
 
+    func testPlayPauseIsLeftToTheSystemUnlessTheSceneReadsInput() async throws {
+        for acceptsInteraction in [false, true] {
+            let (controller, compiler, pipeline) = try await controlledController()
+            controller.setSceneForeground(true)
+            controller.setSceneActive(true)
+            try await waitForRequest("plasma", in: compiler)
+            let initial = try XCTUnwrap(controller.shaderSelectionTask)
+            await compiler.complete("plasma", pipeline: ShaderPipeline(state: pipeline.state, acceptsInteraction: acceptsInteraction))
+            try await waitForSelection(initial)
+            let playPause = try XCTUnwrap(controller.view.gestureRecognizers?.first {
+                $0.allowedPressTypes.contains(NSNumber(value: UIPress.PressType.playPause.rawValue))
+            })
+            XCTAssertEqual(controller.gestureRecognizerShouldBegin(playPause), acceptsInteraction)
+        }
+    }
+
     func testExplicitSelectionSupersedesInitialCompletionAndFailure() async throws {
         for initialFails in [false, true] {
             let (controller, compiler, pipeline) = try await controlledController()
@@ -841,7 +857,7 @@ final class HolodeckTests: XCTestCase {
 
     private func controlledController(size: CGSize? = nil,
                                       preferences: ShaderPreferences = .inMemory(),
-                                      clock: any Clock<Duration> = TestClock()) async throws -> (GameViewController, ControlledCompiler, any MTLRenderPipelineState) {
+                                      clock: any Clock<Duration> = TestClock()) async throws -> (GameViewController, ControlledCompiler, ShaderPipeline) {
         let (device, pipeline) = try await Self.controllerPipeline.value
         let compiler = ControlledCompiler()
         addTeardownBlock { await compiler.cancelAll() }
@@ -968,7 +984,7 @@ final class HolodeckTests: XCTestCase {
         }
     }
 
-    private func controlledRenderer() async throws -> (Renderer, ControlledCompiler, any MTLRenderPipelineState) {
+    private func controlledRenderer() async throws -> (Renderer, ControlledCompiler, ShaderPipeline) {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let pipeline = try await ShaderCompiler(device: device).pipeline(for: TestCatalog.initialShader)
         let compiler = ControlledCompiler()
@@ -991,11 +1007,11 @@ private actor ControlledCompiler: ShaderCompiling {
         let occurrence: Int
     }
     private var counts: [String: Int] = [:]
-    private var requests: [Request: CheckedContinuation<any MTLRenderPipelineState, any Error>] = [:]
+    private var requests: [Request: CheckedContinuation<ShaderPipeline, any Error>] = [:]
     private var waiters: [Request: [CheckedContinuation<Void, Never>]] = [:]
     private var canceled = false
 
-    func pipeline(for shader: any ShaderProgram) async throws -> any MTLRenderPipelineState {
+    func pipeline(for shader: any ShaderProgram) async throws -> ShaderPipeline {
         guard !canceled else { throw CancellationError() }
         counts[shader.id, default: 0] += 1
         let request = Request(id: shader.id, occurrence: counts[shader.id]!)
@@ -1015,7 +1031,7 @@ private actor ControlledCompiler: ShaderCompiling {
         await withCheckedContinuation { waiters[request, default: []].append($0) }
     }
 
-    func complete(_ id: String, occurrence: Int? = nil, pipeline: any MTLRenderPipelineState) {
+    func complete(_ id: String, occurrence: Int? = nil, pipeline: ShaderPipeline) {
         guard let request = pendingRequest(id, occurrence: occurrence) else { return }
         requests.removeValue(forKey: request)?.resume(returning: pipeline)
     }

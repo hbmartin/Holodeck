@@ -29,8 +29,8 @@ final class ShaderCompilerTests: XCTestCase {
         let firstPipeline = try await compiler.pipeline(for: first)
         let secondPipeline = try await compiler.pipeline(for: second)
         let cachedPipeline = try await compiler.pipeline(for: first)
-        XCTAssertFalse(firstPipeline === secondPipeline)
-        XCTAssertTrue(firstPipeline === cachedPipeline)
+        XCTAssertFalse(firstPipeline.state === secondPipeline.state)
+        XCTAssertTrue(firstPipeline.state === cachedPipeline.state)
     }
 
     func testActualPipelineInterfaceMismatchIsASourceDefect() throws {
@@ -63,6 +63,60 @@ final class ShaderCompilerTests: XCTestCase {
             XCTAssertTrue(ShaderCompilationError.isSourceDefect($0));XCTAssertTrue($0.localizedDescription.contains("color attachment"))
         }
     }
+    private func pipeline(_ entryPoints: String) throws -> ShaderPipeline {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let library = try device.makeLibrary(source: "#include <metal_stdlib>\nusing namespace metal;\n" + entryPoints, options: nil)
+        return try makeShaderPipeline(device: device, library: library, pixelFormat: .bgra8Unorm_srgb)
+    }
+
+    func testPipelineReportsWhetherTheProgramReadsInput() throws {
+        let legacy = """
+        vertex float4 vertexShader() { return float4(0, 0, 0, 1); }
+        fragment float4 fragmentShader() { return 1; }
+
+        """
+        XCTAssertFalse(try pipeline(legacy).acceptsInteraction)
+        XCTAssertTrue(try pipeline(legacy + "fragment float4 fragmentShaderWithInput() { return 1; }").acceptsInteraction)
+    }
+
+    /// Metal aborts the process instead of throwing when a pipeline uses an unspecialized function.
+    func testFunctionConstantsInEntryPointsAreSourceDefects() throws {
+        let required = "constant bool flag [[function_constant(0)]];\n"
+        let optional = required + "constant bool enabled = is_function_constant_defined(flag) ? flag : false;\n"
+        let vertex = "vertex float4 vertexShader() { return float4(0, 0, 0, 1); }\n"
+        let fragment = "fragment float4 fragmentShader() { return 1; }\n"
+        let sources = [
+            ("fragmentShaderWithInput", required + vertex + fragment + "fragment float4 fragmentShaderWithInput() { return flag ? 1 : 0; }"),
+            ("fragmentShaderWithInput", optional + vertex + fragment + "fragment float4 fragmentShaderWithInput() { return enabled ? 1 : 0; }"),
+            ("fragmentShader", required + vertex + "fragment float4 fragmentShader() { return flag ? 1 : 0; }"),
+            ("vertexShader", required + "vertex float4 vertexShader() { return float4(0, 0, 0, flag ? 1 : 2); }\n" + fragment)
+        ]
+        for (name, source) in sources {
+            XCTAssertThrowsError(try pipeline(source), name) { error in
+                guard case ShaderCompilationError.unusableFunction(name, _) = error else { return XCTFail("Unexpected error: \(error)") }
+                XCTAssertTrue(ShaderCompilationError.isSourceDefect(error))
+                XCTAssertTrue(error.localizedDescription.contains("flag"), error.localizedDescription)
+            }
+        }
+        // An unused constant doesn't affect the entry points.
+        XCTAssertNoThrow(try pipeline(required + vertex + fragment))
+    }
+
+    func testEntryPointWithTheWrongFunctionTypeIsASourceDefect() throws {
+        let vertex = "vertex float4 vertexShader() { return float4(0, 0, 0, 1); }\n"
+        let fragment = "fragment float4 fragmentShader() { return 1; }\n"
+        for (name, source) in [
+            ("fragmentShaderWithInput", vertex + fragment + "vertex float4 fragmentShaderWithInput() { return 0; }"),
+            ("fragmentShader", vertex + "kernel void fragmentShader() {}"),
+            ("vertexShader", "fragment float4 vertexShader() { return 1; }\n" + fragment)
+        ] {
+            XCTAssertThrowsError(try pipeline(source), name) { error in
+                guard case ShaderCompilationError.unusableFunction(name, _) = error else { return XCTFail("Unexpected error: \(error)") }
+                XCTAssertTrue(ShaderCompilationError.isSourceDefect(error))
+            }
+        }
+    }
+
     func testPipelineClassifierPreservesDiagnosticsAndDoesNotClassifyVendorCodesAlone() {
         for diagnostic in ["Fragment input(s) `user(color)` mismatching vertex shader output type(s) or not written by vertex shader",
                            "Link failed: fragment input vPos was not found in vertex shader outputs"] {

@@ -134,7 +134,7 @@ public final class ShaderRenderer<Program: ShaderProgram>: NSObject, MTKViewDele
     private let compiler: any ShaderCompiling
     private let now: @MainActor @Sendable () -> TimeInterval
     private weak var view: MTKView?
-    private var pipelineState: (any MTLRenderPipelineState)?
+    private var pipeline: ShaderPipeline?
     private var selectionRequest: UInt64 = 0
     private var clock = ShaderClock()
     private var isActive = false
@@ -145,6 +145,8 @@ public final class ShaderRenderer<Program: ShaderProgram>: NSObject, MTKViewDele
     private var resolution = SIMD2<Float>(1, 1)
     private var interaction = ShaderInteractionUniforms()
     public private(set) var activeProgram: Program?
+    /// Whether the active program reads ``ShaderInteractionUniforms``.
+    public var acceptsInteraction: Bool { pipeline?.acceptsInteraction == true }
 
     /// Called with the presentation timestamp and GPU milliseconds of each delivered frame.
     public var onPresentedFrame: (@MainActor @Sendable (Double, Double?) -> Void)?
@@ -503,7 +505,7 @@ public final class ShaderRenderer<Program: ShaderProgram>: NSObject, MTKViewDele
         do {
             let pipeline = try await compiler.pipeline(for: program)
             guard request == selectionRequest else { return false }
-            pipelineState = pipeline
+            self.pipeline = pipeline
             activeProgram = program
             interaction = ShaderInteractionUniforms()
             clock.reset(at: now(), running: isActive)
@@ -539,7 +541,7 @@ public final class ShaderRenderer<Program: ShaderProgram>: NSObject, MTKViewDele
     }
 
     public func draw(in view: MTKView) {
-        guard let pipelineState,
+        guard let pipelineState = pipeline?.state,
               let pass = view.currentRenderPassDescriptor,
               let drawable = view.currentDrawable,
               let commandBuffer = commandQueue.makeCommandBuffer(),

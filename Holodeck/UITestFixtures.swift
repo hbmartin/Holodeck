@@ -100,7 +100,7 @@ private actor HeldInitialShaderCompiler: ShaderCompiling {
         self.holdsInitial = holdsInitial
     }
 
-    func pipeline(for shader: any ShaderProgram) async throws -> any MTLRenderPipelineState {
+    func pipeline(for shader: any ShaderProgram) async throws -> ShaderPipeline {
         if shader.id == startupID {
             let isFirst = !receivedInitial
             receivedInitial = true

@@ -230,7 +230,7 @@ final class FrameCaptureTests: XCTestCase {
         let command = try XCTUnwrap(queue.makeCommandBuffer())
         let encoder = try XCTUnwrap(command.makeRenderCommandEncoder(descriptor: pass))
         var uniforms = ShaderUniforms(resolution: SIMD2(Float(width), Float(height)), time: 0)
-        encoder.setRenderPipelineState(pipeline)
+        encoder.setRenderPipelineState(pipeline.state)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<ShaderUniforms>.stride, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()

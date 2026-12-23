@@ -64,7 +64,7 @@ public final class OffscreenRenderer {
         self.width = width
         self.height = height
         bytesPerRow = width * bytesPerPixel
-        pipeline = try makeShaderPipeline(device: context.device, library: context.library, pixelFormat: pixelFormat)
+        pipeline = try makeShaderPipeline(device: context.device, library: context.library, pixelFormat: pixelFormat).state
         let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: pixelFormat, width: width, height: height, mipmapped: false)
         td.storageMode = .shared
         td.usage = [.renderTarget]

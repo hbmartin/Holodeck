@@ -4,7 +4,8 @@
 /// generated from `vertex_id`) and `fragmentShader`, which reads ``ShaderUniforms``
 /// from fragment buffer 0. An optional `fragmentShaderWithInput` uses the same
 /// buffer 0 and reads ``ShaderInteractionUniforms`` from fragment buffer 1.
-/// The runtime prefers the optional entry point when provided.
+/// The runtime prefers the optional entry point when provided. Entry points can't use
+/// Metal function constants, because the runtime doesn't specialize them.
 public protocol ShaderProgram: Sendable {
     /// Stable identity, combined with ``sourceHash`` to cache compiled pipelines.
     var id: String { get }

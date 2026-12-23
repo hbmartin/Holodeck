@@ -630,7 +630,7 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
     }
 
     private var acceptsShaderInput: Bool {
-        sceneIsActive && sceneIsForeground && unavailableMessage == nil && renderer?.activeShader != nil
+        sceneIsActive && sceneIsForeground && unavailableMessage == nil && renderer?.acceptsInteraction == true
             && !pickerIsVisible && presentedViewController == nil && requestsController?.blocksBrowsing != true
     }
 
