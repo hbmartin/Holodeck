@@ -981,14 +981,8 @@ class Worker:
 
     def drop_unpublished_commit(self, sha):
         # A push publishes every ancestor, so a discarded commit left on the branch would go out with the next request.
-        try:
-            self.fetch_main()
-        except (CleanupError, SupervisionError):
-            raise
-        except (OSError, OperationalError, subprocess.TimeoutExpired) as error:
-            # A successful push also updates the tracking ref, so discarding still works offline.
-            emit("log", text=f"Cannot contact origin while discarding {sha}: {error}")
-        if self.is_ancestor(sha, REMOTE_MAIN):
+        # Origin may have accepted a push without the reply arriving, so an unreachable origin stops here for recovery.
+        if self.confirm_publication(sha, expecting_publication=False):
             return
         base = self.checkpoint["base"]
         head, ref = self.git("rev-parse", "HEAD", "--symbolic-full-name", "HEAD").splitlines()

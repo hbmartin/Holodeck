@@ -1023,13 +1023,16 @@ else:
             self.assertTrue(self.worker_failure(worker)['recoveryRequired'])
         sha = worker.checkpoint['commitSHA']
         self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD').strip(), sha)
-        # The host names each request folder after its request.
+        self.name_job_after_request()
+        return sha
+
+    def name_job_after_request(self):
+        """The host names each request folder after its request, and discarding relies on it."""
         directory = self.base/self.request['id']
         self.job.rename(directory)
         self.job = directory
         owner = self.root/'.git/holodeck-request-owner.json'
         owner.write_text(json.dumps({**json.loads(owner.read_text()), 'directory': str(directory)}))
-        return sha
 
     def test_discard_keeps_an_unpublished_commit_out_of_later_pushes(self):
         self.request['prompt'] = 'new'
@@ -1054,12 +1057,43 @@ else:
         self.assertEqual(code, 0, events)
         self.assertNotIn(sha, self.git(self.remote, 'rev-list', 'main').split())
 
-    def test_discard_works_offline(self):
-        self.commit_without_publishing()
+    def assert_discard_waits_for_origin(self, sha, final_head):
+        self.git(self.root, 'remote', 'set-url', 'origin', self.base/'unreachable')
+        code, events = self.run_worker(mode='discard')
+        self.assertEqual(code, 1, events)
+        self.assertTrue(events[-1]['recoveryRequired'])
+        self.assertIn('Retry Recovery', events[-1]['message'])
+        self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD').strip(), sha)
+
+        self.git(self.root, 'remote', 'set-url', 'origin', self.remote)
+        code, events = self.run_worker(mode='discard')
+        self.assertEqual(code, 0, events)
+        self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD').strip(), final_head)
+
+    def test_offline_discard_removes_an_unpublished_commit_once_origin_returns(self):
+        self.assert_discard_waits_for_origin(self.commit_without_publishing(), self.base_sha)
+
+    def test_offline_discard_keeps_a_commit_whose_push_reply_was_lost(self):
+        sha = self.commit_without_publishing()
+        # The push reached origin, but the reply never updated origin/main in this checkout.
+        self.git(self.base, 'clone', self.root, self.base/'other')
+        self.git(self.base/'other', 'push', self.remote, sha + ':refs/heads/main')
+        self.assert_discard_waits_for_origin(sha, sha)
+
+        # The branch still matches origin/main, so the next request can start.
+        worker = worker_module.Worker(self.config, self.job)
+        worker.require_current_main()
+
+    def test_discard_without_a_commit_works_offline(self):
+        worker = worker_module.Worker(self.config, self.job)
+        with patch.object(worker, 'prepare_publication', side_effect=worker_module.CleanupError('Interrupted preparation')):
+            self.assertTrue(self.worker_failure(worker)['recoveryRequired'])
+        self.name_job_after_request()
         self.git(self.root, 'remote', 'set-url', 'origin', self.base/'unreachable')
         code, events = self.run_worker(mode='discard')
         self.assertEqual(code, 0, events)
         self.assertEqual(self.git(self.root, 'rev-parse', 'HEAD').strip(), self.base_sha)
+        self.assertEqual(self.git(self.root, 'status', '--porcelain'), '')
 
     def test_discard_keeps_a_published_commit(self):
         sha = self.commit_without_publishing()
