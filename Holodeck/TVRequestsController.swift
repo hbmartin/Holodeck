@@ -141,7 +141,7 @@ final class TVRequestsController {
         inputDelegate.onEnd = { [weak self] reason in self?.inputEnded(reason) }
         presenter.view.addSubview(input)
         ticker = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.displayProgress() }
+            Task { @MainActor [weak self] in self?.displayProgress() }
         }
         renderer.onDisplayCadence = { [weak self] target in
             self?.monitor.setTargetFramesPerSecond(target, at: ProcessInfo.processInfo.systemUptime)

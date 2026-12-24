@@ -63,7 +63,10 @@ private final class ContinuityCamera: NSObject, PhotoCamera, AVContinuityDeviceP
     func start(presenting presenter: UIViewController) async throws -> Bool {
         // The person can leave before this runs, and nothing would close a picker opened after that.
         try Task.checkCancellation()
-        if device?.isConnected == true, runner.session.isRunning { return true }
+        if device?.isConnected == true, runner.session.isRunning {
+            guard !runner.session.isInterrupted else { throw PhotoCameraError.unavailable }
+            return true
+        }
         // Without permission, connecting a device would lead nowhere.
         let authorization = AVCaptureDevice.authorizationStatus(for: .video)
         guard authorization != .denied, authorization != .restricted else { throw PhotoCameraError.denied }
@@ -78,21 +81,21 @@ private final class ContinuityCamera: NSObject, PhotoCamera, AVContinuityDeviceP
         try Task.checkCancellation()
         stopObserving()
         device = nil
-        try await runner.use(camera)
+        try await runner.use(camera.uniqueID)
         try Task.checkCancellation()
         device = camera
         observe(camera)
         await runner.start()
         try Task.checkCancellation()
         // The device can leave before its notifications are observed.
-        guard runner.session.isRunning, camera.isConnected else { throw PhotoCameraError.unavailable }
+        guard runner.session.isRunning, !runner.session.isInterrupted, camera.isConnected else { throw PhotoCameraError.unavailable }
         return true
     }
 
     func capture() async throws -> Data {
         guard receiver == nil else { throw PhotoCameraError.captureFailed }
         // Capturing without an active connection raises an exception.
-        guard let connection = runner.output.connection(with: .video), connection.isEnabled, connection.isActive else {
+        guard !runner.session.isInterrupted, let connection = runner.output.connection(with: .video), connection.isEnabled, connection.isActive else {
             throw device?.isConnected == true ? PhotoCameraError.captureFailed : .disconnected
         }
         if let angle = rotation?.videoRotationAngleForHorizonLevelCapture, connection.isVideoRotationAngleSupported(angle) {
@@ -121,11 +124,12 @@ private final class ContinuityCamera: NSObject, PhotoCamera, AVContinuityDeviceP
         let rotation = AVCaptureDevice.RotationCoordinator(device: camera, previewLayer: previewView.previewLayer)
         self.rotation = rotation
         rotationObservation = rotation.observe(\.videoRotationAngleForHorizonLevelPreview, options: [.initial, .new]) { [weak self] _, _ in
-            Task { @MainActor in self?.levelPreview() }
+            Task { @MainActor [weak self] in self?.levelPreview() }
         }
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(cameraStopped), name: AVCaptureDevice.wasDisconnectedNotification, object: camera)
         center.addObserver(self, selector: #selector(cameraStopped), name: AVCaptureSession.runtimeErrorNotification, object: runner.session)
+        center.addObserver(self, selector: #selector(cameraStopped), name: AVCaptureSession.wasInterruptedNotification, object: runner.session)
     }
 
     private func stopObserving() {
@@ -189,9 +193,14 @@ nonisolated private final class CaptureSessionRunner: @unchecked Sendable {
     let output = AVCapturePhotoOutput()
     private let queue = DispatchQueue(label: "me.haroldmartin.Holodeck.photo-camera")
 
-    func use(_ camera: AVCaptureDevice) async throws {
+    func use(_ uniqueID: String) async throws {
         try await withCheckedThrowingContinuation { continuation in
-            queue.async { [self] in continuation.resume(with: Result { try configure(for: camera) }) }
+            queue.async { [self] in
+                continuation.resume(with: Result {
+                    guard let camera = AVCaptureDevice(uniqueID: uniqueID), camera.isConnected else { throw PhotoCameraError.disconnected }
+                    try configure(for: camera)
+                })
+            }
         }
     }
     private func configure(for camera: AVCaptureDevice) throws {

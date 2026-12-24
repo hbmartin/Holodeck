@@ -181,6 +181,10 @@ public actor LocalCatalogClient {
         guard state.requestsSupported, let saved = pairing, let token = saved.token, connection != nil else {
             throw ShaderRequestError.unavailable("Connect to a configured Holodeck Mac to submit requests.")
         }
+        let bytes = try JSONEncoder().encode(payload)
+        guard bytes.count <= LocalProtocol.maximumPayload else {
+            throw ShaderRequestError.unavailable("This request exceeds 8 MiB. Try a smaller scene or send the request without a photo.")
+        }
         let generation = requestGeneration
         let channel: any LocalRequestConnection
         if let existing = requestConnection { channel = existing }
@@ -212,7 +216,7 @@ public actor LocalCatalogClient {
             } catch { if requestGeneration == generation { stopRequestChannel() }; throw error }
         }
         do {
-            let response = try await channel.exchange(LocalPacket(message: LocalMessage(operation: operation), payload: try JSONEncoder().encode(payload)))
+            let response = try await channel.exchange(LocalPacket(message: LocalMessage(operation: operation), payload: bytes))
             if response.message.error == "requestError" { throw ShaderRequestError.unavailable(response.message.requestMessage ?? "Request failed") }
             try check(response)
             return try JSONDecoder().decode(ShaderRequestControlReply.self, from: response.payload)

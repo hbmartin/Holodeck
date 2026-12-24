@@ -285,6 +285,56 @@ final class ShaderRequestTests: XCTestCase {
             XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appendingPathComponent("request.json").path))
         }
     }
+    func testInterruptedSubmissionCannotAttachAnOrphanPhotoToANewRequest() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let request = ShaderRequest(prompt: "Make it warmer", context: try context())
+        let job = root.appendingPathComponent(request.id.uuidString)
+        let file = job.appendingPathComponent("photo.jpg")
+        let photo = try RequestPhoto.encode(XCTUnwrap(request.context).screenshot)
+        // The process died after replacing both files but before committing the journal.
+        try FileManager.default.createDirectory(at: job, withIntermediateDirectories: true)
+        try JSONEncoder().encode(request).write(to: job.appendingPathComponent("request.json"))
+        try photo.write(to: file)
+        let host = try await service(root)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+
+        // Exercise the admission guard independently of the startup sweep.
+        try photo.write(to: file)
+        for _ in 0..<2 {
+            _ = try await host.control(operation: "requestSubmit", payload: .init(request: request), deviceID: "TV-A")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        }
+    }
+
+    func testLateRetriesCheckPhotoIdentityAfterCleanupAndRestart() async throws {
+        let context = try context()
+        let photo = try RequestPhoto.encode(context.screenshot)
+        for original in [nil, photo] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+            let host = try await service(root)
+            let request = ShaderRequest(prompt: "Like this", context: context, photo: original)
+            _ = try await host.control(operation: "requestSubmit", payload: .init(request: request), deviceID: "TV-A")
+            try await host.cancelQueued(request.id)
+            let file = root.appendingPathComponent(request.id.uuidString).appendingPathComponent("photo.jpg")
+            try await waitFor { !FileManager.default.fileExists(atPath: file.path) }
+            let restarted = try await service(root)
+            for candidate in [nil, photo, photo + Data([0])] {
+                var retry = request
+                retry.photo = candidate
+                do {
+                    let reply = try await restarted.control(operation: "requestSubmit", payload: .init(request: retry), deviceID: "TV-A")
+                    XCTAssertTrue(candidate == original)
+                    XCTAssertEqual(reply.jobs.first?.stage, .cancelled)
+                } catch ShaderRequestError.invalidRequest {
+                    XCTAssertTrue(candidate != original)
+                }
+                XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+            }
+        }
+    }
+
     func testARetryCannotAddAPhotoToAnAcceptedRequest() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }

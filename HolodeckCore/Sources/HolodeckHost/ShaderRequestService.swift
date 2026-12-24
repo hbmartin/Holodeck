@@ -220,9 +220,16 @@ public actor ShaderRequestService {
         var retirementPending = false
         let priorStage: ShaderRequestStatus.Stage
     }
+    // A missing identity denotes an older journal. An empty identity denotes a text-only request.
+    private struct PhotoIdentity: Codable, Sendable, Equatable {
+        let digest: String?
+
+        init(_ photo: Data?) { digest = photo.map(CatalogHash.sha256) }
+    }
     private struct Record: Codable, Sendable, Equatable {
         var status: ShaderRequestStatus
         var configuration: ShaderRequestConfiguration
+        var photoIdentity: PhotoIdentity?
         var revoked = false
         var deliveryNonce: String?
         var cleanupPending: Bool?
@@ -1567,6 +1574,7 @@ public actor ShaderRequestService {
         do {
             try await inspectStorage()
             try await reloadAcceptedMetadata()
+            removeOrphanedPhotos()
         } catch {
             if error is MetadataIssue { publishMetadataIssue(error, file: directory.path) }
             else { publishStorageFault(error) }
@@ -4151,9 +4159,16 @@ public actor ShaderRequestService {
                 guard existing.status.deviceID == deviceID else { throw ShaderRequestError.notFound }
                 let original = try JSONDecoder().decode(ShaderRequest.self, from: Data(contentsOf: folder(request.id).appendingPathComponent("request.json")))
                 guard original == stored else { throw ShaderRequestError.invalidRequest }
-                // A late retry still matches after the finished request's photo is removed.
-                let saved = try? Data(contentsOf: photo)
-                guard saved == request.photo || (saved == nil && existing.status.stage.terminal) else { throw ShaderRequestError.invalidRequest }
+                if let identity = existing.photoIdentity {
+                    guard identity == PhotoIdentity(request.photo) else { throw ShaderRequestError.invalidRequest }
+                    if existing.status.stage.terminal { return StorageProposal() }
+                }
+                // Older journals can only verify a photo while its bytes still exist.
+                if RequestProcessIdentity.evidenceExists(photo) {
+                    guard let bytes = request.photo, try Data(contentsOf: photo) == bytes else { throw ShaderRequestError.invalidRequest }
+                } else if request.photo != nil {
+                    throw ShaderRequestError.invalidRequest
+                }
                 return StorageProposal()
             }
             if acceptedPerformanceID(request, deviceID: deviceID) != nil { return StorageProposal() }
@@ -4161,7 +4176,12 @@ public actor ShaderRequestService {
                 throw ShaderRequestError.unavailable(isLocal ? "This Mac already has a request in progress." : "This TV already has a manual request in progress.")
             }
             var lightweight = stored; lightweight.context?.source = ""; lightweight.context?.screenshot = Data()
-            let record = Record(status: ShaderRequestStatus(request: lightweight, deviceID: deviceID), configuration: configuration)
+            // Never let a new request inherit an uncommitted photo, even if startup cleanup failed.
+            if RequestProcessIdentity.evidenceExists(photo) {
+                try removeOrphanedPhoto(in: folder(request.id), id: request.id)
+            }
+            let record = Record(status: ShaderRequestStatus(request: lightweight, deviceID: deviceID), configuration: configuration,
+                                photoIdentity: PhotoIdentity(request.photo))
             var files = [RequestPersistence.File(url: folder(request.id).appendingPathComponent("request.json"), value: stored)]
             if let bytes = request.photo { files.append(.init(url: photo, bytes: bytes)) }
             return StorageProposal(records: [request.id: record], files: files)
@@ -4216,6 +4236,25 @@ public actor ShaderRequestService {
                                         message: blocker ?? (configuration.enabled ? "Ready for shader requests" : setupMessage), jobs: jobs,
                                         publicationRevision: await catalog.publicationRevisionValue())
     }
+    // A crash can leave request files on disk before the journal replacement.
+    private func removeOrphanedPhotos() {
+        guard let children = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else { return }
+        for child in children {
+            guard let id = UUID(uuidString: child.lastPathComponent), records[id] == nil,
+                  RequestProcessIdentity.evidenceExists(child.appendingPathComponent(RequestPhoto.filename)) else { continue }
+            try? removeOrphanedPhoto(in: child, id: id)
+        }
+    }
+
+    private func removeOrphanedPhoto(in job: URL, id: UUID) throws {
+        guard records[id] == nil, activeID != id, recoveryID != id,
+              try job.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false,
+              !Self.hasProcessEvidence(job), recovery.entries[RequestPaths.canonical(job)] == nil,
+              !recovery.entries.values.contains(where: { $0.requestID == id }),
+              !detachedOwners.contains(where: { $0.requestID == id }) else { throw ShaderRequestError.invalidRequest }
+        try RequestJournalWriter.remove(job.appendingPathComponent(RequestPhoto.filename))
+    }
+
     /// A photo is needed only while its request runs. Every wakeup, including startup, retries an unfinished removal.
     private func removeFinishedPhotos() {
         let finished = records.filter { $0.value.status.stage.terminal && $0.key != activeID }.map(\.key)
