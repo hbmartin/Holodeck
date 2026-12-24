@@ -1,4 +1,5 @@
 import XCTest
+import AVFoundation
 import CoreLocation
 import MetalKit
 import Network
@@ -2315,6 +2316,30 @@ extension HolodeckTests {
         XCTAssertEqual(camera.captures, 2)
         XCTAssertEqual(camera.stops, 1)
         XCTAssertEqual(results(), [try RequestPhoto.encode(camera.picture)])
+    }
+
+    func testPhotoSessionIsReplacedAfterClosingOrRuntimeFailure() async throws {
+        let camera = ContinuityCamera()
+        defer { camera.stop() }
+        let first = camera.prepareSession()
+        XCTAssertTrue(camera.prepareSession() === first)
+        // A queued runtime error from the old session must not retire the reopened one.
+        NotificationCenter.default.post(name: AVCaptureSession.runtimeErrorNotification, object: first.session)
+        camera.stop()
+        let reopened = camera.prepareSession()
+        XCTAssertFalse(first.session === reopened.session)
+
+        var failures = 0
+        camera.onDisconnect = { failures += 1 }
+        await Task.yield()
+        XCTAssertEqual(failures, 0)
+        XCTAssertTrue(camera.prepareSession() === reopened)
+        NotificationCenter.default.post(name: AVCaptureSession.runtimeErrorNotification, object: reopened.session)
+        try await waitUntil("runtime error reaches the camera") { failures == 1 }
+        let retry = camera.prepareSession()
+        XCTAssertFalse(retry.session === reopened.session)
+        XCTAssertFalse(retry.output === reopened.output)
+        XCTAssertTrue(camera.prepareSession() === retry)
     }
 
     func testPhotoResumeWaitsForPendingPicker() async throws {

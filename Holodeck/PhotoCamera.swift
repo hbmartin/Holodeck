@@ -45,13 +45,14 @@ nonisolated private enum PhotoCameraKey: DependencyKey {
     static let testValue: @MainActor @Sendable () -> (any PhotoCamera)? = { nil }
 }
 
-private final class ContinuityCamera: NSObject, PhotoCamera, AVContinuityDevicePickerViewControllerDelegate {
+final class ContinuityCamera: NSObject, PhotoCamera, AVContinuityDevicePickerViewControllerDelegate {
     var onDisconnect: (() -> Void)?
     var onInterruptionChanged: ((Bool) -> Void)?
-    private lazy var runner = CaptureSessionRunner()
+    // Replacement sessions must wait for the previous session to release the device.
+    private let sessionQueue = DispatchQueue(label: "me.haroldmartin.Holodeck.photo-camera")
+    private var runner: CaptureSessionRunner?
     private lazy var previewView: CameraPreviewView = {
         let view = CameraPreviewView()
-        view.previewLayer.session = runner.session
         view.previewLayer.videoGravity = .resizeAspect
         return view
     }()
@@ -67,16 +68,16 @@ private final class ContinuityCamera: NSObject, PhotoCamera, AVContinuityDeviceP
     func start(presenting presenter: UIViewController) async throws -> Bool {
         // The person can leave before this runs, and nothing would close a picker opened after that.
         try Task.checkCancellation()
-        if let device, device.isConnected {
-            return try await startConfiguredSession(for: device)
+        if let runner, let device, device.isConnected {
+            return try await startConfiguredSession(runner, for: device)
         }
         // A disconnected device can still send session notifications over the picker.
-        stopObserving()
-        device = nil
+        let previousCamera = device
+        retireSession()
         // Without permission, connecting a device would lead nowhere.
         let authorization = AVCaptureDevice.authorizationStatus(for: .video)
         guard authorization != .denied, authorization != .restricted else { throw PhotoCameraError.denied }
-        var camera = AVCaptureDevice.systemPreferredCamera
+        var camera = previousCamera?.isConnected == true ? previousCamera : AVCaptureDevice.systemPreferredCamera
         if camera?.isConnected != true {
             await pickDevice(presenting: presenter)
             try Task.checkCancellation()
@@ -85,29 +86,45 @@ private final class ContinuityCamera: NSObject, PhotoCamera, AVContinuityDeviceP
         guard let camera, camera.isConnected else { return false }
         guard await AVCaptureDevice.requestAccess(for: .video) else { throw PhotoCameraError.denied }
         try Task.checkCancellation()
+        let runner = prepareSession()
         try await runner.use(camera.uniqueID)
         try Task.checkCancellation()
+        guard runner === self.runner else { throw PhotoCameraError.unavailable }
+        previewView.previewLayer.session = runner.session
         device = camera
-        observe(camera)
-        return try await startConfiguredSession(for: camera)
+        observe(camera, session: runner.session)
+        return try await startConfiguredSession(runner, for: camera)
     }
 
-    private func startConfiguredSession(for camera: AVCaptureDevice) async throws -> Bool {
+    func prepareSession() -> CaptureSessionRunner {
+        if let runner { return runner }
+        let runner = CaptureSessionRunner(queue: sessionQueue)
+        self.runner = runner
+        NotificationCenter.default.addObserver(self, selector: #selector(cameraStopped),
+                                               name: AVCaptureSession.runtimeErrorNotification, object: runner.session)
+        return runner
+    }
+
+    private func startConfiguredSession(_ runner: CaptureSessionRunner, for camera: AVCaptureDevice) async throws -> Bool {
         guard !runner.session.isInterrupted else { throw PhotoCameraError.interrupted }
         if !runner.session.isRunning { await runner.start() }
         try Task.checkCancellation()
         // The device can leave before its notifications are observed.
         guard camera.isConnected else { throw PhotoCameraError.disconnected }
         guard !runner.session.isInterrupted else { throw PhotoCameraError.interrupted }
-        guard runner.session.isRunning else { throw PhotoCameraError.unavailable }
+        guard runner === self.runner else { throw PhotoCameraError.unavailable }
+        guard runner.session.isRunning else {
+            retireSession(keeping: camera)
+            throw PhotoCameraError.unavailable
+        }
         return true
     }
 
     func capture() async throws -> Data {
-        guard receiver == nil else { throw PhotoCameraError.captureFailed }
+        guard let runner, receiver == nil else { throw PhotoCameraError.captureFailed }
         // Capturing without an active connection raises an exception.
         guard !runner.session.isInterrupted else { throw PhotoCameraError.interrupted }
-        guard let connection = runner.output.connection(with: .video), connection.isEnabled, connection.isActive else {
+        guard runner.session.isRunning, let connection = runner.output.connection(with: .video), connection.isEnabled, connection.isActive else {
             throw device?.isConnected == true ? PhotoCameraError.captureFailed : .disconnected
         }
         if let angle = rotation?.videoRotationAngleForHorizonLevelCapture, connection.isVideoRotationAngleSupported(angle) {
@@ -115,7 +132,7 @@ private final class ContinuityCamera: NSObject, PhotoCamera, AVContinuityDeviceP
         }
         let receiver = PhotoReceiver()
         self.receiver = receiver
-        defer { self.receiver = nil }
+        defer { if self.receiver === receiver { self.receiver = nil } }
         runner.output.capturePhoto(with: AVCapturePhotoSettings(), delegate: receiver)
         var picture: Data?
         do {
@@ -131,30 +148,37 @@ private final class ContinuityCamera: NSObject, PhotoCamera, AVContinuityDeviceP
     }
 
     func stop() {
-        stopObserving()
         pickerDidClose()
-        receiver?.finish(CancellationError())
-        device = nil
-        runner.stop()
+        pickedDevice = nil
+        retireSession()
     }
 
-    private func observe(_ camera: AVCaptureDevice) {
+    private func observe(_ camera: AVCaptureDevice, session: AVCaptureSession) {
         let rotation = AVCaptureDevice.RotationCoordinator(device: camera, previewLayer: previewView.previewLayer)
         self.rotation = rotation
-        rotationObservation = rotation.observe(\.videoRotationAngleForHorizonLevelPreview, options: [.initial, .new]) { [weak self] _, _ in
+        rotationObservation = rotation.observe(\.videoRotationAngleForHorizonLevelPreview, options: [.initial, .new]) { @Sendable [weak self] _, _ in
             Task { @MainActor [weak self] in self?.levelPreview() }
         }
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(cameraStopped), name: AVCaptureDevice.wasDisconnectedNotification, object: camera)
-        center.addObserver(self, selector: #selector(cameraStopped), name: AVCaptureSession.runtimeErrorNotification, object: runner.session)
-        center.addObserver(self, selector: #selector(interruptionChanged), name: AVCaptureSession.wasInterruptedNotification, object: runner.session)
-        center.addObserver(self, selector: #selector(interruptionChanged), name: AVCaptureSession.interruptionEndedNotification, object: runner.session)
+        center.addObserver(self, selector: #selector(interruptionChanged), name: AVCaptureSession.wasInterruptedNotification, object: session)
+        center.addObserver(self, selector: #selector(interruptionChanged), name: AVCaptureSession.interruptionEndedNotification, object: session)
     }
 
-    private func stopObserving() {
+    private func retireSession(keeping camera: AVCaptureDevice? = nil) {
         NotificationCenter.default.removeObserver(self)
         rotationObservation = nil
         rotation = nil
+        receiver?.finish(CancellationError())
+        receiver = nil
+        device = camera
+        if let runner {
+            runner.stop { [weak self] in
+                guard let self, self.previewView.previewLayer.session === runner.session else { return }
+                self.previewView.previewLayer.session = nil
+            }
+            self.runner = nil
+        }
     }
 
     private func levelPreview() {
@@ -165,18 +189,27 @@ private final class ContinuityCamera: NSObject, PhotoCamera, AVContinuityDeviceP
 
     /// Notifications can arrive on any thread.
     @objc nonisolated private func interruptionChanged(_ notification: Notification) {
+        guard let session = notification.object as? AVCaptureSession else { return }
+        let identifier = ObjectIdentifier(session)
         let began = notification.name == AVCaptureSession.wasInterruptedNotification
         Task { @MainActor in
-            guard self.device != nil else { return }
+            guard let runner = self.runner, ObjectIdentifier(runner.session) == identifier else { return }
             // Even if both notifications queued while suspended, cancel the old countdown.
             if began { self.onInterruptionChanged?(true) }
-            if !self.runner.session.isInterrupted { self.onInterruptionChanged?(false) }
+            if !runner.session.isInterrupted { self.onInterruptionChanged?(false) }
         }
     }
 
-    @objc nonisolated private func cameraStopped() {
+    @objc nonisolated private func cameraStopped(_ notification: Notification) {
+        guard let object = notification.object else { return }
+        let identifier = ObjectIdentifier(object as AnyObject)
         Task { @MainActor in
-            guard self.device != nil else { return }
+            guard let runner = self.runner else { return }
+            let camera = self.device
+            guard ObjectIdentifier(runner.session) == identifier ||
+                    (camera.map(ObjectIdentifier.init) == identifier && camera?.isConnected == false) else { return }
+            // A runtime error invalidates the session, but the phone may still be paired.
+            self.retireSession(keeping: camera)
             self.onDisconnect?()
         }
     }
@@ -217,10 +250,12 @@ private final class ContinuityCamera: NSObject, PhotoCamera, AVContinuityDeviceP
 
 /// Changes the capture session in order on a background queue. These calls block their caller, and starting
 /// or stopping the session while it is being configured raises an exception.
-nonisolated private final class CaptureSessionRunner: @unchecked Sendable {
+nonisolated final class CaptureSessionRunner: @unchecked Sendable {
     let session = AVCaptureSession()
     let output = AVCapturePhotoOutput()
-    private let queue = DispatchQueue(label: "me.haroldmartin.Holodeck.photo-camera")
+    private let queue: DispatchQueue
+
+    init(queue: DispatchQueue) { self.queue = queue }
 
     func use(_ uniqueID: String) async throws {
         try await withCheckedThrowingContinuation { continuation in
@@ -252,7 +287,12 @@ nonisolated private final class CaptureSessionRunner: @unchecked Sendable {
             }
         }
     }
-    func stop() { queue.async { [self] in session.stopRunning() } }
+    func stop(completion: @escaping @MainActor @Sendable () -> Void) {
+        queue.async { [self] in
+            session.stopRunning()
+            DispatchQueue.main.async(execute: completion)
+        }
+    }
 }
 
 /// Receives one picture on the photo output's own queue.

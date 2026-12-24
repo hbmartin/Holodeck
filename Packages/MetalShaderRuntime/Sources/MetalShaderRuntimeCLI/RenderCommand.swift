@@ -3,16 +3,18 @@ import Foundation
 import Metal
 import MetalShaderRuntime
 
-/// `render SOURCE OUTPUT [--width N --height N --time SECONDS --day-seconds N --year-fraction N --sun-altitude RAD --sun-azimuth RAD]`: renders one frame of a
+/// `render SOURCE OUTPUT [--width N --height N --time SECONDS --day-seconds N --year-fraction N --sun-altitude RAD --sun-azimuth RAD] [--report-environment]`: renders one frame of a
 /// Metal source library offscreen and writes it as an sRGB PNG.
 public enum RenderCommand {
     /// - Parameter usage: The error to throw when the arguments do not match the command.
     public static func run(arguments args: [String], usage: () -> any Error) throws {
-        guard args.count >= 2, (args.count - 2) % 2 == 0 else { throw usage() }
+        let reportEnvironment = args.count > 2 && args.last == "--report-environment"
+        let end = reportEnvironment ? args.count - 1 : args.count
+        guard end >= 2, (end - 2) % 2 == 0 else { throw usage() }
         var width = 1280, height = 720
         var time: Float = 3
         var environment = ShaderEnvironmentUniforms.preview
-        for index in stride(from: 2, to: args.count, by: 2) {
+        for index in stride(from: 2, to: end, by: 2) {
             func number(in range: ClosedRange<Float>) throws -> Float {
                 guard let value = Float(args[index + 1]), range.contains(value) else {
                     throw ShaderRuntimeError("Invalid value for \(args[index])")
@@ -43,6 +45,7 @@ public enum RenderCommand {
         let frame = try renderer.render(time: time, environment: environment)
         try ShaderPNG.encode(pixels: frame.pixels, bytesPerRow: frame.bytesPerRow, width: width, height: height)
             .write(to: URL(fileURLWithPath: args[1]), options: .atomic)
+        if reportEnvironment { print("readsEnvironment=\(renderer.readsEnvironment)") }
     }
 }
 #endif

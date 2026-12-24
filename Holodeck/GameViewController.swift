@@ -722,9 +722,10 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
     /// Returns to the Gallery, then opens the keyboard if there is a photo to describe.
     private func closePhotoCapture(using photo: Data?) {
         let resume = { [self] in
+            // tvOS restores the control that held focus when the keyboard opened.
+            restoreControlFocus(to: newShaderButton)
             if let photo { requestsController?.compose(photo: photo) }
             if pickerIsVisible, requestsController?.isTyping == true { returnFocusButton = newShaderButton }
-            else { restoreControlFocus(to: newShaderButton) }
         }
         // UIKit may have dismissed the camera already.
         if presentedViewController == nil { resume() } else { dismiss(animated: true, completion: resume) }

@@ -45,6 +45,7 @@ public struct RenderedFrame: Sendable {
 }
 
 public final class OffscreenRenderer {
+    public let readsEnvironment: Bool
     private let context: MetalContext
     private let pipeline: MTLRenderPipelineState
     private let texture: MTLTexture
@@ -64,7 +65,9 @@ public final class OffscreenRenderer {
         self.width = width
         self.height = height
         bytesPerRow = width * bytesPerPixel
-        pipeline = try makeShaderPipeline(device: context.device, library: context.library, pixelFormat: pixelFormat).state
+        let compiled = try makeShaderPipeline(device: context.device, library: context.library, pixelFormat: pixelFormat)
+        pipeline = compiled.state
+        readsEnvironment = compiled.readsEnvironment
         let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: pixelFormat, width: width, height: height, mipmapped: false)
         td.storageMode = .shared
         td.usage = [.renderTarget]

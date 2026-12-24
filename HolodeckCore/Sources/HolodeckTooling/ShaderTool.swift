@@ -17,7 +17,7 @@ public enum ShaderTool {
     }
 
     private static func usage() -> ShaderRuntimeError {
-        ShaderRuntimeError("Usage: holodeck-shader-tool --version | library info|artifact-info|validate|assemble|render ... [--python ABSOLUTE_PATH] | render SOURCE OUTPUT [--width N --height N --time SECONDS --day-seconds N --year-fraction N --sun-altitude RAD --sun-azimuth RAD] | probe render|compute SOURCE SAMPLES_JSON RESULT_JSON")
+        ShaderRuntimeError("Usage: holodeck-shader-tool --version | library info|artifact-info|validate|assemble|render ... [--python ABSOLUTE_PATH] | render SOURCE OUTPUT [--width N --height N --time SECONDS --day-seconds N --year-fraction N --sun-altitude RAD --sun-azimuth RAD] [--report-environment] | probe render|compute SOURCE SAMPLES_JSON RESULT_JSON")
     }
 }
 #endif
