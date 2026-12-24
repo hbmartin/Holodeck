@@ -221,7 +221,7 @@ final class HolodeckUITests: XCTestCase {
         remote.press(.select)
         waitForKeyboard(in: app)
         app.typeText("\n")
-        let sent = app.staticTexts.matching(NSPredicate(format: "label ENDSWITH %@", "\nCreate a new scene inspired by this photo.")).firstMatch
+        let sent = app.staticTexts.matching(NSPredicate(format: "label ENDSWITH %@", "Create a new scene inspired by this photo.")).firstMatch
         XCTAssertTrue(sent.waitForExistence(timeout: 5), app.debugDescription)
         openPickerAfterCompletion(in: app)
     }
