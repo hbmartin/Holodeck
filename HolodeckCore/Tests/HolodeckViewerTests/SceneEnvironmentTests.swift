@@ -54,6 +54,9 @@ final class SceneEnvironmentTests: XCTestCase {
     @MainActor func testCityFallbackAndSouthernSeasons() {
         let noon = date("2026-06-21T12:00:00Z")
         let zone = TimeZone(identifier: "Australia/Sydney")!
+        let pacific = EnvironmentCache.fallback(for: TimeZone(identifier: "US/Pacific")!, at: noon)
+        XCTAssertEqual(pacific.latitude, 34.05, accuracy: 0.02)
+        XCTAssertEqual(pacific, EnvironmentCache.fallback(for: TimeZone(identifier: "America/Los_Angeles")!, at: noon))
         let city = EnvironmentCache.fallback(for: zone, at: noon)
         XCTAssertEqual(city.latitude, -33.87, accuracy: 0.01)
         XCTAssertEqual(city.longitude, 151.22, accuracy: 0.01)
