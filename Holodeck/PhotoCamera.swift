@@ -45,7 +45,6 @@ nonisolated private enum PhotoCameraKey: DependencyKey {
 private final class ContinuityCamera: NSObject, PhotoCamera, AVContinuityDevicePickerViewControllerDelegate {
     var onDisconnect: (() -> Void)?
     private lazy var runner = CaptureSessionRunner()
-    private lazy var output = AVCapturePhotoOutput()
     private lazy var previewView: CameraPreviewView = {
         let view = CameraPreviewView()
         view.previewLayer.session = runner.session
@@ -75,17 +74,23 @@ private final class ContinuityCamera: NSObject, PhotoCamera, AVContinuityDeviceP
         guard let camera, camera.isConnected else { return false }
         guard await AVCaptureDevice.requestAccess(for: .video) else { throw PhotoCameraError.denied }
         try Task.checkCancellation()
-        try use(camera)
+        stopObserving()
+        device = nil
+        try await runner.use(camera)
+        try Task.checkCancellation()
+        device = camera
+        observe(camera)
         await runner.start()
         try Task.checkCancellation()
-        guard runner.session.isRunning else { throw PhotoCameraError.unavailable }
+        // The device can leave before its notifications are observed.
+        guard runner.session.isRunning, camera.isConnected else { throw PhotoCameraError.unavailable }
         return true
     }
 
     func capture() async throws -> Data {
         guard receiver == nil else { throw PhotoCameraError.captureFailed }
         // Capturing without an active connection raises an exception.
-        guard let connection = output.connection(with: .video), connection.isEnabled, connection.isActive else {
+        guard let connection = runner.output.connection(with: .video), connection.isEnabled, connection.isActive else {
             throw device?.isConnected == true ? PhotoCameraError.captureFailed : .disconnected
         }
         if let angle = rotation?.videoRotationAngleForHorizonLevelCapture, connection.isVideoRotationAngleSupported(angle) {
@@ -94,7 +99,7 @@ private final class ContinuityCamera: NSObject, PhotoCamera, AVContinuityDeviceP
         let receiver = PhotoReceiver()
         self.receiver = receiver
         defer { self.receiver = nil }
-        output.capturePhoto(with: AVCapturePhotoSettings(), delegate: receiver)
+        runner.output.capturePhoto(with: AVCapturePhotoSettings(), delegate: receiver)
         var picture: Data?
         for try await data in receiver.pictures { picture = data }
         try Task.checkCancellation()
@@ -110,22 +115,7 @@ private final class ContinuityCamera: NSObject, PhotoCamera, AVContinuityDeviceP
         runner.stop()
     }
 
-    private func use(_ camera: AVCaptureDevice) throws {
-        stopObserving()
-        device = nil
-        let session = runner.session
-        session.beginConfiguration()
-        defer { session.commitConfiguration() }
-        for input in session.inputs { session.removeInput(input) }
-        if session.outputs.isEmpty {
-            guard session.canAddOutput(output) else { throw PhotoCameraError.unavailable }
-            session.addOutput(output)
-        }
-        guard let input = try? AVCaptureDeviceInput(device: camera), session.canAddInput(input) else { throw PhotoCameraError.unavailable }
-        session.addInput(input)
-        if session.canSetSessionPreset(.photo) { session.sessionPreset = .photo }
-        device = camera
-
+    private func observe(_ camera: AVCaptureDevice) {
         let rotation = AVCaptureDevice.RotationCoordinator(device: camera, previewLayer: previewView.previewLayer)
         self.rotation = rotation
         rotationObservation = rotation.observe(\.videoRotationAngleForHorizonLevelPreview, options: [.initial, .new]) { [weak self] _, _ in
@@ -133,7 +123,7 @@ private final class ContinuityCamera: NSObject, PhotoCamera, AVContinuityDeviceP
         }
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(cameraStopped), name: AVCaptureDevice.wasDisconnectedNotification, object: camera)
-        center.addObserver(self, selector: #selector(cameraStopped), name: AVCaptureSession.runtimeErrorNotification, object: session)
+        center.addObserver(self, selector: #selector(cameraStopped), name: AVCaptureSession.runtimeErrorNotification, object: runner.session)
     }
 
     private func stopObserving() {
@@ -190,11 +180,30 @@ private final class ContinuityCamera: NSObject, PhotoCamera, AVContinuityDeviceP
     func continuityDevicePickerDidEndPresenting(_ picker: AVContinuityDevicePickerViewController) { close(picker) }
 }
 
-/// Starting and stopping a capture session block their caller, so both run in order on a background queue.
+/// Changes the capture session in order on a background queue. These calls block their caller, and starting
+/// or stopping the session while it is being configured raises an exception.
 nonisolated private final class CaptureSessionRunner: @unchecked Sendable {
     let session = AVCaptureSession()
+    let output = AVCapturePhotoOutput()
     private let queue = DispatchQueue(label: "me.haroldmartin.Holodeck.photo-camera")
 
+    func use(_ camera: AVCaptureDevice) async throws {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async { [self] in continuation.resume(with: Result { try configure(for: camera) }) }
+        }
+    }
+    private func configure(for camera: AVCaptureDevice) throws {
+        session.beginConfiguration()
+        defer { session.commitConfiguration() }
+        for input in session.inputs { session.removeInput(input) }
+        if session.outputs.isEmpty {
+            guard session.canAddOutput(output) else { throw PhotoCameraError.unavailable }
+            session.addOutput(output)
+        }
+        guard let input = try? AVCaptureDeviceInput(device: camera), session.canAddInput(input) else { throw PhotoCameraError.unavailable }
+        session.addInput(input)
+        if session.canSetSessionPreset(.photo) { session.sessionPreset = .photo }
+    }
     func start() async {
         await withCheckedContinuation { continuation in
             queue.async { [self] in
