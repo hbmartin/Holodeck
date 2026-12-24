@@ -1,4 +1,5 @@
 import XCTest
+import CoreLocation
 import MetalKit
 import Network
 import Dependencies
@@ -492,18 +493,22 @@ final class HolodeckTests: XCTestCase {
     }
 
     func testPlayPauseIsLeftToTheSystemUnlessTheSceneReadsInput() async throws {
-        for acceptsInteraction in [false, true] {
-            let (controller, compiler, pipeline) = try await controlledController()
+        for (input, environment) in [(false, false), (true, false), (false, true)] {
+            let location = FakeSunLocation()
+            let (controller, compiler, pipeline) = try await controlledController(sunLocation: location)
+            XCTAssertEqual(location.requests, 0)
             controller.setSceneForeground(true)
             controller.setSceneActive(true)
             try await waitForRequest("plasma", in: compiler)
             let initial = try XCTUnwrap(controller.shaderSelectionTask)
-            await compiler.complete("plasma", pipeline: ShaderPipeline(state: pipeline.state, acceptsInteraction: acceptsInteraction))
+            let scene = ShaderPipeline(state: pipeline.state, acceptsInteraction: input, readsEnvironment: environment)
+            await compiler.complete("plasma", pipeline: scene)
             try await waitForSelection(initial)
             let playPause = try XCTUnwrap(controller.view.gestureRecognizers?.first {
                 $0.allowedPressTypes.contains(NSNumber(value: UIPress.PressType.playPause.rawValue))
             })
-            XCTAssertEqual(controller.gestureRecognizerShouldBegin(playPause), acceptsInteraction)
+            XCTAssertEqual(controller.gestureRecognizerShouldBegin(playPause), input || environment)
+            XCTAssertEqual(location.requests, environment ? 1 : 0)
         }
     }
 
@@ -978,12 +983,17 @@ final class HolodeckTests: XCTestCase {
     }
 
     private func controlledController(size: CGSize? = nil,
+                                      sunLocation: (any SunLocation)? = nil,
                                       preferences: ShaderPreferences = .inMemory(),
                                       clock: any Clock<Duration> = TestClock()) async throws -> (GameViewController, ControlledCompiler, ShaderPipeline) {
         let (device, pipeline) = try await Self.controllerPipeline.value
         let compiler = ControlledCompiler()
         addTeardownBlock { await compiler.cancelAll() }
         let controller = try await hostController(size: size, preferences: preferences, clock: clock, dependencies: {
+            if let sunLocation { $0.sunLocation = { sunLocation } }
+            $0.sceneEnvironment = SceneEnvironment(uniforms: { .preview }, setCoordinates: { _ in
+                // Controlled rendering always uses the fixed preview.
+            })
             $0.metalDevice = device
             $0.shaderCompilerFactory = { _, _ in compiler }
         })
@@ -2357,5 +2367,58 @@ extension HolodeckTests {
         XCTAssertFalse(controller.isTyping)
         await selection.value
         _ = try await openKeyboard(controller, in: presenter)
+    }
+}
+
+@MainActor private final class FakeSunLocation: SunLocation {
+    var requests = 0
+    func sceneNeedsSun() { requests += 1 }
+}
+
+@MainActor private final class FakeSunManager: SunLocationManager {
+    var authorizationStatus: CLAuthorizationStatus = .notDetermined
+    weak var delegate: (any CLLocationManagerDelegate)?
+    var desiredAccuracy: CLLocationAccuracy = 0
+    var prompts = 0
+    var fixes = 0
+    func requestWhenInUseAuthorization() { prompts += 1 }
+    func requestLocation() { fixes += 1 }
+}
+
+extension HolodeckTests {
+    func testSunPermissionAndRoundedLocationAcrossLaunchAndRevocation() throws {
+        let suite = "sun-test-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let manager = FakeSunManager()
+        var coordinates: SceneCoordinates?
+        let environment = SceneEnvironment(uniforms: { .preview }, setCoordinates: { coordinates = $0 })
+        let location = TVSunLocation(manager: manager, defaults: defaults, environment: environment)
+        XCTAssertEqual(manager.desiredAccuracy, kCLLocationAccuracyThreeKilometers)
+        XCTAssertEqual(manager.prompts, 0)
+        location.sceneNeedsSun()
+        location.sceneNeedsSun()
+        XCTAssertEqual(manager.prompts, 1)
+        XCTAssertEqual(manager.fixes, 0)
+        manager.authorizationStatus = .authorizedWhenInUse
+        location.authorizationChanged()
+        location.sceneNeedsSun()
+        XCTAssertEqual(manager.fixes, 1)
+        let fix = CLLocation(latitude: -33.867, longitude: 151.213)
+        location.accept(fix)
+        let rounded = SceneCoordinates(latitude: -33.9, longitude: 151.2)
+        XCTAssertEqual(coordinates, rounded)
+        coordinates = nil
+        let next = TVSunLocation(manager: manager, defaults: defaults, environment: environment)
+        XCTAssertEqual(coordinates, rounded)
+        XCTAssertEqual(manager.fixes, 1)
+        manager.authorizationStatus = .denied
+        next.authorizationChanged()
+        next.accept(fix)
+        XCTAssertNil(coordinates)
+        XCTAssertTrue(defaults.persistentDomain(forName: suite)?.isEmpty ?? true)
+        next.sceneNeedsSun()
+        XCTAssertEqual(manager.prompts, 1)
+        XCTAssertEqual(manager.fixes, 1)
     }
 }

@@ -42,12 +42,13 @@ nonisolated public enum ShaderCompilationError: LocalizedError {
 /// A compiled program and which of its optional features the pipeline uses.
 nonisolated public struct ShaderPipeline: Sendable {
     public let state: any MTLRenderPipelineState
-    /// True when the program provides `fragmentShaderWithInput`.
+    public let readsEnvironment: Bool
     public let acceptsInteraction: Bool
 
-    public init(state: any MTLRenderPipelineState, acceptsInteraction: Bool) {
+    public init(state: any MTLRenderPipelineState, acceptsInteraction: Bool, readsEnvironment: Bool = false) {
         self.state = state
-        self.acceptsInteraction = acceptsInteraction
+        self.acceptsInteraction = acceptsInteraction || readsEnvironment
+        self.readsEnvironment = readsEnvironment
     }
 }
 
@@ -90,15 +91,16 @@ nonisolated public func makeShaderPipeline(device: any MTLDevice, library: any M
         throw ShaderCompilationError.missingFunction("fragmentShader")
     }
     let interactiveFragment = try entryPoint("fragmentShaderWithInput", type: .fragment, in: library)
+    let environmentFragment = try entryPoint("fragmentShaderWithEnvironment", type: .fragment, in: library)
     let descriptor = MTLRenderPipelineDescriptor()
     if let label { descriptor.label = label }
     descriptor.vertexFunction = vertex
-    descriptor.fragmentFunction = interactiveFragment ?? fallbackFragment
+    descriptor.fragmentFunction = environmentFragment ?? interactiveFragment ?? fallbackFragment
     descriptor.colorAttachments[0].pixelFormat = pixelFormat
     descriptor.rasterSampleCount = 1
     do {
         return ShaderPipeline(state: try device.makeRenderPipelineState(descriptor: descriptor),
-                              acceptsInteraction: interactiveFragment != nil)
+                              acceptsInteraction: interactiveFragment != nil, readsEnvironment: environmentFragment != nil)
     } catch { throw ShaderCompilationError.pipelineError(error) }
 }
 

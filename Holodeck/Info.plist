@@ -10,6 +10,8 @@
 	<array>
 		<string>_holodeck._tcp</string>
 	</array>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Holodeck matches scenes to the sun where you are. Your location stays on this Apple TV.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Take a picture for a shader request. Your Mac sends it to Codex.</string>
 	<key>NSLocalNetworkUsageDescription</key>

@@ -45,6 +45,12 @@ The Mac TestFlight build reads a shader folder you choose and supports playback,
 - During startup, Back leaves the startup shader loading and restores its loading hint. If you dismiss a different pending selection before any shader is active, that selection is canceled and the latest resolved startup shader loads again, provided startup has not failed. Reopening the picker focuses the active shader; compilation results and interruptions preserve your place while browsing.
 - Animation and drawing pause when the scene becomes inactive. Temporary interruptions preserve the Mac connection and pairing; entering the background stops discovery and networking.
 
+## Scenes that follow the sun
+
+Scenes with `fragmentShaderWithEnvironment` follow the local clock, season and sun. They also accept clickpad movement and Play/Pause. When the first such scene plays, Apple TV asks for location access. With permission, it saves a coordinate rounded to 0.1° on the TV and refreshes it once per launch. Revoking access clears the saved value. Shaders receive the sun’s direction. Coordinates stay on the TV.
+
+Without permission, Apple TV estimates the sun from the main city in its time zone. Mac always uses that estimate and never asks for location. Gallery previews use a fixed spring afternoon.
+
 ## Mac viewer
 
 Open the **HolodeckMac** scheme in Xcode and run on My Mac. It uses a single SwiftUI window with a collapsible sidebar, metadata preview images, category groups, and scene name/description search. Arrow keys and mouse selections load scenes immediately. Favorites are stored locally and combine with the search filter; filtering never changes playback.

@@ -32,6 +32,8 @@ extension ShaderRenderer: SceneRendering where Program == ShaderDefinition {
         self.init(metalKitView: metalKitView, compiler: compilerFactory(device, CaptureResizer.pixelFormat),
                   now: monotonicTime, captureCanvas: RequestScreenshot.canvas,
                   captureResizePipeline: makeSnapshotResizePipeline, captureClock: snapshotClock)
+        @Dependency(\.sceneEnvironment) var sceneEnvironment
+        environment = sceneEnvironment.uniforms
     }
 
     typealias SnapshotResizePipelineFactory = CaptureResizePipelineFactory

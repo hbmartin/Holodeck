@@ -7,7 +7,7 @@ import MetalShaderRuntimeCLI
 let toolName = "metal-shader-tool"
 let version = "1.0.0"
 let usage = ShaderRuntimeError(
-    "Usage: \(toolName) --version | render SOURCE OUTPUT [--width N --height N --time SECONDS] | probe render|compute SOURCE SAMPLES_JSON RESULT_JSON")
+    "Usage: \(toolName) --version | render SOURCE OUTPUT [--width N --height N --time SECONDS --day-seconds N --year-fraction N --sun-altitude RAD --sun-azimuth RAD] | probe render|compute SOURCE SAMPLES_JSON RESULT_JSON")
 
 do {
     let arguments = Array(CommandLine.arguments.dropFirst())

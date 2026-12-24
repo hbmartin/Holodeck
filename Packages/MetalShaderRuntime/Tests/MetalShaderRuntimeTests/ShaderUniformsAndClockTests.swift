@@ -5,6 +5,15 @@ import Metal
 #endif
 
 final class ShaderUniformsAndClockTests: XCTestCase {
+    func testEnvironmentLayout() {
+        typealias Layout = MemoryLayout<ShaderEnvironmentUniforms>
+        XCTAssertEqual(Layout.stride, 16)
+        XCTAssertEqual(Layout.offset(of: \.daySeconds), 0)
+        XCTAssertEqual(Layout.offset(of: \.yearFraction), 4)
+        XCTAssertEqual(Layout.offset(of: \.sunAltitude), 8)
+        XCTAssertEqual(Layout.offset(of: \.sunAzimuth), 12)
+    }
+
     func testUniformLayout() {
         XCTAssertEqual(MemoryLayout<ShaderUniforms>.size, 16)
         XCTAssertEqual(MemoryLayout<ShaderUniforms>.stride, 16)
@@ -67,6 +76,18 @@ final class ShaderUniformsAndClockTests: XCTestCase {
         interaction.triggerRipple(at: 1)
         interaction.move(by: SIMD2(-0.5, 0))
         XCTAssertEqual(firstPixel(try renderer.render(time: 2, interaction: interaction)), SIMD4(0.25, 0.75, 1, 1))
+
+        let environmentSource = interactiveSource + """
+
+        fragment float4 fragmentShaderWithEnvironment(constant float4 &environment [[buffer(2)]]) {
+            return environment;
+        }
+        """
+        let live = try OffscreenRenderer(context: MetalContext(source: environmentSource),
+                                         width: 2, height: 2, pixelFormat: .rgba32Float)
+        XCTAssertEqual(firstPixel(try live.render(time: 0)), SIMD4(57600, 0.25, 0.39, 4.36))
+        let night = ShaderEnvironmentUniforms(daySeconds: 30, yearFraction: 0.5, sunAltitude: -1, sunAzimuth: 2)
+        XCTAssertEqual(firstPixel(try live.render(time: 1, environment: night)), SIMD4(30, 0.5, -1, 2))
 
         let legacyRenderer = try OffscreenRenderer(context: MetalContext(source: legacySource),
                                                    width: 2, height: 2, pixelFormat: .rgba32Float)

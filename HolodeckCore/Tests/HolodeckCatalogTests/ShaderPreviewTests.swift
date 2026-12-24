@@ -40,7 +40,7 @@ final class ShaderPreviewTests: XCTestCase {
         try Data("corrupt".utf8).write(to: directory.appendingPathComponent(first.cacheKey + ".png"))
         _ = try await generator.preview(source: "first", colors: colors)
         _ = try await generator.preview(source: "second", colors: colors)
-        let changed = ShaderPreviewGenerator(directory: directory, rendererVersion: "2", render: renderer.render)
+        let changed = ShaderPreviewGenerator(directory: directory, rendererVersion: "1", render: renderer.render)
         let latest = try await changed.preview(source: "second", colors: colors)
         let rendered = await renderer.sources
         XCTAssertEqual(rendered, ["first", "first", "second", "second"])
