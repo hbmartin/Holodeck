@@ -2008,9 +2008,12 @@ Make one candidate and return the schema. A host independently verifies and revi
         metal = path / "source.metal"
         metal.write_text(source)
         png.unlink(missing_ok=True)
+        options = render_options(sample)
+        if sample == 0:
+            options.append("--report-environment")
         try:
             result = run([self.config["shaderTool"], "render", metal, png, "--width", "1280", "--height", "720",
-                          *render_options(sample)], self.root, self.env, timeout=60, check=False)
+                          *options], self.root, self.env, timeout=60, check=False)
         except subprocess.TimeoutExpired as error:
             if variant == "before":
                 raise OperationalError("Baseline render timed out: " + shader_id) from error
@@ -2026,6 +2029,8 @@ Make one candidate and return the schema. A host independently verifies and revi
             raise VerificationError(message, shader_id=shader_id, time=sample, phase="render")
         evidence[key] = {"shaderID": shader_id, "variant": variant, "time": 3 if sample in ENVIRONMENT_SAMPLES else sample,
                          "sourceHash": source_hash, "imageHash": digest(png.read_bytes()), "path": str(png)}
+        if sample == 0:
+            evidence[key]["readsEnvironment"] = "readsEnvironment=true" in result.stdout.splitlines()
         if sample in ENVIRONMENT_SAMPLES:
             evidence[key]["environment"] = ENVIRONMENT_SAMPLES[sample]
         return png
@@ -2047,12 +2052,22 @@ Make one candidate and return the schema. A host independently verifies and revi
 
     def review_shader(self, shader_id, sources, outcome, evidence_root, evidence, tool_hash):
         self.stage("reviewing", f"Rendering previews of {shader_id} at 0, 3 and 10 seconds")
-        uses_environment = any(source and "fragmentShaderWithEnvironment" in source for source in sources.values())
-        samples = REVIEW_SAMPLES if uses_environment else SAMPLE_TIMES
+        variants = {name: source for name, source in sources.items() if source is not None}
         with self.timed("sampleRender"):
-            images = [self.render_sample(evidence_root, evidence, shader_id, variant, source, sample)
-                      for variant, source in sources.items() if source is not None for sample in samples]
-        hashes = {variant: digest(source) for variant, source in sources.items() if source is not None}
+            # The first render reports the actual Metal entry point. Compare matching
+            # sets even when the edit adds or removes environment support.
+            frames = {}
+            for variant, source in variants.items():
+                frames[variant] = [self.render_sample(evidence_root, evidence, shader_id, variant, source, sample)
+                                   for sample in SAMPLE_TIMES]
+            uses_environment = any(evidence.get((shader_id, variant, 0), {}).get("readsEnvironment")
+                                   for variant in variants)
+            if uses_environment:
+                for variant, source in variants.items():
+                    frames[variant].extend(self.render_sample(evidence_root, evidence, shader_id, variant, source, sample)
+                                           for sample in ENVIRONMENT_SAMPLES)
+            images = [image for group in frames.values() for image in group]
+        hashes = {variant: digest(source) for variant, source in variants.items()}
         context = self.request.get("context")
         captured = self.directory / "captured.png" if context else None
         # Other affected shaders are checked for regressions, which the photo says nothing about.

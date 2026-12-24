@@ -461,9 +461,19 @@ if check:
         self.assertIn('"capturedContext": null', review['prompt'])
         for call in (implementation, review): self.assertNotIn('reference photo', call['prompt'])
 
+    def test_environment_name_in_comments_does_not_trigger_extra_renders(self):
+        self.codex.write_text(CODEX.replace(r"'EDIT\n'", r"'EDIT // fragmentShaderWithEnvironment\n'"))
+        code, events = self.run_worker()
+        self.assertEqual(code, 0, events)
+        _, review = self.invocations()
+        self.assertNotIn("night and winter noon", review["prompt"])
+        self.assertEqual(review["args"].count("--image"), 7)
+
     def test_environment_review_pairs_synthetic_conditions_before_live_capture(self):
         self.codex.write_text(CODEX.replace(r"'EDIT\n'", r"'fragmentShaderWithEnvironment\n'"))
         self.tool.write_text(TOOL.replace("Path(sys.argv[3]).write_bytes", """
+if '--report-environment' in args and 'fragmentShaderWithEnvironment' in Path(args[1]).read_text():
+    print('readsEnvironment=true')
 if Path(args[2]).stem in ('night', 'winter'):
     assert args[args.index('--time') + 1] == '3'
     assert '--sun-azimuth' in args and '--day-seconds' in args
