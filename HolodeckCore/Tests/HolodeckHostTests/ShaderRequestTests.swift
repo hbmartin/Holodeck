@@ -7404,7 +7404,10 @@ extension ShaderRequestTests {
         legacy.removeValue(forKey: "fastMode")
         let old = try JSONSerialization.data(withJSONObject: legacy)
         XCTAssertFalse(try ShaderRequestConfiguration.decodePreferences(old).fastMode)
-        XCTAssertFalse(try JSONDecoder().decode(ShaderRequestConfiguration.self, from: old).fastMode)
+        let captured = try JSONDecoder().decode(ShaderRequestConfiguration.self, from: old)
+        XCTAssertFalse(captured.fastMode)
+        XCTAssertTrue(try RequestWorkerOperation.matches(old, configuration: captured, id: nil))
+        XCTAssertFalse(try RequestWorkerOperation.matches(old, configuration: config, id: nil))
     }
 
     func testLegacyPreferencesDecodeOnceAndUnsupportedShapesStayBlocked() async throws {
