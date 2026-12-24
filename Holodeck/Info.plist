@@ -10,6 +10,8 @@
 	<array>
 		<string>_holodeck._tcp</string>
 	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>Take a picture for a shader request. Your Mac sends it to Codex.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Find your Mac and download its shaders on your local network.</string>
 	<key>UIApplicationSceneManifest</key>

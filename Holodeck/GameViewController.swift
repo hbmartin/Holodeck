@@ -28,6 +28,7 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
     @Dependency(\.shaderPreferences) private var shaderPreferences
     @Dependency(\.catalogService) private var catalogService
     @Dependency(\.localCatalogClient) private var localClient
+    @Dependency(\.photoCamera) private var makePhotoCamera
     private lazy var session = withDependencies(from: self) {
         ViewerSession(catalogService: catalogService, preferences: shaderPreferences, policy: .tv)
     }
@@ -48,6 +49,9 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
     private let changeMacButton = UIButton(type: .system)
     private let checkUpdatesButton = UIButton(type: .system)
     private let newShaderButton = UIButton(type: .system)
+    private let newFromPhotoButton = UIButton(type: .system)
+    /// Nil when this Apple TV can't use an iPhone or iPad camera.
+    private lazy var photoCamera = makePhotoCamera()
     private weak var emptyPickerFocusButton: UIButton?
     private var emptyPickerRestoration = EmptyPickerFocusRestoration()
     private var sceneIsActive = false
@@ -219,7 +223,7 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        becomeFirstResponder()
+        reclaimFirstResponder()
         if let activation = view.window?.windowScene?.activationState,
            activation == .foregroundActive || activation == .foregroundInactive { setSceneForeground(true) }
         if catalogService.usesLocalNetwork {
@@ -488,6 +492,11 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
         localControls.addArrangedSubview(changeMacButton)
         localControls.addArrangedSubview(checkUpdatesButton)
         localControls.addArrangedSubview(newShaderButton)
+        newFromPhotoButton.setTitle("New from Photo", for: .normal)
+        newFromPhotoButton.accessibilityIdentifier = "new-shader-from-photo"
+        newFromPhotoButton.addTarget(self, action: #selector(openPhotoCapture), for: .primaryActionTriggered)
+        newFromPhotoButton.isHidden = true
+        localControls.addArrangedSubview(newFromPhotoButton)
         localControls.spacing = 24
         localControls.isHidden = !catalogService.usesLocalNetwork
         let heading = UIStackView(arrangedSubviews: [eyebrow, title, statusRow, localStatusLabel, localControls, filterControls])
@@ -574,6 +583,8 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
 
     private func updateNewShaderButton() {
         newShaderButton.isEnabled = session.activeShader != nil && pendingSelection == nil && requestsController?.canInput == true
+        newFromPhotoButton.isEnabled = newShaderButton.isEnabled
+        newFromPhotoButton.isHidden = photoCamera == nil || !localState.photosSupported
     }
 
     var backAction: BackAction {
@@ -710,6 +721,25 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
         requestsController?.compose()
         // Focus comes back to New once the keyboard closes.
         if pickerIsVisible, requestsController?.isTyping == true { returnFocusButton = newShaderButton }
+    }
+
+    @objc private func openPhotoCapture() {
+        guard let photoCamera, presentedViewController == nil, session.activeShader != nil, pendingSelection == nil else { return }
+        let capture = withDependencies(from: self) {
+            PhotoCaptureViewController(camera: photoCamera) { [weak self] photo in self?.closePhotoCapture(using: photo) }
+        }
+        present(capture, animated: true)
+    }
+
+    /// Returns to the Gallery, then opens the keyboard if there is a photo to describe.
+    private func closePhotoCapture(using photo: Data?) {
+        let resume = { [self] in
+            if let photo { requestsController?.compose(photo: photo) }
+            if pickerIsVisible, requestsController?.isTyping == true { returnFocusButton = newFromPhotoButton }
+            else { restoreControlFocus(to: newFromPhotoButton) }
+        }
+        // UIKit may have dismissed the camera already.
+        if presentedViewController == nil { resume() } else { dismiss(animated: true, completion: resume) }
     }
 
     private var acceptsPlaybackInput: Bool {

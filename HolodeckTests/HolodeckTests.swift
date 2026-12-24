@@ -1531,6 +1531,25 @@ private nonisolated final class TVRecoveryChannel: LocalRequestConnection, @unch
     func setActive(_ active: Bool) {}
 }
 
+@MainActor private final class FakePhotoCamera: PhotoCamera {
+    let preview = UIView()
+    var onDisconnect: (() -> Void)?
+    /// What each start does. Later ones succeed.
+    var starts: [Result<Bool, any Error>] = []
+    var failsCaptures = 0
+    let picture = try! RequestScreenshot.encode(pixels: Data([128, 64, 32, 255]), width: 1, height: 1, bytesPerRow: 4)
+    private(set) var captures = 0
+    private(set) var stops = 0
+
+    func start(presenting _: UIViewController) async throws -> Bool { try starts.isEmpty ? true : starts.removeFirst().get() }
+    func capture() async throws -> Data {
+        captures += 1
+        if captures <= failsCaptures { throw PhotoCameraError.captureFailed }
+        return picture
+    }
+    func stop() { stops += 1 }
+}
+
 /// A scripted Mac for shader requests.
 @MainActor private final class RequestMac {
     /// Nil while the TV has no approved Mac.
@@ -1604,7 +1623,7 @@ extension HolodeckTests {
             root.dismiss(animated: false) { dismissed.fulfill() }
             await XCTWaiter.fulfillment(of: [dismissed], timeout: 5)
         }
-        var state = LocalClientState(); state.status = .connected("Test Mac"); state.requestsSupported = true
+        var state = LocalClientState(); state.status = .connected("Test Mac"); state.requestsSupported = true; state.photosSupported = true
         controller.applyConnection(state)
         controller.setForeground(true)
         try await waitUntil("requests are available") { controller.canInput }
@@ -1621,10 +1640,10 @@ extension HolodeckTests {
     }
 
     /// Opens the keyboard and returns its hidden text field.
-    private func openKeyboard(_ controller: TVRequestsController, in presenter: UIViewController) async throws -> UITextField {
+    private func openKeyboard(_ controller: TVRequestsController, in presenter: UIViewController, photo: Data? = nil) async throws -> UITextField {
         // An earlier keyboard may still be closing.
         try await waitForNoDialog(in: presenter)
-        controller.compose()
+        controller.compose(photo: photo)
         XCTAssertTrue(controller.isTyping, "The keyboard opens without a dialog")
         XCTAssertFalse(presenter.presentedViewController is UIAlertController)
         return try XCTUnwrap(presenter.view.subviewsRecursive.compactMap { $0 as? UITextField }
@@ -2085,6 +2104,196 @@ extension HolodeckTests {
         try await waitUntil("the request is sent again") { mac.submissions.count == 2 }
         XCTAssertEqual(mac.submissions[0], mac.submissions[1])
         XCTAssertEqual(mac.captures, 1)
+    }
+
+    private func showsPhoto(_ field: UITextField) -> Bool {
+        field.inputAccessoryView?.subviewsRecursive.contains { $0.accessibilityIdentifier == "request-photo" } == true
+    }
+
+    func testPhotoIsSentWithTextOrByItself() async throws {
+        for (typed, prompt) in [("  ", "Create a new scene inspired by this photo."), ("Make it glow", "Make it glow")] {
+            let mac = try RequestMac()
+            let photo = try RequestPhoto.encode(mac.context.screenshot)
+            let (presenter, controller, _) = try await requestController(mac)
+            let field = try await openKeyboard(controller, in: presenter, photo: photo)
+            XCTAssertTrue(showsPhoto(field))
+            pressDone(field, typing: typed)
+            try await waitUntil("the request is sent") { mac.submissions.count == 1 }
+            XCTAssertEqual(mac.submissions[0].prompt, prompt)
+            XCTAssertEqual(mac.submissions[0].photo, photo)
+            XCTAssertNoThrow(try mac.submissions[0].validate())
+            controller.setForeground(false)
+        }
+    }
+
+    func testInterruptedPhotoRequestIsKeptUntilBackDiscardsIt() async throws {
+        let mac = try RequestMac()
+        let photo = try RequestPhoto.encode(mac.context.screenshot)
+        let (presenter, controller, _) = try await requestController(mac)
+        try await interrupt(openKeyboard(controller, in: presenter, photo: photo), typing: "", controller)
+        XCTAssertTrue(requestMessage(in: presenter).contains("Your photo request is kept"))
+        XCTAssertTrue(mac.submissions.isEmpty)
+
+        var field = try await openKeyboard(controller, in: presenter)
+        XCTAssertEqual(field.text, "")
+        XCTAssertTrue(showsPhoto(field))
+        field.delegate?.textFieldDidEndEditing?(field, reason: .cancelled)
+        XCTAssertEqual(requestMessage(in: presenter), "")
+        field.resignFirstResponder()
+
+        field = try await openKeyboard(controller, in: presenter)
+        XCTAssertNil(field.inputAccessoryView)
+        pressDone(field, typing: "Make it warmer")
+        try await waitUntil("the request is sent") { mac.submissions.count == 1 }
+        XCTAssertNil(mac.submissions[0].photo)
+    }
+
+    func testAnUnchangedPhotoRequestIsSentAgainAndANewPhotoStartsAnother() async throws {
+        for replacesPhoto in [false, true] {
+            let mac = try RequestMac()
+            let photo = try RequestPhoto.encode(mac.context.screenshot)
+            let other = try RequestPhoto.encode(RequestScreenshot.encode(pixels: Data([0, 0, 255, 255]), width: 1, height: 1, bytesPerRow: 4))
+            XCTAssertNotEqual(photo, other)
+            let (presenter, controller, _) = try await requestController(mac)
+            mac.losesSubmissions = true
+            pressDone(try await openKeyboard(controller, in: presenter, photo: photo))
+            try await waitUntil("the lost request is offered again") { requestMessage(in: presenter).contains("Your photo request is kept") }
+            mac.losesSubmissions = false
+            try await waitUntil("the Mac reconnects") { controller.canInput }
+            let field = try await openKeyboard(controller, in: presenter, photo: replacesPhoto ? other : nil)
+            XCTAssertTrue(showsPhoto(field))
+            pressDone(field)
+            try await waitUntil("the request is sent again") { mac.submissions.count == 2 }
+            XCTAssertEqual(mac.submissions[0].id == mac.submissions[1].id, !replacesPhoto)
+            XCTAssertEqual(mac.submissions[1].photo, replacesPhoto ? other : photo)
+            controller.setForeground(false)
+        }
+    }
+
+    func testPhotoTakenDuringAnOutageIsKeptButAnOlderMacCannotUseIt() async throws {
+        let mac = try RequestMac()
+        let photo = try RequestPhoto.encode(mac.context.screenshot)
+        let (presenter, controller, _) = try await requestController(mac)
+        mac.connected = false
+        try await waitUntil("the outage is noticed") { !controller.canInput }
+        controller.compose(photo: photo)
+        XCTAssertFalse(controller.isTyping)
+        XCTAssertTrue(requestMessage(in: presenter).contains("Your photo request is kept"))
+        mac.connected = true
+        try await waitUntil("the Mac reconnects") { controller.canInput }
+        let field = try await openKeyboard(controller, in: presenter)
+        XCTAssertTrue(showsPhoto(field))
+        field.delegate?.textFieldDidEndEditing?(field, reason: .cancelled)
+        field.resignFirstResponder()
+
+        var older = LocalClientState(); older.status = .connected("Older Mac"); older.requestsSupported = true
+        controller.applyConnection(older)
+        try await waitForNoDialog(in: presenter)
+        controller.compose(photo: photo)
+        XCTAssertFalse(controller.isTyping)
+        XCTAssertTrue(requestMessage(in: presenter).hasPrefix("Update Holodeck on your Mac"))
+        let textOnly = try await openKeyboard(controller, in: presenter)
+        XCTAssertFalse(showsPhoto(textOnly), "An older Mac still accepts text")
+    }
+
+    func testNewFromPhotoNeedsACameraAndAMacThatAcceptsPhotos() async throws {
+        for hasCamera in [false, true] {
+            let controller = try await hostController(dependencies: {
+                $0.photoCamera = { hasCamera ? FakePhotoCamera() : nil }
+            })
+            let button = try XCTUnwrap(controller.view.subviewsRecursive.first {
+                $0.accessibilityIdentifier == "new-shader-from-photo"
+            } as? UIButton)
+            var state = LocalClientState(); state.status = .connected("Test Mac"); state.requestsSupported = true
+            controller.applyLocalState(state)
+            XCTAssertTrue(button.isHidden)
+            state.photosSupported = true
+            controller.applyLocalState(state)
+            XCTAssertEqual(button.isHidden, !hasCamera)
+            XCTAssertFalse(button.isEnabled, "Requests aren't available yet")
+        }
+    }
+
+    /// Shows the camera screen and collects what it returns.
+    private func photoCapture(_ camera: FakePhotoCamera, clock: any Clock<Duration> = ImmediateClock()) async throws
+        -> (PhotoCaptureViewController, () -> [Data?]) {
+        let results = LockIsolated<[Data?]>([])
+        let capture = withDependencies { $0.continuousClock = clock } operation: {
+            PhotoCaptureViewController(camera: camera) { photo in results.withValue { $0.append(photo) } }
+        }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        var root = try XCTUnwrap(scene.windows.first(where: \.isKeyWindow)?.rootViewController)
+        while let presented = root.presentedViewController { root = presented }
+        let appeared = XCTestExpectation(description: "Camera appears")
+        root.present(capture, animated: false) { appeared.fulfill() }
+        try await waitForExpectation(appeared)
+        addTeardownBlock { @MainActor in
+            let dismissed = XCTestExpectation(description: "Camera disappears")
+            root.dismiss(animated: false) { dismissed.fulfill() }
+            await XCTWaiter.fulfillment(of: [dismissed], timeout: 5)
+        }
+        return (capture, { results.value })
+    }
+
+    private func label(_ name: String, in capture: PhotoCaptureViewController) -> String? {
+        capture.view.subviewsRecursive.compactMap { $0 as? UILabel }
+            .first { $0.accessibilityIdentifier == "photo-capture-" + name && !$0.isHidden }?.text
+    }
+
+    private func button(_ title: String, in capture: PhotoCaptureViewController) -> UIButton? {
+        capture.view.subviewsRecursive.compactMap { $0 as? UIButton }.first { !$0.isHidden && $0.title(for: .normal) == title }
+    }
+
+    private func press(_ title: String, in capture: PhotoCaptureViewController) async throws {
+        try await waitUntil("\(title) appears") { button(title, in: capture) != nil }
+        button(title, in: capture)?.sendActions(for: .primaryActionTriggered)
+    }
+
+    func testPhotoCaptureCountsDownThenReturnsTheReviewedPhoto() async throws {
+        let camera = FakePhotoCamera(), clock = TestClock()
+        let (capture, results) = try await photoCapture(camera, clock: clock)
+        func takePhoto(after captures: Int) async throws {
+            try await press("Take Photo", in: capture)
+            for remaining in ["3", "2", "1"] {
+                try await waitUntil("\(remaining) is shown") { label("countdown", in: capture) == remaining }
+                XCTAssertNil(button("Take Photo", in: capture))
+                XCTAssertEqual(camera.captures, captures)
+                await clock.advance(by: .seconds(1))
+            }
+        }
+        try await takePhoto(after: 0)
+        try await waitUntil("the photo is reviewed") { button("Use Photo", in: capture) != nil }
+        XCTAssertEqual(label("message", in: capture), "Your Mac sends this photo to Codex.")
+
+        // The photo stays usable without the device that took it.
+        camera.onDisconnect?()
+        try await press("Retake", in: capture)
+        try await takePhoto(after: 1)
+        try await press("Use Photo", in: capture)
+        XCTAssertEqual(camera.captures, 2)
+        XCTAssertEqual(camera.stops, 1)
+        XCTAssertEqual(results(), [try RequestPhoto.encode(camera.picture)])
+    }
+
+    func testPhotoCaptureExplainsProblemsAndTriesAgain() async throws {
+        let camera = FakePhotoCamera()
+        camera.starts = [.failure(PhotoCameraError.denied), .success(true), .success(true), .success(false)]
+        camera.failsCaptures = 1
+        let (capture, results) = try await photoCapture(camera)
+        try await waitUntil("the denial is explained") { label("message", in: capture)?.contains("Allow it in the Apple TV’s Settings") == true }
+        try await press("Try Again", in: capture)
+        try await press("Take Photo", in: capture)
+        try await waitUntil("the failure is explained") { label("message", in: capture) == "Couldn’t take the photo." }
+        try await press("Try Again", in: capture)
+        try await waitUntil("the camera is ready") { button("Take Photo", in: capture) != nil }
+        camera.onDisconnect?()
+        XCTAssertEqual(label("message", in: capture), "The camera disconnected.")
+        XCTAssertEqual(results(), [])
+
+        // Declining to connect a device leaves without a photo.
+        try await press("Try Again", in: capture)
+        try await waitUntil("the camera closes") { results() == [nil] }
+        XCTAssertEqual(camera.stops, 1)
     }
 
     func testKeyboardWaitsForALoadingScene() async throws {

@@ -1,0 +1,232 @@
+import AVFoundation
+import AVKit
+import Dependencies
+import UIKit
+
+/// The camera of an iPhone or iPad connected to this Apple TV.
+@MainActor
+protocol PhotoCamera: AnyObject {
+    var preview: UIView { get }
+    /// Runs when the connected device leaves or its camera stops.
+    var onDisconnect: (() -> Void)? { get set }
+    /// Starts the preview, first letting the person connect a device if needed. Returns false if they decline.
+    func start(presenting presenter: UIViewController) async throws -> Bool
+    func capture() async throws -> Data
+    func stop()
+}
+
+nonisolated enum PhotoCameraError: LocalizedError {
+    case denied, disconnected, unavailable, captureFailed
+    var errorDescription: String? {
+        switch self {
+        case .denied: "Holodeck isn’t allowed to use the camera. Allow it in the Apple TV’s Settings."
+        case .disconnected: "The camera disconnected."
+        case .unavailable: "Couldn’t start the camera."
+        case .captureFailed: "Couldn’t take the photo."
+        }
+    }
+}
+
+extension DependencyValues {
+    /// Makes a camera, or returns nil when this Apple TV can't use one.
+    nonisolated var photoCamera: @MainActor @Sendable () -> (any PhotoCamera)? {
+        get { self[PhotoCameraKey.self] }
+        set { self[PhotoCameraKey.self] = newValue }
+    }
+}
+
+nonisolated private enum PhotoCameraKey: DependencyKey {
+    static let liveValue: @MainActor @Sendable () -> (any PhotoCamera)? = {
+        AVContinuityDevicePickerViewController.isSupported ? ContinuityCamera() : nil
+    }
+    static let testValue: @MainActor @Sendable () -> (any PhotoCamera)? = { nil }
+}
+
+private final class ContinuityCamera: NSObject, PhotoCamera, AVContinuityDevicePickerViewControllerDelegate {
+    var onDisconnect: (() -> Void)?
+    private lazy var runner = CaptureSessionRunner()
+    private lazy var output = AVCapturePhotoOutput()
+    private lazy var previewView: CameraPreviewView = {
+        let view = CameraPreviewView()
+        view.previewLayer.session = runner.session
+        view.previewLayer.videoGravity = .resizeAspect
+        return view
+    }()
+    var preview: UIView { previewView }
+    private var device: AVCaptureDevice?
+    private var rotation: AVCaptureDevice.RotationCoordinator?
+    private var rotationObservation: NSKeyValueObservation?
+    private var receiver: PhotoReceiver?
+    /// Waits for the device picker to close.
+    private var pickerClosed: CheckedContinuation<Void, Never>?
+    private var pickedDevice: AVContinuityDevice?
+
+    func start(presenting presenter: UIViewController) async throws -> Bool {
+        if device?.isConnected == true, runner.session.isRunning { return true }
+        // Without permission, connecting a device would lead nowhere.
+        let authorization = AVCaptureDevice.authorizationStatus(for: .video)
+        guard authorization != .denied, authorization != .restricted else { throw PhotoCameraError.denied }
+        var camera = AVCaptureDevice.systemPreferredCamera
+        if camera?.isConnected != true {
+            await pickDevice(presenting: presenter)
+            try Task.checkCancellation()
+            camera = pickedDevice?.videoDevices.first ?? AVCaptureDevice.systemPreferredCamera
+        }
+        guard let camera, camera.isConnected else { return false }
+        guard await AVCaptureDevice.requestAccess(for: .video) else { throw PhotoCameraError.denied }
+        try Task.checkCancellation()
+        try use(camera)
+        await runner.start()
+        try Task.checkCancellation()
+        guard runner.session.isRunning else { throw PhotoCameraError.unavailable }
+        return true
+    }
+
+    func capture() async throws -> Data {
+        guard receiver == nil else { throw PhotoCameraError.captureFailed }
+        // Capturing without an active connection raises an exception.
+        guard let connection = output.connection(with: .video), connection.isEnabled, connection.isActive else {
+            throw device?.isConnected == true ? PhotoCameraError.captureFailed : .disconnected
+        }
+        if let angle = rotation?.videoRotationAngleForHorizonLevelCapture, connection.isVideoRotationAngleSupported(angle) {
+            connection.videoRotationAngle = angle
+        }
+        let receiver = PhotoReceiver()
+        self.receiver = receiver
+        defer { self.receiver = nil }
+        output.capturePhoto(with: AVCapturePhotoSettings(), delegate: receiver)
+        var picture: Data?
+        for try await data in receiver.pictures { picture = data }
+        try Task.checkCancellation()
+        guard let picture else { throw PhotoCameraError.captureFailed }
+        return picture
+    }
+
+    func stop() {
+        stopObserving()
+        pickerDidClose()
+        receiver?.finish(CancellationError())
+        device = nil
+        runner.stop()
+    }
+
+    private func use(_ camera: AVCaptureDevice) throws {
+        stopObserving()
+        device = nil
+        let session = runner.session
+        session.beginConfiguration()
+        defer { session.commitConfiguration() }
+        for input in session.inputs { session.removeInput(input) }
+        if session.outputs.isEmpty {
+            guard session.canAddOutput(output) else { throw PhotoCameraError.unavailable }
+            session.addOutput(output)
+        }
+        guard let input = try? AVCaptureDeviceInput(device: camera), session.canAddInput(input) else { throw PhotoCameraError.unavailable }
+        session.addInput(input)
+        if session.canSetSessionPreset(.photo) { session.sessionPreset = .photo }
+        device = camera
+
+        let rotation = AVCaptureDevice.RotationCoordinator(device: camera, previewLayer: previewView.previewLayer)
+        self.rotation = rotation
+        rotationObservation = rotation.observe(\.videoRotationAngleForHorizonLevelPreview, options: [.initial, .new]) { [weak self] _, _ in
+            Task { @MainActor in self?.levelPreview() }
+        }
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(cameraStopped), name: AVCaptureDevice.wasDisconnectedNotification, object: camera)
+        center.addObserver(self, selector: #selector(cameraStopped), name: AVCaptureSession.runtimeErrorNotification, object: session)
+    }
+
+    private func stopObserving() {
+        NotificationCenter.default.removeObserver(self)
+        rotationObservation = nil
+        rotation = nil
+    }
+
+    private func levelPreview() {
+        guard let angle = rotation?.videoRotationAngleForHorizonLevelPreview, let connection = previewView.previewLayer.connection,
+              connection.isVideoRotationAngleSupported(angle) else { return }
+        connection.videoRotationAngle = angle
+    }
+
+    /// Notifications can arrive on any thread.
+    @objc nonisolated private func cameraStopped() {
+        Task { @MainActor in
+            guard self.device != nil else { return }
+            self.onDisconnect?()
+        }
+    }
+
+    private func pickDevice(presenting presenter: UIViewController) async {
+        let picker = AVContinuityDevicePickerViewController()
+        picker.delegate = self
+        pickedDevice = nil
+        await withCheckedContinuation { continuation in
+            pickerClosed = continuation
+            presenter.present(picker, animated: true)
+        }
+    }
+
+    /// Apple doesn't document whether the picker dismisses itself, so this covers both.
+    private func close(_ picker: AVContinuityDevicePickerViewController) {
+        if picker.isBeingDismissed, let transition = picker.transitionCoordinator {
+            transition.animate(alongsideTransition: nil) { [weak self] _ in self?.pickerDidClose() }
+        } else if picker.presentingViewController != nil {
+            picker.dismiss(animated: true) { [weak self] in self?.pickerDidClose() }
+        } else {
+            pickerDidClose()
+        }
+    }
+
+    private func pickerDidClose() {
+        pickerClosed?.resume()
+        pickerClosed = nil
+    }
+
+    func continuityDevicePicker(_ picker: AVContinuityDevicePickerViewController, didConnect device: AVContinuityDevice) {
+        pickedDevice = device
+        close(picker)
+    }
+    func continuityDevicePickerDidCancel(_ picker: AVContinuityDevicePickerViewController) { close(picker) }
+    func continuityDevicePickerDidEndPresenting(_ picker: AVContinuityDevicePickerViewController) { close(picker) }
+}
+
+/// Starting and stopping a capture session block their caller, so both run in order on a background queue.
+nonisolated private final class CaptureSessionRunner: @unchecked Sendable {
+    let session = AVCaptureSession()
+    private let queue = DispatchQueue(label: "me.haroldmartin.Holodeck.photo-camera")
+
+    func start() async {
+        await withCheckedContinuation { continuation in
+            queue.async { [self] in
+                session.startRunning()
+                continuation.resume()
+            }
+        }
+    }
+    func stop() { queue.async { [self] in session.stopRunning() } }
+}
+
+/// Receives one picture on the photo output's own queue.
+nonisolated private final class PhotoReceiver: NSObject, AVCapturePhotoCaptureDelegate {
+    let pictures: AsyncThrowingStream<Data, any Error>
+    private let continuation: AsyncThrowingStream<Data, any Error>.Continuation
+
+    override init() {
+        (pictures, continuation) = AsyncThrowingStream.makeStream(of: Data.self, throwing: (any Error).self)
+        super.init()
+    }
+    func finish(_ error: (any Error)?) { continuation.finish(throwing: error) }
+
+    func photoOutput(_: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: (any Error)?) {
+        if error == nil, let picture = photo.fileDataRepresentation() { continuation.yield(picture) }
+    }
+    /// The last message about this picture.
+    func photoOutput(_: AVCapturePhotoOutput, didFinishCaptureFor _: AVCaptureResolvedPhotoSettings, error: (any Error)?) {
+        finish(error.map { _ in PhotoCameraError.captureFailed })
+    }
+}
+
+private final class CameraPreviewView: UIView {
+    override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
+    var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+}

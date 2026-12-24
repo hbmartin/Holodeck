@@ -16,13 +16,15 @@ struct TVRequestOperations {
 private final class RequestComposer {
     /// A request the Mac never received. Sending the same one again lets the Mac recognize a duplicate.
     var undelivered: ShaderRequest?
+    let photo: Data?
     let scene: ShaderDefinition
     var capture: Task<ShaderRequestContext, any Error>?
     /// Runs once the keyboard closes, until the text is sent or kept.
     var finishing: Task<Void, Never>?
 
-    init(undelivered: ShaderRequest?, scene: ShaderDefinition) {
+    init(undelivered: ShaderRequest?, photo: Data?, scene: ShaderDefinition) {
         self.undelivered = undelivered
+        self.photo = photo
         self.scene = scene
     }
     func cancel() { capture?.cancel(); finishing?.cancel() }
@@ -38,7 +40,8 @@ private final class RequestInputDelegate: NSObject, UITextFieldDelegate {
 @MainActor
 final class TVRequestsController {
     private struct Draft {
-        var prompt: String
+        var text: String
+        var photo: Data?
         var undelivered: ShaderRequest?
     }
     private weak var presenter: UIViewController?
@@ -55,6 +58,7 @@ final class TVRequestsController {
     private var connected = false
     private var enabled = false
     private var supported = false
+    private var photosSupported = false
     private var hostID: String?
     private var savedDrafts: [String: Draft] = [:]
     private var hostGeneration = UUID()
@@ -68,11 +72,11 @@ final class TVRequestsController {
     private let input = UITextField()
     private let inputDelegate = RequestInputDelegate()
     private var composer: RequestComposer?
-    /// Text that still needs sending, filled in the next time the keyboard opens.
+    /// Text and a photo that still need sending, filled in the next time the keyboard opens.
     private var draft: Draft? {
         didSet {
-            // Don't keep saying that the text is kept once it's gone.
-            guard draft == nil, banner?.contains(Self.keptText) == true else { return }
+            // Don't keep saying that the draft is kept once it's gone.
+            guard draft == nil, banner?.contains(Self.reopenHint) == true else { return }
             banner = nil; bannerUntil = .distantPast; displayProgress()
         }
     }
@@ -164,6 +168,7 @@ final class TVRequestsController {
     }
     func applyConnection(_ state: LocalClientState) {
         supported = state.requestsSupported
+        photosSupported = state.photosSupported
         if case .connected = state.status { } else { connected = false; clarificationAlert?.dismiss(animated: true); onLockChanged?() }
     }
     private var pendingKey: String? { hostID.map { "holodeck.pendingRequest.\($0)" } }
@@ -180,9 +185,11 @@ final class TVRequestsController {
                 composer.cancel()
                 self.composer = nil
                 input.resignFirstResponder()
-                draft = Self.isBlank(text) ? nil : Draft(prompt: text, undelivered: retry?.prompt == text ? retry : nil)
+                draft = Self.prompt(text, photo: composer.photo).map { prompt in
+                    Draft(text: text, photo: composer.photo, undelivered: retry?.prompt == prompt ? retry : nil)
+                }
             } else if let unconfirmed {
-                draft = Draft(prompt: unconfirmed.prompt, undelivered: unconfirmed)
+                draft = Draft(text: unconfirmed.prompt, photo: unconfirmed.photo, undelivered: unconfirmed)
             }
             savedDrafts[hostID] = draft
         }
@@ -234,7 +241,7 @@ final class TVRequestsController {
                 await session.refresh(force: true).value
             }
             onLockChanged?(); displayProgress()
-            if lostRequest { showBanner("Your request didn’t reach your Mac.\n" + Self.keptText) }
+            if lostRequest { showBanner("Your request didn’t reach your Mac.\n" + keptMessage) }
             for job in current {
                 if job.stage.terminal, seenTerminal.insert(job.id).inserted {
                     if pendingManual == job.id { savePending(nil) }
@@ -269,17 +276,30 @@ final class TVRequestsController {
             onLockChanged?(); displayProgress()
         }
     }
-    /// Opens the keyboard. Text from a request that couldn't be sent is filled in.
-    func compose() {
-        guard canInput, let presenter else { showBanner(availabilityMessage); return }
+    /// Opens the keyboard. A request that couldn't be sent is filled in, and a new photo replaces its photo.
+    func compose(photo: Data? = nil) {
+        if let photo {
+            // The Mac can change while the camera is open, and an older one would ignore the photo.
+            guard photosSupported else { showBanner("Update Holodeck on your Mac to use photos."); return }
+            // Kept first, so a problem below doesn't lose it.
+            draft = Draft(text: draft?.text ?? "", photo: photo)
+        }
+        guard canInput, let presenter else {
+            showBanner(availabilityMessage + (photo == nil ? "" : "\n" + keptMessage))
+            return
+        }
         // A scene that is still loading would make the request about the previous one.
         guard composer == nil, presenter.presentedViewController == nil, session.pendingSelection == nil,
-              let shader = session.activeShader else { return }
-        let composer = RequestComposer(undelivered: draft?.undelivered, scene: shader)
+              let shader = session.activeShader else {
+            if photo != nil { showBanner(keptMessage) }
+            return
+        }
+        let composer = RequestComposer(undelivered: draft?.undelivered, photo: draft?.photo, scene: shader)
         self.composer = composer
-        input.text = draft?.prompt ?? ""
-        input.placeholder = "Describe a change to \(shader.title) or a new scene"
-        input.inputAccessoryView = earlierSceneLabel(playing: shader)
+        input.text = draft?.text ?? ""
+        input.placeholder = composer.photo == nil ? "Describe a change to \(shader.title) or a new scene"
+            : "Describe a scene, or leave this empty to use only the photo"
+        input.inputAccessoryView = Self.accessory(photo: composer.photo, note: earlierSceneLabel(playing: shader))
         if composer.undelivered == nil { startCapture(for: composer) }
         if !input.becomeFirstResponder() {
             composer.cancel()
@@ -299,6 +319,20 @@ final class TVRequestsController {
         label.font = .systemFont(ofSize: 29, weight: .medium)
         label.textAlignment = .center
         return label
+    }
+    /// Shows what the request includes above the keyboard.
+    private static func accessory(photo: Data?, note: UIView?) -> UIView? {
+        guard let picture = photo.flatMap(UIImage.init(data:)) else { return note }
+        let image = UIImageView(image: picture)
+        image.contentMode = .scaleAspectFit
+        image.isAccessibilityElement = true
+        image.accessibilityLabel = "Your photo"
+        image.accessibilityIdentifier = "request-photo"
+        let stack = UIStackView(arrangedSubviews: [image] + (note.map { [$0] } ?? []))
+        stack.axis = .vertical
+        stack.spacing = 16
+        stack.frame = CGRect(x: 0, y: 0, width: 0, height: note == nil ? 240 : 300)
+        return stack
     }
     @discardableResult
     private func startCapture(for composer: RequestComposer) -> Task<ShaderRequestContext, any Error> {
@@ -337,32 +371,35 @@ final class TVRequestsController {
         composer = nil
         draft = nil
     }
-    /// Saves unsent text with the scene it is about, for the next time the keyboard opens.
-    private func keep(_ prompt: String, from composer: RequestComposer) {
-        if Self.isBlank(prompt) { discard(); return }
+    /// Saves an unsent request with the scene it is about, for the next time the keyboard opens.
+    private func keep(_ text: String, from composer: RequestComposer) {
+        guard let prompt = Self.prompt(text, photo: composer.photo) else { discard(); return }
         composer.finishing = Task { [weak self] in
             var request: ShaderRequest?
-            var message = Self.keptText
+            var problem = ""
             do { request = try await self?.request(for: prompt, from: composer) }
-            catch { message = Self.captureProblem(error) + "\n" + message }
+            catch { problem = Self.captureProblem(error) + "\n" }
             guard let self, !Task.isCancelled, composer === self.composer else { return }
             self.composer = nil
-            self.draft = Draft(prompt: prompt, undelivered: request)
-            self.showBanner(message)
+            self.draft = Draft(text: text, photo: composer.photo, undelivered: request)
+            self.showBanner(problem + self.keptMessage)
         }
     }
-    private static func isBlank(_ text: String) -> Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    /// What to ask for, or nil if there is nothing to send. A photo is enough by itself.
+    private static func prompt(_ text: String, photo: Data?) -> String? {
+        guard text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return text }
+        return photo == nil ? nil : "Create a new scene inspired by this photo."
+    }
     private func send() {
         guard let composer, composer.finishing == nil else { return }
-        let prompt = input.text ?? ""
-        if Self.isBlank(prompt) { discard() }
-        else {
+        let text = input.text ?? ""
+        if let prompt = Self.prompt(text, photo: composer.photo) {
             showBanner("Sending your request…")
-            composer.finishing = Task { [weak self] in await self?.send(prompt, from: composer) }
-        }
+            composer.finishing = Task { [weak self] in await self?.send(prompt, typed: text, from: composer) }
+        } else { discard() }
         input.resignFirstResponder()
     }
-    private func send(_ prompt: String, from composer: RequestComposer) async {
+    private func send(_ prompt: String, typed text: String, from composer: RequestComposer) async {
         var request: ShaderRequest?
         var problem: String?
         do {
@@ -376,18 +413,19 @@ final class TVRequestsController {
             draft = nil
             submit(request)
         } else {
-            draft = Draft(prompt: prompt, undelivered: request)
-            showBanner((problem ?? availabilityMessage) + "\n" + Self.keptText)
+            draft = Draft(text: text, photo: composer.photo, undelivered: request)
+            showBanner((problem ?? availabilityMessage) + "\n" + keptMessage)
         }
     }
-    private static let keptText = "Your text is kept. Press Select during playback to try again."
+    private static let reopenHint = "Press Select during playback to try again."
+    private var keptMessage: String { "Your \(draft?.photo == nil ? "text" : "photo request") is kept. " + Self.reopenHint }
     private static func captureProblem(_ error: any Error) -> String { "Couldn’t capture the scene. \(error.localizedDescription)" }
     private func request(for prompt: String, from composer: RequestComposer) async throws -> ShaderRequest {
         if let undelivered = composer.undelivered, undelivered.prompt == prompt { return undelivered }
-        if let context = try? await composer.capture?.value { return ShaderRequest(prompt: prompt, context: context) }
+        if let context = try? await composer.capture?.value { return ShaderRequest(prompt: prompt, context: context, photo: composer.photo) }
         // Either the first capture failed, or changed text is now about the scene playing instead of the earlier one.
         try Task.checkCancellation()
-        return ShaderRequest(prompt: prompt, context: try await startCapture(for: composer).value)
+        return ShaderRequest(prompt: prompt, context: try await startCapture(for: composer).value, photo: composer.photo)
     }
     /// Waits out a brief disconnection, then returns the reason a request still can't be sent.
     private func inputProblem() async -> String? {
@@ -404,7 +442,7 @@ final class TVRequestsController {
     private func restoreDraft(for id: UUID, resendsRequest: Bool) -> Bool {
         guard let request = unconfirmed, request.id == id else { return false }
         unconfirmed = nil
-        draft = Draft(prompt: request.prompt, undelivered: resendsRequest ? request : nil)
+        draft = Draft(text: request.prompt, photo: request.photo, undelivered: resendsRequest ? request : nil)
         return true
     }
     private func confirmDeliveries(in jobs: [ShaderRequestStatus]) {
@@ -413,9 +451,9 @@ final class TVRequestsController {
         // The first attempt can still arrive after it was offered again.
         if arrived(draft?.undelivered) { draft = nil }
         if let composer, arrived(composer.undelivered) {
-            if input.text != composer.undelivered?.prompt {
+            if Self.prompt(input.text ?? "", photo: composer.photo) != composer.undelivered?.prompt {
                 composer.undelivered = nil
-                input.inputAccessoryView = nil
+                input.inputAccessoryView = Self.accessory(photo: composer.photo, note: nil)
                 input.reloadInputViews()
                 return
             }
@@ -451,9 +489,9 @@ final class TVRequestsController {
                 guard generation == hostGeneration else { return }
                 // An uncertain transport acknowledgement keeps the stable request ID for reconciliation.
                 if error is ShaderRequestError {
-                    let keepsText = restoreDraft(for: request.id, resendsRequest: false)
+                    let keepsDraft = restoreDraft(for: request.id, resendsRequest: false)
                     if request.purpose == .creative { savePending(nil) }
-                    showBanner(error.localizedDescription + (keepsText ? "\n" + Self.keptText : ""))
+                    showBanner(error.localizedDescription + (keepsDraft ? "\n" + keptMessage : ""))
                 } else { connected = false; onLockChanged?() }
             }
         }
