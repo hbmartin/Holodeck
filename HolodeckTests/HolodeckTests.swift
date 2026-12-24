@@ -1988,7 +1988,8 @@ extension HolodeckTests {
             let mac = try RequestMac()
             let (presenter, controller, _) = try await requestController(mac, defaults: requestDefaults())
             pressDone(try await openKeyboard(controller, in: presenter), typing: "Make it warmer")
-            try await waitUntil("the request runs") { controller.blocksBrowsing }
+            // Browsing locks as soon as submission starts, before the Mac receives it.
+            try await waitUntil("the request runs") { mac.jobs.count == 1 && controller.blocksBrowsing }
             mac.connected = false
             try await waitUntil("the outage is explained") { requestMessage(in: presenter).contains("Reconnecting to your Mac") }
             var state = LocalClientState(); state.status = .connected("Another Mac")
@@ -2221,8 +2222,11 @@ extension HolodeckTests {
     }
 
     func testNewFromPhotoNeedsACameraAndAMacThatAcceptsPhotos() async throws {
+        let (device, _) = try await Self.controllerPipeline.value
         for hasCamera in [false, true] {
             let controller = try await hostController(dependencies: {
+                $0.metalDevice = device
+                $0.shaderCompilerFactory = ShaderCompilerFactoryKey.liveValue
                 $0.photoCamera = { hasCamera ? FakePhotoCamera() : nil }
             })
             let button = try XCTUnwrap(controller.view.subviewsRecursive.first {

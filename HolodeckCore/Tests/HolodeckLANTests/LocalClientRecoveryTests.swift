@@ -1,6 +1,7 @@
 import XCTest
 import Network
 import Clocks
+import HolodeckRequestModel
 import MetalShaderRuntime
 @testable import HolodeckCatalog
 @testable import HolodeckLAN
@@ -48,6 +49,23 @@ final class LocalClientRecoveryTests: XCTestCase {
     }
     private func connected(_ client: LocalCatalogClient) async throws {
         try await wait { if case .connected = await client.currentState.status { return true }; return false }
+    }
+
+    func testEscapedControlPayloadIsRejectedBeforeOpeningAChannel() async throws {
+        let channel = RecoveryChannel()
+        await channel.setCapabilities(["shaderRequests1"])
+        let (client, _, _) = try fixture(remembered: mac, channel: channel)
+        await client.start()
+        try await discover([mac], client: client)
+        try await connected(client)
+        let text = String(repeating: "\n", count: LocalProtocol.maximumPayload / 2)
+        do {
+            _ = try await client.requestControl(operation: "requestAnswer", payload: .init(answer: text))
+            XCTFail("Oversized request accepted")
+        } catch ShaderRequestError.unavailable(let message) {
+            XCTAssertTrue(message.contains("8 MiB"))
+        }
+        XCTAssertEqual(channel.cancellations.value, 0)
     }
 
     func testPhotosNeedAMacThatAcceptsThemWithRequests() async throws {
