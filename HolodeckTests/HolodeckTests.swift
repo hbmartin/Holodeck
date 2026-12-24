@@ -1487,6 +1487,7 @@ private nonisolated final class TVRecoveryChannel: LocalRequestConnection, @unch
 @MainActor private final class FakePhotoCamera: PhotoCamera {
     let preview = UIView()
     var onDisconnect: (() -> Void)?
+    var onInterruptionChanged: ((Bool) -> Void)?
     /// What each start does. Later ones succeed.
     var starts: [Result<Bool, any Error>] = []
     var failsCaptures = 0
@@ -2279,6 +2280,10 @@ extension HolodeckTests {
         try await waitUntil("the photo is reviewed") { button("Use Photo", in: capture) != nil }
         XCTAssertEqual(label("message", in: capture), "Your Mac sends this photo to Codex.")
 
+        camera.onInterruptionChanged?(true)
+        camera.onInterruptionChanged?(false)
+        XCTAssertNotNil(button("Use Photo", in: capture))
+
         // The photo stays usable without the device that took it.
         camera.onDisconnect?()
         try await press("Retake", in: capture)
@@ -2287,6 +2292,31 @@ extension HolodeckTests {
         XCTAssertEqual(camera.captures, 2)
         XCTAssertEqual(camera.stops, 1)
         XCTAssertEqual(results(), [try RequestPhoto.encode(camera.picture)])
+    }
+
+    func testPhotoInterruptionResumesPreviewWithoutRestartingCountdown() async throws {
+        let camera = FakePhotoCamera(), clock = TestClock()
+        camera.starts = [.failure(PhotoCameraError.interrupted)]
+        let (capture, _) = try await photoCapture(camera, clock: clock)
+        try await waitUntil("startup is paused") { label("message", in: capture) == PhotoCameraError.interrupted.localizedDescription }
+        XCTAssertNil(button("Try Again", in: capture))
+        camera.onInterruptionChanged?(false)
+        try await press("Take Photo", in: capture)
+        try await waitUntil("countdown starts") { label("countdown", in: capture) == "3" }
+        camera.onInterruptionChanged?(true)
+        XCTAssertNil(label("countdown", in: capture))
+        XCTAssertNil(button("Take Photo", in: capture))
+        XCTAssertNil(button("Try Again", in: capture))
+        camera.onInterruptionChanged?(false)
+        try await waitUntil("preview returns") { button("Take Photo", in: capture) != nil }
+        await clock.advance(by: .seconds(4))
+        XCTAssertEqual(camera.captures, 0)
+
+        camera.onInterruptionChanged?(true)
+        camera.onDisconnect?()
+        camera.onInterruptionChanged?(false)
+        XCTAssertEqual(label("message", in: capture), "The camera disconnected.")
+        XCTAssertNotNil(button("Try Again", in: capture))
     }
 
     func testPhotoCaptureExplainsProblemsAndTriesAgain() async throws {

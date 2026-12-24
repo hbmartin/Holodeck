@@ -88,6 +88,7 @@ final class UITestFixtures: NSObject {
 private final class FixturePhotoCamera: PhotoCamera {
     let preview = UIView()
     var onDisconnect: (() -> Void)?
+    var onInterruptionChanged: ((Bool) -> Void)?
     init() { preview.backgroundColor = .systemTeal }
     func start(presenting _: UIViewController) async throws -> Bool { true }
     func capture() async throws -> Data {

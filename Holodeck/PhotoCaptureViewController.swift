@@ -5,7 +5,7 @@ import UIKit
 /// Takes one photo with a connected iPhone or iPad and returns it ready to send.
 final class PhotoCaptureViewController: UIViewController {
     private enum Stage {
-        case connecting, ready, counting(Int), taking, preparing, review(Data), problem(String)
+        case connecting, interrupted, ready, counting(Int), taking, preparing, review(Data), problem(String)
     }
     @Dependency(\.continuousClock) private var clock
     private let camera: any PhotoCamera
@@ -91,6 +91,7 @@ final class PhotoCaptureViewController: UIViewController {
         let menu = UITapGestureRecognizer(target: self, action: #selector(menuPressed))
         menu.allowedPressTypes = [NSNumber(value: UIPress.PressType.menu.rawValue)]
         view.addGestureRecognizer(menu)
+        camera.onInterruptionChanged = { [weak self] in self?.interruptionChanged($0) }
         camera.onDisconnect = { [weak self] in self?.cameraDisconnected() }
         showStage()
     }
@@ -121,8 +122,10 @@ final class PhotoCaptureViewController: UIViewController {
                 stage = .counting(remaining)
                 try await clock.sleep(for: .seconds(1))
             }
+            try Task.checkCancellation()
             stage = .taking
             let picture = try await camera.capture()
+            try Task.checkCancellation()
             stage = .preparing
             let photo = try await Task.detached { try RequestPhoto.encode(picture) }.value
             try Task.checkCancellation()
@@ -134,7 +137,24 @@ final class PhotoCaptureViewController: UIViewController {
         task?.cancel()
         task = Task { [weak self] in
             do { try await work() }
+            catch PhotoCameraError.interrupted {
+                if !Task.isCancelled { self?.stage = .interrupted }
+            }
             catch { if !Task.isCancelled { self?.stage = .problem(error.localizedDescription) } }
+        }
+    }
+
+    private func interruptionChanged(_ interrupted: Bool) {
+        if !interrupted {
+            // Recheck the session before offering capture. Never restart a countdown.
+            if case .interrupted = stage { connect() }
+            return
+        }
+        switch stage {
+        case .connecting, .ready, .counting, .taking:
+            task?.cancel()
+            stage = .interrupted
+        case .interrupted, .preparing, .review, .problem: break
         }
     }
 
@@ -142,7 +162,7 @@ final class PhotoCaptureViewController: UIViewController {
         switch stage {
         // A photo that was already taken can still be used.
         case .preparing, .review, .problem: break
-        case .connecting, .ready, .counting, .taking:
+        case .connecting, .interrupted, .ready, .counting, .taking:
             task?.cancel()
             stage = .problem(PhotoCameraError.disconnected.localizedDescription)
         }
@@ -152,6 +172,7 @@ final class PhotoCaptureViewController: UIViewController {
         guard !finished else { return }
         finished = true
         task?.cancel()
+        camera.onInterruptionChanged = nil
         camera.onDisconnect = nil
         camera.stop()
         onFinish(photo)
@@ -165,7 +186,7 @@ final class PhotoCaptureViewController: UIViewController {
         case .ready: takePhoto()
         case .review(let photo): finish(photo)
         case .problem: connect()
-        case .connecting, .counting, .taking, .preparing: break
+        case .connecting, .interrupted, .counting, .taking, .preparing: break
         }
     }
 
@@ -180,6 +201,7 @@ final class PhotoCaptureViewController: UIViewController {
         var primary: String?
         var secondary: String?
         switch stage {
+        case .interrupted: message.text = PhotoCameraError.interrupted.localizedDescription
         case .connecting: message.text = "Connecting to your iPhone or iPad…"
         case .ready:
             message.text = "Show the camera a picture, object or place, then press Select."
