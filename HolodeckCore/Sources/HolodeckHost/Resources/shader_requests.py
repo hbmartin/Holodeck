@@ -246,6 +246,8 @@ class Worker:
 
     def stage(self, name, message):
         self.save(stage=name)
+        if self.timing_pass:
+            message = f"Pass {self.timing_pass} · {message}"
         emit("stage", stage=name, message=message)
 
     @contextlib.contextmanager
@@ -964,7 +966,8 @@ class Worker:
                 for name in ("baseline-workspace.json", "baseline-directories.json"):
                     (self.directory / name).unlink(missing_ok=True)
                 if self.git("status", "--porcelain", "--untracked-files=all").strip():
-                    raise OperationalError("Managed checkout has external uncommitted changes. They have been preserved.")
+                    raise OperationalError("The Mac’s shader folder has uncommitted changes. Your files are safe. "
+                                           "Commit or move the changes on the Mac, then submit again.")
                 self.check_checkout_head(head)
             self.prepare_baseline(tree)
             repair = self.checkpoint.get("verificationRepair") or {}
@@ -1802,7 +1805,6 @@ Make one candidate and return the schema. A host independently verifies and revi
 
     def technical(self, baseline=False, commands=None, *, first_phase=None):
         self.require_checker()
-        self.stage("validating", "Compiling macOS and tvOS shaders and running authoring/GPU tests")
         if not commands:
             phases = sorted(TECHNICAL_PHASES, key=lambda phase: phase != first_phase)
             commands = [[self.config["shaderTool"], "library", "validate", str(self.root), TECHNICAL_PHASES[phase],
@@ -1810,6 +1812,11 @@ Make one candidate and return the schema. A host independently verifies and revi
         for command in commands:
             phase = next((name for name, flag in TECHNICAL_PHASES.items() if flag in command), "validation")
             stage = ("baseline" if baseline else "candidate") + ("GPU" if phase == "gpu" else "Compile")
+            library = "original library" if baseline else "updated library"
+            if phase == "gpu":
+                self.stage("validating", f"Running GPU tests on the {library}")
+            else:
+                self.stage("validating", f"Compiling the {library} for Mac and Apple TV")
             with self.timed(stage):
                 try:
                     result = run(command, self.root, self.env, timeout=600, check=False)
@@ -1823,6 +1830,7 @@ Make one candidate and return the schema. A host independently verifies and revi
                     raise VerificationError(message, command=command, phase=phase)
 
     def baseline_render(self, shader_id=None, time=None):
+        self.stage("validating", "Rendering previews from the original library")
         sid = shader_id if shader_id in self.baseline_ids() else json.loads((self.root / "index.json").read_text())["defaultShaderID"]
         directory = self.directory / "baseline" / self.checkpoint["base"] / sid
         directory.mkdir(parents=True, exist_ok=True)
@@ -2006,6 +2014,7 @@ Make one candidate and return the schema. A host independently verifies and revi
               {"replyBase64": base64.b64encode(raw[:limit]).decode(), "truncated": len(raw) > limit}, durable=True)
 
     def review_shader(self, shader_id, sources, outcome, evidence_root, evidence, tool_hash):
+        self.stage("reviewing", f"Rendering previews of {shader_id} at 0, 3 and 10 seconds")
         with self.timed("sampleRender"):
             images = [self.render_sample(evidence_root, evidence, shader_id, variant, source, time)
                       for variant, source in sources.items() if source is not None for time in SAMPLE_TIMES]
@@ -2043,6 +2052,8 @@ Make one candidate and return the schema. A host independently verifies and revi
         label = "review-" + shader_id
         shader_evidence = evidence_root / shader_id
         while failures < 2:
+            action = "Retrying visual review of" if failures else "Checking the appearance and motion of"
+            self.stage("reviewing", f"{action} {shader_id}")
             try:
                 verdict = self.codex_candidate_turn(prompt, schema, label, images)
                 if (not isinstance(verdict, dict) or verdict.get("evidenceDigest") != stamp
@@ -2092,16 +2103,14 @@ Make one candidate and return the schema. A host independently verifies and revi
         evidence = {}
         reviewed = None
         if focused_sources:
-            self.stage("reviewing", f"Rechecking {target} after repair")
             if retry_render:
+                self.stage("reviewing", f"Retrying the preview of {target} at {repair['sampleTime']}s")
                 with self.timed("sampleRender"):
                     self.render_sample(evidence_root, evidence, target, "after", focused_sources["after"], repair["sampleTime"])
             self.technical()
             if not retry_render:
-                self.stage("reviewing", f"Rechecking the visual review for {target}")
                 self.review_shader(target, focused_sources, outcome, evidence_root, evidence, tool_hash)
                 reviewed = target
-        self.stage("reviewing", "Rendering samples and running independent visual review")
         for shader_id in shader_ids:
             if shader_id == reviewed:
                 continue
@@ -2432,10 +2441,18 @@ Make one candidate and return the schema. A host independently verifies and revi
                 else:
                     if conflicts or repair or malformed_count or self.checkpoint.get("scopeRecovery"):
                         self.implementation_timing_stage = "repair"
-                        self.stage("repairing", "Codex is reconciling the candidate" if conflicts else "Codex is repairing the candidate")
+                        fixes = {
+                            "compile": "Fixing a compilation error",
+                            "gpu": "Fixing a GPU test failure",
+                            "render": "Fixing a preview rendering error",
+                            "review": "Fixing a problem found in the visual review",
+                            "scope": "Correcting changes to the shader files",
+                        }
+                        message = fixes.get((repair or {}).get("phase"), "Revising the shader changes")
+                        self.stage("repairing", "Resolving conflicting shader edits" if conflicts else message)
                     else:
                         self.implementation_timing_stage = "repair" if repair_attempt else "implementation"
-                        self.stage("implementing", "Codex is working on the request")
+                        self.stage("implementing", "Fixing TV playback" if repair_attempt else "Writing shader code")
                     reply_schema = schema
                     if conflicts:
                         reply_schema = {**schema, "properties": {**schema["properties"],
@@ -2500,12 +2517,13 @@ Make one candidate and return the schema. A host independently verifies and revi
                         "attemptID": self.checkpoint["attemptID"], "base": self.checkpoint["base"],
                         "fingerprintVersion": FINGERPRINT_VERSION, "fingerprint": frozen,
                     }, durable=True)
+                    self.stage("reviewing", "Preparing the updated library for Apple TV")
                     self.prepare_publication(self.required_previews(outcome))
                     self.check_candidate_head()
                     if self.candidate_manifest() != manifest:
                         emit("discardPublication")
                         raise CleanupError("Candidate changed while preparing publication. Verified files were retained.")
-                    self.stage("pushing", "Committing verified changes and pushing to main")
+                    self.stage("pushing", "Saving the verified library to Git")
                     write(self.directory / "candidate-manifest.json", manifest)
                     write(self.directory / "evidence" / f"attempt-{self.checkpoint['verificationAttempt']}" / "candidate-manifest.json", manifest)
                     if outcome["changed"]:

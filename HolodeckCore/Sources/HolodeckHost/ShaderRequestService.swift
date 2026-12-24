@@ -4322,7 +4322,7 @@ public actor ShaderRequestService {
                 guard var record = service.records[id] else { throw ShaderRequestError.notFound }
                 record.executionID = operation; record.interrupted = false
                 record.dispatch = DispatchState(executionID: operation, priorStage: record.status.stage)
-                if case .execute = work { Self.setStatus(&record, stage: .implementing, message: "Preparing the managed checkout") }
+                if case .execute = work { Self.setStatus(&record, stage: .implementing, message: "Checking the shader folder on your Mac") }
                 return StorageProposal(records: [id: record], files: [.init(url: service.directory.appendingPathComponent("active.json"), value: id)])
             }
             try checkExecution(operation)
@@ -4494,7 +4494,7 @@ public actor ShaderRequestService {
                     if record.status.isLocal, result.outputKind != .new || !result.changed {
                         throw ShaderRequestError.invalidRequest
                     }
-                    try await update(id, stage: .publishing, message: "Installing the committed library")
+                    try await update(id, stage: .publishing, message: "Installing the updated library on your Mac")
                     let span = UUID()
                     timings.record(.stageBegan(id: span, run: attempt, stage: .catalogInstall, pass: nil), for: id)
                     let publication: CatalogReloadResult

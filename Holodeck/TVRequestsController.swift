@@ -593,14 +593,23 @@ final class TVRequestsController {
         bannerUntil = foreground ? Date().addingTimeInterval(Self.bannerDuration) : .distantFuture
         displayProgress()
     }
+    private func progressMessage(_ job: ShaderRequestStatus) -> String {
+        let now = Date()
+        func elapsed(since date: Date) -> String {
+            let seconds = max(0, Int(now.timeIntervalSince(date)))
+            return seconds < 60 ? "\(seconds)s" : "\(seconds / 60)m \(seconds % 60)s"
+        }
+        return "\(job.message) · \(elapsed(since: job.updatedAt)) this step · \(elapsed(since: job.createdAt)) total"
+    }
+
     private func displayProgress() {
         if let job = jobs.first(where: { $0.blocksBrowsing }), connected {
-            label.text = "\(job.message) · \(Int(Date().timeIntervalSince(job.createdAt)))s\n\(job.request.prompt)"
+            label.text = "\(progressMessage(job))\n\(job.request.prompt)"
         } else if pendingManual != nil, !connected {
             label.text = "Reconnecting to your Mac. Your request continues; cached Gallery browsing is available."
         } else if bannerUntil > Date() { label.text = banner }
         else if let job = jobs.first(where: { !$0.stage.terminal && $0.request.purpose == .performance }) {
-            label.text = "Optimizing \(job.request.context?.name ?? "scene") · \(job.message)"
+            label.text = "Optimizing \(job.request.context?.name ?? "scene") · \(progressMessage(job))"
         }
         else { label.text = nil }
         overlay.isHidden = label.text == nil

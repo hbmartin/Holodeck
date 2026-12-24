@@ -2249,7 +2249,19 @@ Path(sys.argv[3]).write_bytes"""
     def test_visual_repair_keeps_failed_frames_and_independent_verdicts(self):
         self.trace_tool()
         self.request['prompt']='visual-repair';self.save_request();code,events=self.run_worker();self.assertEqual(code,0,events)
-        verdicts=[json.loads(p.read_text()) for p in (self.job/'evidence').glob('*/alpha/verdict.json')]
+        messages = [event['message'] for event in events if event['event'] == 'stage']
+        self.assertIn('Pass 1 · Writing shader code', messages)
+        self.assertEqual([message for message in messages if message.startswith('Pass 2')], [
+            'Pass 2 · Fixing a problem found in the visual review',
+            'Pass 2 · Compiling the updated library for Mac and Apple TV',
+            'Pass 2 · Running GPU tests on the updated library',
+            'Pass 2 · Rendering previews of alpha at 0, 3 and 10 seconds',
+            'Pass 2 · Checking the appearance and motion of alpha',
+            'Pass 2 · Preparing the updated library for Apple TV',
+            'Pass 2 · Saving the verified library to Git',
+        ])
+        paths = sorted((self.job/'evidence').glob('*/alpha/verdict.json'))
+        verdicts = [json.loads(path.read_text()) for path in paths]
         self.assertEqual(len(verdicts),2);self.assertEqual([v['passed'] for v in verdicts],[False,True])
         self.assertEqual(len(list((self.job/'evidence').glob('*/alpha/*/*.png'))),12)
         repair = self.repair_context()
@@ -2472,6 +2484,8 @@ Path(sys.argv[3]).write_bytes"""
     def test_external_dirty_checkout_is_preserved(self):
         (self.root/'shaders/alpha/body.metal').write_text('USER WORK\n')
         code,events=self.run_worker();self.assertNotEqual(code,0)
+        failure = next(event for event in events if event['event'] == 'failure')
+        self.assertIn('on the Mac, then submit again', failure['message'])
         self.assertEqual((self.root/'shaders/alpha/body.metal').read_text(),'USER WORK\n')
 
     def test_host_skips_all_local_hooks_without_changing_configuration(self):
