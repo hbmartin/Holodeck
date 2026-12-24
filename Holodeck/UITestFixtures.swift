@@ -26,6 +26,7 @@ final class UITestFixtures: NSObject {
                      "Startup UI test controls require a valid HOLODECK_UI_TEST_CATALOG fixture")
         if configuration.storageSuite != nil {
             dependencies.sunLocation = { NoSunLocation() }
+            dependencies.photoCamera = { nil }
             configuration.cleanupStorageSuite()
             if configuration.contains("--ui-test-cleanup-storage-suite"), let suite = configuration.storageSuite {
                 try? LocalCatalogClient.removeTestingSecrets(namespace: suite)

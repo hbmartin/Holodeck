@@ -67,10 +67,12 @@ private final class ContinuityCamera: NSObject, PhotoCamera, AVContinuityDeviceP
     func start(presenting presenter: UIViewController) async throws -> Bool {
         // The person can leave before this runs, and nothing would close a picker opened after that.
         try Task.checkCancellation()
-        if device?.isConnected == true {
-            guard !runner.session.isInterrupted else { throw PhotoCameraError.interrupted }
-            if runner.session.isRunning { return true }
+        if let device, device.isConnected {
+            return try await startConfiguredSession(for: device)
         }
+        // A disconnected device can still send session notifications over the picker.
+        stopObserving()
+        device = nil
         // Without permission, connecting a device would lead nowhere.
         let authorization = AVCaptureDevice.authorizationStatus(for: .video)
         guard authorization != .denied, authorization != .restricted else { throw PhotoCameraError.denied }
@@ -83,13 +85,16 @@ private final class ContinuityCamera: NSObject, PhotoCamera, AVContinuityDeviceP
         guard let camera, camera.isConnected else { return false }
         guard await AVCaptureDevice.requestAccess(for: .video) else { throw PhotoCameraError.denied }
         try Task.checkCancellation()
-        stopObserving()
-        device = nil
         try await runner.use(camera.uniqueID)
         try Task.checkCancellation()
         device = camera
         observe(camera)
-        await runner.start()
+        return try await startConfiguredSession(for: camera)
+    }
+
+    private func startConfiguredSession(for camera: AVCaptureDevice) async throws -> Bool {
+        guard !runner.session.isInterrupted else { throw PhotoCameraError.interrupted }
+        if !runner.session.isRunning { await runner.start() }
         try Task.checkCancellation()
         // The device can leave before its notifications are observed.
         guard camera.isConnected else { throw PhotoCameraError.disconnected }
@@ -242,7 +247,7 @@ nonisolated private final class CaptureSessionRunner: @unchecked Sendable {
     func start() async {
         await withCheckedContinuation { continuation in
             queue.async { [self] in
-                session.startRunning()
+                if !session.isRunning, !session.isInterrupted { session.startRunning() }
                 continuation.resume()
             }
         }

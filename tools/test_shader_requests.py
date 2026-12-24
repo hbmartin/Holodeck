@@ -461,6 +461,26 @@ if check:
         self.assertIn('"capturedContext": null', review['prompt'])
         for call in (implementation, review): self.assertNotIn('reference photo', call['prompt'])
 
+    def test_environment_review_pairs_synthetic_conditions_before_live_capture(self):
+        self.codex.write_text(CODEX.replace(r"'EDIT\n'", r"'fragmentShaderWithEnvironment\n'"))
+        self.tool.write_text(TOOL.replace("Path(sys.argv[3]).write_bytes", """
+if Path(args[2]).stem in ('night', 'winter'):
+    assert args[args.index('--time') + 1] == '3'
+    assert '--sun-azimuth' in args and '--day-seconds' in args
+    if Path(args[2]).stem == 'night':
+        assert float(args[args.index('--sun-altitude') + 1]) < 0
+    else:
+        assert float(args[args.index('--year-fraction') + 1]) == 0
+Path(sys.argv[3]).write_bytes"""))
+        code, events = self.run_worker()
+        self.assertEqual(code, 0, events)
+        implementation, review = self.invocations()
+        self.assertIn("night and winter noon", review["prompt"])
+        args = review["args"]
+        images = [Path(value) for flag, value in zip(args, args[1:]) if flag == "--image"]
+        self.assertEqual([p.stem for p in images], ["0", "3", "10", "night", "winter"] * 2 + ["captured"])
+        self.assertEqual([p.parent.name for p in images[:-1]], ["before"] * 5 + ["after"] * 5)
+
     def test_photo_guides_implementation_and_only_the_primary_review(self):
         photo = self.job/'photo.jpg'; photo.write_bytes(b'\xff\xd8 a drawing held up to the camera')
         self.request['prompt'] = 'helper'

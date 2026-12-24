@@ -13,6 +13,7 @@ final class PhotoCaptureViewController: UIViewController {
     private let onFinish: (Data?) -> Void
     private var stage = Stage.connecting { didSet { showStage() } }
     private var task: Task<Void, Never>?
+    private var lastStart: Task<Void, Never>?
     private var finished = false
     private let still = UIImageView()
     private let countdown = UILabel()
@@ -108,12 +109,18 @@ final class PhotoCaptureViewController: UIViewController {
     }
 
     private func connect() {
+        // Cancellation alone cannot finish a pending device picker. Serialize starts
+        // so a resume or retry never replaces its outstanding continuation.
+        let previous = lastStart
         stage = .connecting
         run { [self] in
+            await previous?.value
+            try Task.checkCancellation()
             let connected = try await camera.start(presenting: self)
             try Task.checkCancellation()
             if connected { stage = .ready } else { finish(nil) }
         }
+        lastStart = task
     }
 
     private func takePhoto() {

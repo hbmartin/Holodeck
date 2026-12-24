@@ -33,10 +33,23 @@ if __name__ == "__main__":
         raise SystemExit("Usage: generate_time_zone_cities.py [- < zone.tab]")
     if not rows:
         raise SystemExit("Empty zone.tab")
+    # IANA backward's #= annotations preserve the intended city when tzdata.zi
+    # merges zones with equivalent clocks but different geographic locations.
+    geographic_aliases = {
+        "Africa/Asmera": "Africa/Asmara",
+        "America/Virgin": "America/St_Thomas",
+        "Iceland": "Atlantic/Reykjavik",
+        "Pacific/Ponape": "Pacific/Pohnpei",
+        "Pacific/Truk": "Pacific/Chuuk",
+    }
+    # Yap has no zone.tab entry. Use Colonia, Yap rather than Port Moresby.
+    if "Pacific/Chuuk" in rows:
+        rows.setdefault("Pacific/Yap", "9.516667 138.133333")
     # Foundation preserves legacy identifiers such as US/Pacific.
     for line in Path("/usr/share/zoneinfo/tzdata.zi").read_text().splitlines():
         if line.startswith(("L ", "Link ")):
             _, target, alias, *_ = line.split()
+            target = geographic_aliases.get(alias, target)
             if target in rows:
                 rows.setdefault(alias, rows[target])
     table = [f"    {name} {coordinates}" for name, coordinates in sorted(rows.items())]

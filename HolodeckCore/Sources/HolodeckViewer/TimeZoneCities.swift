@@ -11,7 +11,7 @@ enum TimeZoneCities {
     Africa/Addis_Ababa 9.033333 38.700000
     Africa/Algiers 36.783333 3.050000
     Africa/Asmara 15.333333 38.883333
-    Africa/Asmera -1.283333 36.816667
+    Africa/Asmera 15.333333 38.883333
     Africa/Bamako 12.650000 -8.000000
     Africa/Bangui 4.366667 18.583333
     Africa/Banjul 13.466667 -16.650000
@@ -224,7 +224,7 @@ enum TimeZoneCities {
     America/Toronto 43.650000 -79.383333
     America/Tortola 18.450000 -64.616667
     America/Vancouver 49.266667 -123.116667
-    America/Virgin 18.468333 -66.106111
+    America/Virgin 18.350000 -64.933333
     America/Whitehorse 60.716667 -135.050000
     America/Winnipeg 49.883333 -97.150000
     America/Yakutat 59.546944 -139.727222
@@ -466,7 +466,7 @@ enum TimeZoneCities {
     GB-Eire 51.508333 -0.125278
     HST 21.306944 -157.858333
     Hongkong 22.283333 114.150000
-    Iceland 5.316667 -4.033333
+    Iceland 64.150000 -21.850000
     Indian/Antananarivo -18.916667 47.516667
     Indian/Chagos -7.333333 72.416667
     Indian/Christmas -10.416667 105.716667
@@ -527,7 +527,7 @@ enum TimeZoneCities {
     Pacific/Palau 7.333333 134.483333
     Pacific/Pitcairn -25.066667 -130.083333
     Pacific/Pohnpei 6.966667 158.216667
-    Pacific/Ponape -9.533333 160.200000
+    Pacific/Ponape 6.966667 158.216667
     Pacific/Port_Moresby -9.500000 147.166667
     Pacific/Rarotonga -21.233333 -159.766667
     Pacific/Saipan 15.200000 145.750000
@@ -535,10 +535,10 @@ enum TimeZoneCities {
     Pacific/Tahiti -17.533333 -149.566667
     Pacific/Tarawa 1.416667 173.000000
     Pacific/Tongatapu -21.133333 -175.200000
-    Pacific/Truk -9.500000 147.166667
+    Pacific/Truk 7.416667 151.783333
     Pacific/Wake 19.283333 166.616667
     Pacific/Wallis -13.300000 -176.166667
-    Pacific/Yap -9.500000 147.166667
+    Pacific/Yap 9.516667 138.133333
     Poland 52.250000 21.000000
     Portugal 38.716667 -9.133333
     ROC 25.050000 121.500000

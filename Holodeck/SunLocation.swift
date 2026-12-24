@@ -81,6 +81,7 @@ final class TVSunLocation: NSObject, SunLocation, @preconcurrency CLLocationMana
 
     func authorizationChanged() {
         guard authorized else {
+            requestedLocation = false
             defaults.removeObject(forKey: Self.key)
             environment.setCoordinates(nil)
             return
@@ -92,12 +93,19 @@ final class TVSunLocation: NSObject, SunLocation, @preconcurrency CLLocationMana
     }
 
     func locationManager(_: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        if let fix = locations.last { accept(fix) }
+        guard let fix = locations.last else {
+            requestedLocation = false
+            return
+        }
+        accept(fix)
     }
 
     func accept(_ fix: CLLocation) {
         guard authorized, fix.horizontalAccuracy >= 0,
-              CLLocationCoordinate2DIsValid(fix.coordinate) else { return }
+              CLLocationCoordinate2DIsValid(fix.coordinate) else {
+            requestedLocation = false
+            return
+        }
         let latitude = (fix.coordinate.latitude * 10).rounded() / 10
         let longitude = (fix.coordinate.longitude * 10).rounded() / 10
         defaults.set([latitude, longitude], forKey: Self.key)
@@ -105,7 +113,8 @@ final class TVSunLocation: NSObject, SunLocation, @preconcurrency CLLocationMana
     }
 
     func locationManager(_: CLLocationManager, didFailWithError _: Error) {
-        // Keep the last authorized fix or the time-zone fallback on transient failures.
-        authorizationChanged()
+        // Keep the fallback and retry on the next activation, without a callback loop.
+        requestedLocation = false
+        if !authorized { authorizationChanged() }
     }
 }

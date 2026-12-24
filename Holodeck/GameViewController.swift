@@ -665,6 +665,7 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
             updateStatus()
             return
         }
+        newShaderButton.contextMenuInteraction?.dismissMenu()
         pickerIsVisible = false
         returnFocusButton = nil
         emptyPickerFocusButton = nil
@@ -909,17 +910,18 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
     }
 
     private func updateGalleryControls() {
-        updateCatalogNotice()
+        // Opening and reloading both perform their own focus pass after layout.
+        updateCatalogNotice(restoreFocus: false)
         updateCardsFocusGuide(focused: UIFocusSystem.focusSystem(for: view)?.focusedItem as? UIView)
     }
 
-    private func updateCatalogNotice() {
+    private func updateCatalogNotice(restoreFocus: Bool = true) {
         updateNotice.text = session.catalogUpdateFailure?.message
         updateNotice.isHidden = session.catalogUpdateFailure == nil
         let wasFocused = UIFocusSystem.focusSystem(for: view)?.focusedItem === retryUpdatesButton
         retryUpdatesButton.isHidden = session.catalogUpdateFailure == nil
         retryUpdatesButton.isEnabled = !session.isRefreshing
-        if wasFocused, retryUpdatesButton.isHidden { restoreControlFocus() }
+        if restoreFocus, wasFocused, retryUpdatesButton.isHidden { restoreControlFocus() }
     }
 
     private func updateCardsFocusGuide(focused: UIView?) {
@@ -934,17 +936,23 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
     private func refreshBrowsing() {
         let focused = UIFocusSystem.focusSystem(for: view)?.focusedItem as? UIButton
         let focusedControl = focused === retryUpdatesButton || focused?.isDescendant(of: localControls) == true ? focused : nil
-        updateGalleryControls()
-        browsingIndexPath = browsingShaderID.flatMap { id in visibleShaders.firstIndex { $0.id == id }.map { IndexPath(item: $0, section: 0) } }
-        browsingIndexPath = browsingIndexPath ?? (visibleShaders.isEmpty ? nil : preferredShaderIndexPath)
-        browsingShaderID = browsingIndexPath.map { visibleShaders[$0.item].id }
+        let item = browsingShaderID.flatMap { id in visibleShaders.firstIndex { $0.id == id } }
+        let target = item.map { IndexPath(item: $0, section: 0) } ?? (visibleShaders.isEmpty ? nil : preferredShaderIndexPath)
+        browsingIndexPath = target
+        browsingShaderID = target.map { visibleShaders[$0.item].id }
         lastRowFocusGuide.isEnabled = false
         collectionView.reloadData()
+        // Hiding a focused Retry button can immediately transfer focus to a cell.
+        // Let the new snapshot own the cells before updating the controls.
+        updateGalleryControls()
         updateStatus()
         if pickerIsVisible {
             view.layoutIfNeeded()
-            if let browsingIndexPath { collectionView.scrollToItem(at: browsingIndexPath, at: .centeredVertically, animated: false) }
+            if let target { collectionView.scrollToItem(at: target, at: .centeredVertically, animated: false) }
             collectionView.layoutIfNeeded()
+            // Layout can deliver intermediate focus callbacks from the old snapshot.
+            browsingIndexPath = target
+            browsingShaderID = target.map { visibleShaders[$0.item].id }
             restoreControlFocus(to: focusedControl)
         }
     }
