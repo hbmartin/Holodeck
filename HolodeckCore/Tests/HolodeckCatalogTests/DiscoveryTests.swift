@@ -137,6 +137,7 @@ final class DiscoveryTests: XCTestCase {
         for index in snapshot.manifest.shaders.indices { snapshot.manifest.shaders[index].updatedAt = "2026-10-09T17:00:00Z" }
         snapshot.manifest.shaders[2].updatedAt = "2026-10-11T00:00:00Z" // waves
         snapshot.manifest.shaders[1].updatedAt = "2026-10-01T00:00:00Z" // aurora
+        snapshot.manifest.collections![0].shaderIDs.reverse() // Now lists Chrome, a later addition, before Kaleidoscope.
         let catalog = try snapshot.validated()
         XCTAssertEqual(SceneFilterCache(newestFirst: true).filter(catalog).map(\.id),
                        ["waves", "iridescent", "brushed-gold", "chrome", "starfield", "kaleidoscope", "plasma", "aurora"])
@@ -145,7 +146,7 @@ final class DiscoveryTests: XCTestCase {
                        ["waves", "chrome", "kaleidoscope", "aurora"])
         XCTAssertEqual(SceneFilterCache().filter(catalog).map(\.id), catalog.shaders.map(\.id), "Other lists keep the library's order")
         var undated = catalog.shaders[2]; undated.updatedAt = nil
-        XCTAssertEqual(SceneLibrary.newestFirst([undated, catalog.shaders[1]]).map(\.id), ["aurora", "waves"])
+        XCTAssertEqual(SceneLibrary.newestFirst([undated, catalog.shaders[1]], in: catalog.shaders).map(\.id), ["aurora", "waves"])
     }
 
     func testRefreshPersistsSanitizedDiscoveryAndInvalidRefreshRetainsSnapshot() async throws {

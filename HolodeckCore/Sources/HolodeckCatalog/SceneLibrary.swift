@@ -35,12 +35,13 @@ nonisolated public enum SceneLibrary {
         let values = Set(shaders.compactMap { $0.discovery.map { SceneDiscovery.normalized($0.motion) } })
         return ["slow", "steady", "fast"].filter { values.contains($0) } + values.subtracting(["slow", "steady", "fast"]).sorted()
     }
-    /// Orders scenes by update date. The library appends new scenes, so on equal dates the later one comes first.
-    static func newestFirst(_ shaders: [ShaderDefinition]) -> [ShaderDefinition] {
-        shaders.enumerated().sorted { left, right in
-            let dates = (left.element.updatedAt ?? .distantPast, right.element.updatedAt ?? .distantPast)
-            return dates.0 == dates.1 ? left.offset > right.offset : dates.0 > dates.1
-        }.map(\.element)
+    /// Orders scenes by update date. The library appends new scenes, so on equal dates the one added later comes first,
+    /// whatever order a collection lists them in.
+    static func newestFirst(_ scenes: [ShaderDefinition], in library: [ShaderDefinition]) -> [ShaderDefinition] {
+        let positions = Dictionary(library.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: { first, _ in first })
+        return scenes.sorted { left, right in
+            (left.updatedAt ?? .distantPast, positions[left.id] ?? -1) > (right.updatedAt ?? .distantPast, positions[right.id] ?? -1)
+        }
     }
     public static func filter(_ shaders: [ShaderDefinition], query: String, favoritesOnly: Bool,
                               favorites: Set<String>, collection: CatalogCollection? = nil,
@@ -88,7 +89,7 @@ nonisolated public enum SceneLibrary {
         if next != key {
             let matches = SceneLibrary.filter(catalog.shaders, query: query, favoritesOnly: favoritesOnly, favorites: favorites,
                                               collection: catalog.collections.first { $0.id == collectionID }, mood: mood, motion: motion)
-            results = newestFirst ? SceneLibrary.newestFirst(matches) : matches
+            results = newestFirst ? SceneLibrary.newestFirst(matches, in: catalog.shaders) : matches
             key = next
             computationCount += 1
         }
