@@ -268,6 +268,13 @@ final class ShaderRequestTests: XCTestCase {
                 let late = try await restarted.control(operation: "requestSubmit", payload: .init(request: request), deviceID: "TV-A")
                 XCTAssertEqual(late.jobs.first?.stage, .cancelled, "A late retry still matches")
                 XCTAssertFalse(exists())
+
+                // Deleting the request frees its ID, so the next one's photo must also be removed.
+                try await restarted.deleteFinished(request.id)
+                _ = try await restarted.control(operation: "requestSubmit", payload: .init(request: request), deviceID: "TV-A")
+                XCTAssertTrue(exists())
+                try await restarted.cancelQueued(request.id)
+                try await waitFor { !exists() }
             }
 
             // The Mac app can quit before it removes the photo.
@@ -277,6 +284,19 @@ final class ShaderRequestTests: XCTestCase {
             try await waitFor { !exists() }
             XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appendingPathComponent("request.json").path))
         }
+    }
+    func testARetryCannotAddAPhotoToAnAcceptedRequest() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let service = try await service(root)
+        let context = try context()
+        var request = ShaderRequest(prompt: "Make it warmer", context: context)
+        _ = try await service.control(operation: "requestSubmit", payload: .init(request: request), deviceID: "TV-A")
+        request.photo = try RequestPhoto.encode(context.screenshot)
+        do {
+            _ = try await service.control(operation: "requestSubmit", payload: .init(request: request), deviceID: "TV-A")
+            XCTFail("Added photo accepted")
+        } catch ShaderRequestError.invalidRequest {}
     }
     func testWorkerReadsThePhotoBeforeAFailureRemovesIt() async throws {
         let (root, script) = try recoveryFixture()

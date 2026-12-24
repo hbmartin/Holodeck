@@ -4152,7 +4152,8 @@ public actor ShaderRequestService {
                 let original = try JSONDecoder().decode(ShaderRequest.self, from: Data(contentsOf: folder(request.id).appendingPathComponent("request.json")))
                 guard original == stored else { throw ShaderRequestError.invalidRequest }
                 // A late retry still matches after the finished request's photo is removed.
-                if let saved = try? Data(contentsOf: photo), saved != request.photo { throw ShaderRequestError.invalidRequest }
+                let saved = try? Data(contentsOf: photo)
+                guard saved == request.photo || (saved == nil && existing.status.stage.terminal) else { throw ShaderRequestError.invalidRequest }
                 return StorageProposal()
             }
             if acceptedPerformanceID(request, deviceID: deviceID) != nil { return StorageProposal() }
@@ -4217,9 +4218,11 @@ public actor ShaderRequestService {
     }
     /// A photo is needed only while its request runs. Every wakeup, including startup, retries an unfinished removal.
     private func removeFinishedPhotos() {
-        let finished = records.filter { $0.value.status.stage.terminal && $0.key != activeID && !photolessRequests.contains($0.key) }.map(\.key)
+        let finished = records.filter { $0.value.status.stage.terminal && $0.key != activeID }.map(\.key)
+        // A deleted request's ID can be submitted again with a photo.
+        photolessRequests.formIntersection(finished)
         var photos: [URL] = []
-        for id in finished {
+        for id in finished where !photolessRequests.contains(id) {
             let photo = folder(id).appendingPathComponent(RequestPhoto.filename)
             if RequestProcessIdentity.evidenceExists(photo) { photos.append(photo) } else { photolessRequests.insert(id) }
         }
