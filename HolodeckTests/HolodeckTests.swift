@@ -991,7 +991,9 @@ final class HolodeckTests: XCTestCase {
         addTeardownBlock { await compiler.cancelAll() }
         let controller = try await hostController(size: size, preferences: preferences, clock: clock, dependencies: {
             if let sunLocation { $0.sunLocation = { sunLocation } }
-            $0.sceneEnvironment = SceneEnvironment(uniforms: { .preview }, setCoordinates: { _ in })
+            $0.sceneEnvironment = SceneEnvironment(uniforms: { .preview }, setCoordinates: { _ in
+                // Controlled rendering always uses the fixed preview.
+            })
             $0.metalDevice = device
             $0.shaderCompilerFactory = { _, _ in compiler }
         })

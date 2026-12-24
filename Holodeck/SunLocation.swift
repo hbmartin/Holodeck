@@ -8,7 +8,9 @@ protocol SunLocation: AnyObject {
 }
 
 final class NoSunLocation: SunLocation {
-    func sceneNeedsSun() {}
+    func sceneNeedsSun() {
+        // Test hosts and fixtures must never prompt for location.
+    }
 }
 
 extension DependencyValues {
@@ -73,7 +75,7 @@ final class TVSunLocation: NSObject, SunLocation, @preconcurrency CLLocationMana
         authorizationChanged()
     }
 
-    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+    func locationManagerDidChangeAuthorization(_: CLLocationManager) {
         authorizationChanged()
     }
 
@@ -89,7 +91,7 @@ final class TVSunLocation: NSObject, SunLocation, @preconcurrency CLLocationMana
         }
     }
 
-    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+    func locationManager(_: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         if let fix = locations.last { accept(fix) }
     }
 
@@ -102,7 +104,7 @@ final class TVSunLocation: NSObject, SunLocation, @preconcurrency CLLocationMana
         environment.setCoordinates(SceneCoordinates(latitude: latitude, longitude: longitude))
     }
 
-    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+    func locationManager(_: CLLocationManager, didFailWithError _: Error) {
         // Keep the last authorized fix or the time-zone fallback on transient failures.
         authorizationChanged()
     }
