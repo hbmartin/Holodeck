@@ -141,47 +141,6 @@ final class HolodeckTests: XCTestCase {
         XCTAssertFalse(gate.isSubmitting)
     }
 
-    func testUserActivationDismissesOpenChooserButStartupLeavesItOpen() async throws {
-        for userSelection in [false, true] {
-            let (controller, compiler, pipeline) = try await controlledController()
-            try await waitForRequest("plasma", in: compiler)
-            var selection = try XCTUnwrap(controller.shaderSelectionTask)
-            controller.openPickerFromRemote()
-            if userSelection {
-                await compiler.complete("plasma", pipeline: pipeline)
-                try await waitForSelection(selection)
-                let cards: UICollectionView = try findView("shader-cards", in: controller)
-                controller.collectionView(cards, didSelectItemAt: IndexPath(item: 1, section: 0))
-                try await waitForRequest("aurora", in: compiler)
-                selection = try XCTUnwrap(controller.shaderSelectionTask)
-            }
-            let button: UIButton = try findView("collection-filter", in: controller)
-            button.sendActions(for: .primaryActionTriggered)
-            let presented = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-                controller.presentedViewController is UIAlertController && controller.presentedViewController?.isBeingPresented == false
-            }, object: controller)
-            try await waitForExpectation(presented)
-            await compiler.complete(userSelection ? "aurora" : "plasma", pipeline: pipeline)
-            try await waitForSelection(selection)
-            let picker: UIView = try findView("shader-picker", in: controller)
-            XCTAssertEqual(picker.isHidden, userSelection)
-            if userSelection {
-                let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-                    controller.presentedViewController == nil
-                }, object: controller)
-                try await waitForExpectation(dismissed)
-            }
-            else {
-                XCTAssertTrue(controller.presentedViewController is UIAlertController)
-                controller.closePickerFromRemote()
-                let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-                    controller.presentedViewController == nil
-                }, object: controller)
-                try await waitForExpectation(dismissed)
-            }
-        }
-    }
-
     func testRefreshKeepsUserSelectionFailureVisibleOverPlayback() async throws {
         let (controller, compiler, pipeline) = try await controlledController()
         try await waitForRequest("plasma", in: compiler)
@@ -224,7 +183,7 @@ final class HolodeckTests: XCTestCase {
         XCTAssertEqual(status.text, "Loading Aurora…")
         await compiler.complete("aurora", pipeline: pipeline)
         try await waitForSelection(pending)
-        XCTAssertTrue(status.text?.hasPrefix("Now showing Aurora") == true)
+        XCTAssertNil(status.text)
         controller.openPickerFromRemote()
         XCTAssertEqual(controller.indexPathForPreferredFocusedView(in: collection)?.item, 2)
     }
@@ -251,7 +210,7 @@ final class HolodeckTests: XCTestCase {
         refreshed.publicationRevision = String(repeating: "a", count: 40)
         controller.applyCatalog(try! refreshed.validated())
         let status: UILabel = try findView("shader-status", in: controller)
-        XCTAssertTrue(status.text?.hasPrefix("Now showing Plasma") == true)
+        XCTAssertNil(status.text)
         XCTAssertEqual(preferences.id, "plasma")
         controller.collectionView(collection, didSelectItemAt: IndexPath(item: 0, section: 0)) // The newest scene comes first.
         try await waitForRequest("ninth-shader", in: compiler)
@@ -352,7 +311,7 @@ final class HolodeckTests: XCTestCase {
         XCTAssertFalse(picker.isHidden)
         XCTAssertTrue(hint.isHidden)
         XCTAssertEqual(collection.contentOffset, offset)
-        XCTAssertTrue(status.text?.hasPrefix("Now showing Plasma") == true)
+        XCTAssertNil(status.text)
     }
 
     func testInitialLoadingContinuesAfterBackDismissal() async throws {
@@ -373,7 +332,7 @@ final class HolodeckTests: XCTestCase {
         let status: UILabel = try findView("shader-status", in: controller)
         XCTAssertTrue(picker.isHidden)
         XCTAssertFalse(hint.isHidden)
-        XCTAssertTrue(status.text?.hasPrefix("Now showing Plasma") == true)
+        XCTAssertNil(status.text)
     }
 
     func testInitialFailureKeepsPickerAndBrowsingPosition() async throws {
@@ -433,7 +392,7 @@ final class HolodeckTests: XCTestCase {
                     try await waitForSelection(fallback)
                 }
                 XCTAssertFalse(picker.isHidden)
-                XCTAssertTrue(status.text?.hasPrefix("Now showing Plasma") == true)
+                XCTAssertNil(status.text)
                 let plasma = try XCTUnwrap(collection.cellForItem(at: IndexPath(item: 0, section: 0)))
                 XCTAssertEqual(plasma.accessibilityValue, "Now showing")
                 XCTAssertTrue(hint.isHidden)
@@ -485,7 +444,7 @@ final class HolodeckTests: XCTestCase {
         let picker: UIView = try findView("shader-picker", in: controller)
         XCTAssertFalse(picker.isHidden)
         XCTAssertEqual(status.text, before)
-        XCTAssertTrue(status.text?.hasPrefix("Now showing Plasma") == true)
+        XCTAssertNil(status.text)
     }
 
     func testBackTreatsTheGalleryAsTheTopLevel() async throws {
@@ -505,16 +464,6 @@ final class HolodeckTests: XCTestCase {
         controller.closePickerFromRemote()
         XCTAssertEqual(controller.backAction, .openGallery)
         controller.openPickerFromRemote()
-
-        let button: UIButton = try findView("collection-filter", in: controller)
-        button.sendActions(for: .primaryActionTriggered)
-        XCTAssertEqual(controller.backAction, .ignore, "The chooser is still opening")
-        try await waitForDialog(in: controller)
-        XCTAssertEqual(controller.backAction, .closeChooser)
-        controller.closePickerFromRemote()
-        XCTAssertEqual(controller.backAction, .ignore, "A second press must not leave the app")
-        try await waitForNoDialog(in: controller)
-        XCTAssertEqual(controller.backAction, .system)
 
         let dialog = UIAlertController(title: "One detail needed", message: nil, preferredStyle: .alert)
         dialog.addAction(UIAlertAction(title: "Back", style: .cancel))
@@ -700,7 +649,7 @@ final class HolodeckTests: XCTestCase {
             let status: UILabel = try findView("shader-status", in: controller)
             XCTAssertTrue(picker.isHidden)
             XCTAssertTrue(hint.isHidden)
-            XCTAssertTrue(status.text?.hasPrefix("Now showing Aurora") == true)
+            XCTAssertNil(status.text)
         }
     }
 
@@ -1347,9 +1296,13 @@ extension HolodeckTests {
         var state = LocalClientState(); state.status = .connected("Test Mac")
         controller.applyLocalState(state)
         let connection: UILabel = try findView("mac-connection-status", in: controller)
-        XCTAssertEqual(connection.text, "Connected to Test Mac")
+        XCTAssertTrue(connection.isHidden)
+        let mac: UIButton = try findView("change-mac", in: controller)
+        XCTAssertEqual(mac.currentTitle, "Connected to Test Mac")
         XCTAssertEqual(status.text, "catalog.json: Broken catalog")
         state.status = .permissionDenied; controller.applyLocalState(state)
+        XCTAssertEqual(mac.currentTitle, "Change Mac")
+        XCTAssertFalse(connection.isHidden)
         XCTAssertEqual(status.text, "catalog.json: Broken catalog")
     }
 
@@ -2221,6 +2174,36 @@ extension HolodeckTests {
         XCTAssertEqual(mac.submissions[0].photo, photo)
     }
 
+    func testConnectedGalleryHasThreeEqualActionsWithPhotoSupport() async throws {
+        let (device, _) = try await Self.controllerPipeline.value
+        let fixture = UITestConfiguration(arguments: ["--ui-test-shader-requests"], applicationID: "me.haroldmartin.Holodeck")
+        let client = try XCTUnwrap(fixture.makeShaderRequestsClient())
+        addTeardownBlock { await client.stop() }
+        let controller = try await hostController(dependencies: {
+            $0.catalogService = CatalogService(initialCatalog: TestCatalog.catalog, storage: TestCatalog.storage, enabled: false, usesLocalNetwork: true)
+            $0.localCatalogClient = client
+            $0.metalDevice = device
+            $0.shaderCompilerFactory = ShaderCompilerFactoryKey.liveValue
+            $0.photoCamera = { FakePhotoCamera() }
+        })
+        await controller.shaderSelectionTask?.value
+        controller.openPickerFromRemote()
+        let mac: UIButton = try findView("change-mac", in: controller)
+        let refresh: UIButton = try findView("check-scene-updates", in: controller)
+        let create: UIButton = try findView("new-shader", in: controller)
+        try await waitUntil("the Mac accepts photo requests") { create.isEnabled && create.menu != nil }
+        XCTAssertEqual(mac.currentTitle, "Connected to Request Test Mac")
+        XCTAssertEqual(refresh.currentTitle, "Refresh from Mac")
+        XCTAssertEqual(create.currentTitle, "New Screensaver")
+        controller.view.layoutIfNeeded()
+        let row = try XCTUnwrap(mac.superview as? UIStackView)
+        XCTAssertEqual(row.arrangedSubviews, [mac, refresh, create])
+        XCTAssertGreaterThan(row.bounds.width, 0)
+        for button in [mac, refresh, create] {
+            XCTAssertEqual(button.bounds.width, (row.bounds.width - 2 * row.spacing) / 3, accuracy: 1)
+        }
+    }
+
     func testNewFromPhotoNeedsACameraAndAMacThatAcceptsPhotos() async throws {
         let (device, _) = try await Self.controllerPipeline.value
         for hasCamera in [false, true] {
@@ -2229,15 +2212,18 @@ extension HolodeckTests {
                 $0.shaderCompilerFactory = ShaderCompilerFactoryKey.liveValue
                 $0.photoCamera = { hasCamera ? FakePhotoCamera() : nil }
             })
-            let button = try XCTUnwrap(controller.view.subviewsRecursive.first {
-                $0.accessibilityIdentifier == "new-shader-from-photo"
-            } as? UIButton)
+            let button: UIButton = try findView("new-shader", in: controller)
             var state = LocalClientState(); state.status = .connected("Test Mac"); state.requestsSupported = true
             controller.applyLocalState(state)
-            XCTAssertTrue(button.isHidden)
+            XCTAssertNil(button.menu)
             state.photosSupported = true
             controller.applyLocalState(state)
-            XCTAssertEqual(button.isHidden, !hasCamera)
+            XCTAssertEqual(button.showsMenuAsPrimaryAction, hasCamera)
+            XCTAssertEqual(button.menu?.children.map(\.title), hasCamera ? ["Describe with Text", "New from Photo"] : nil)
+            state.photosSupported = false
+            controller.applyLocalState(state)
+            XCTAssertNil(button.menu)
+            XCTAssertFalse(button.showsMenuAsPrimaryAction)
             XCTAssertFalse(button.isEnabled, "Requests aren't available yet")
         }
     }

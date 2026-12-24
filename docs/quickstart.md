@@ -50,9 +50,9 @@ Press **Back** to open the Gallery, browse with directional controls, and press 
 
 After editing files, click **Reload Shaders** on Mac. The folder also reloads at startup. Edits stay unpublished until reload; errors name the offending file and preserve the previous library.
 
-On TV, open the picker and choose **Check for Scene Updates**. Automatic checks run at launch, foreground return, and reconnection. Updated source takes effect when you select the scene or on a subsequent launch; current playback continues during updates.
+On TV, open the picker and choose **Refresh from Mac**. Automatic checks run at launch, foreground return, and reconnection. Updated source takes effect when you select the scene or on a subsequent launch; current playback continues during updates.
 
-Use **Change Mac** in the TV picker to switch hosts and approve the new connection. To stop downloads, click **Revoke** under the Mac's **Approved TVs**. Cached scenes remain playable.
+To switch hosts, select **Connected to [Mac name]** in the TV picker, choose a Mac and approve the new connection. The button reads **Change Mac** when disconnected. To stop downloads, click **Revoke** under the Mac's **Approved TVs**. Cached scenes remain playable.
 
 ## When the Mac is unavailable
 
@@ -70,7 +70,7 @@ With no usable cache, the TV needs the configured Mac app and approval if it has
 | Folder/reload error | Choose the folder containing `index.json`, fix the named missing/invalid file, then click **Reload Shaders**. |
 | Incompatible versions | Update both the Mac and TV apps to compatible versions. |
 | The Mac's identity changed | Use **Change Mac**, choose your Mac again, and compare the new codes before approving. |
-| Access declined or revoked | Use **Check for Scene Updates** and approve its matching code on Mac to restore downloads. |
+| Access declined or revoked | Use **Refresh from Mac** and approve its matching code on Mac to restore downloads. |
 
 For authoring requirements, see [the workflow guide](shader-catalog-workflow.md). For how discovery, pairing, and downloads work, see [the technical reference](local-shader-serving.md).
 
@@ -78,9 +78,9 @@ For authoring requirements, see [the workflow guide](shader-catalog-workflow.md)
 
 In the local Mac build, choose **File → Request New Shader…**. Describe the scene and optionally attach the one currently playing as a reference. Follow the job and answer clarifications in **Shader Requests**. After publication, choose **Play Result** or **Export Shader Source…**. From the viewer, **File → Export Shader Source…** saves the playing shader as one assembled `.metal` file in either Mac build.
 
-On Apple TV, press **Select** during playback, or choose **New** in the Gallery. The keyboard opens right away. Enter a change or describe a new scene, then press **Done**. **Back** closes the keyboard and discards the text. The TV captures the scene as it looked when the keyboard opened. A clarification may ask you to choose an answer or enter more detail. The completion message says whether the output is new or edited and discloses any runtime approximations.
+On Apple TV, press **Select** during playback, or choose **New Screensaver** in the Gallery. If a menu appears, choose **Describe with Text**. Enter a change or describe a new scene, then press **Done**. **Back** closes the keyboard and discards the text. The TV captures the scene as it looked when the keyboard opened. A clarification may ask you to choose an answer or enter more detail. The completion message says whether the output is new or edited and discloses any runtime approximations.
 
-To base a request on a drawing, an album cover or something else in the room, choose **New from Photo** in the Gallery. If the camera isn’t connected yet, tvOS helps you connect an iPhone or iPad. Press **Select** to start a three-second countdown, then choose **Use Photo** or **Retake**. Describe what you want from the photo, or press **Done** with an empty field to create a scene inspired by it. **Back** in the camera returns to the Gallery, and **Back** in the keyboard discards the text and photo. Your Mac sends the photo to Codex and deletes its own copy when the request finishes, fails or is cancelled. Codex’s session history and the service it uses may keep the image. This needs an Apple TV 4K (2nd generation or later), an iPhone or iPad with iOS or iPadOS 17 or later, and a Mac app that supports photos; otherwise the button is hidden.
+To base a request on a drawing, an album cover or something else in the room, choose **New Screensaver → New from Photo** in the Gallery. If the camera isn’t connected yet, tvOS helps you connect an iPhone or iPad. Press **Select** to start a three-second countdown, then choose **Use Photo** or **Retake**. Describe what you want from the photo, or press **Done** with an empty field to create a scene inspired by it. **Back** in the camera returns to the Gallery, and **Back** in the keyboard discards the text and photo. Your Mac sends the photo to Codex and deletes its own copy when the request finishes, fails or is cancelled. Codex’s session history and the service it uses may keep the image. This needs an Apple TV 4K (2nd generation or later), an iPhone or iPad with iOS or iPadOS 17 or later, and a Mac app that supports photos; otherwise the button is hidden.
 
 First enable **Codex Shader Requests** in Mac Settings. Select an explicit model and verify setup. Codex must be logged in; Git must have credentials and identity; Python 3.9 or later and Xcode's macOS/tvOS Metal compilers must work. The selected checkout must be clean, include the latest `origin/main`, and have the native shader-tool/preview migration completed. A successful request push also publishes local commits on the current branch. Requests are disabled until this setup succeeds. The app manages that checkout and pushes verified results directly to main.
 

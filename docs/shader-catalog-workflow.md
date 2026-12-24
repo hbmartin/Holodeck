@@ -10,9 +10,9 @@ For setup and everyday controls, follow the [user quickstart](quickstart.md). Fo
 2. Wait for **Serving shaders on the local network**. Keep the Mac app running; its viewer window may be closed.
 3. Open Holodeck on Apple TV on the same network and allow local-network access. One available Mac connects automatically; several show a chooser.
 4. Compare the six-digit code on both devices, then click **Approve** in the Mac's Shader Library settings.
-5. Use **Reload Shaders** on Mac after edits. Use **Check for Scene Updates** on TV for an immediate check.
+5. Use **Reload Shaders** on Mac after edits. Use **Refresh from Mac** on TV for an immediate check.
 
-A remembered Mac is never silently replaced by another server. Use **Change Mac** to switch or repair pairing after a changed host key. **Revoke** cancels that TV's active connection and prevents further downloads. Its previously cached scenes remain playable.
+A remembered Mac is never silently replaced by another server. Choose **Connected to [Mac name]** to switch hosts or **Change Mac** to repair pairing after a changed host key. **Revoke** cancels that TV's active connection and prevents further downloads. Its previously cached scenes remain playable.
 
 ## Authoring format
 
