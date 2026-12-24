@@ -145,7 +145,9 @@ public final class ShaderRenderer<Program: ShaderProgram>: NSObject, MTKViewDele
     private var resolution = SIMD2<Float>(1, 1)
     private var interaction = ShaderInteractionUniforms()
     public private(set) var activeProgram: Program?
-    /// Whether the active program reads ``ShaderInteractionUniforms``.
+    /// Called only while drawing environment scenes.
+    public var environment: (@MainActor @Sendable () -> ShaderEnvironmentUniforms)?
+    public var readsEnvironment: Bool { pipeline?.readsEnvironment == true }
     public var acceptsInteraction: Bool { pipeline?.acceptsInteraction == true }
 
     /// Called with the presentation timestamp and GPU milliseconds of each delivered frame.
@@ -553,6 +555,8 @@ public final class ShaderRenderer<Program: ShaderProgram>: NSObject, MTKViewDele
         // Metal copies these bytes; no shared mutable GPU buffer is needed.
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<ShaderUniforms>.stride, index: 0)
         interaction.bind(to: encoder)
+        let conditions = readsEnvironment ? environment?() ?? .preview : .preview
+        conditions.bind(to: encoder)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
         encodeCapture(from: drawable.texture, animationTime: uniforms.time, commandBuffer: commandBuffer)

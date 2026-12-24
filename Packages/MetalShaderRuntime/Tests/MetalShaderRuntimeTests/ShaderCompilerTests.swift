@@ -76,7 +76,15 @@ final class ShaderCompilerTests: XCTestCase {
 
         """
         XCTAssertFalse(try pipeline(legacy).acceptsInteraction)
-        XCTAssertTrue(try pipeline(legacy + "fragment float4 fragmentShaderWithInput() { return 1; }").acceptsInteraction)
+        let input = "fragment float4 fragmentShaderWithInput() { return 1; }"
+        let environment = "fragment float4 fragmentShaderWithEnvironment() { return 1; }"
+        XCTAssertTrue(try pipeline(legacy + input).acceptsInteraction)
+        XCTAssertFalse(try pipeline(legacy + input).readsEnvironment)
+        for source in [legacy + environment, legacy + input + environment] {
+            let result = try pipeline(source)
+            XCTAssertTrue(result.readsEnvironment)
+            XCTAssertTrue(result.acceptsInteraction)
+        }
     }
 
     /// Metal aborts the process instead of throwing when a pipeline uses an unspecialized function.
@@ -86,6 +94,7 @@ final class ShaderCompilerTests: XCTestCase {
         let vertex = "vertex float4 vertexShader() { return float4(0, 0, 0, 1); }\n"
         let fragment = "fragment float4 fragmentShader() { return 1; }\n"
         let sources = [
+            ("fragmentShaderWithEnvironment", required + vertex + fragment + "fragment float4 fragmentShaderWithEnvironment() { return flag ? 1 : 0; }"),
             ("fragmentShaderWithInput", required + vertex + fragment + "fragment float4 fragmentShaderWithInput() { return flag ? 1 : 0; }"),
             ("fragmentShaderWithInput", optional + vertex + fragment + "fragment float4 fragmentShaderWithInput() { return enabled ? 1 : 0; }"),
             ("fragmentShader", required + vertex + "fragment float4 fragmentShader() { return flag ? 1 : 0; }"),
@@ -106,6 +115,7 @@ final class ShaderCompilerTests: XCTestCase {
         let vertex = "vertex float4 vertexShader() { return float4(0, 0, 0, 1); }\n"
         let fragment = "fragment float4 fragmentShader() { return 1; }\n"
         for (name, source) in [
+            ("fragmentShaderWithEnvironment", vertex + fragment + "vertex float4 fragmentShaderWithEnvironment() { return 0; }"),
             ("fragmentShaderWithInput", vertex + fragment + "vertex float4 fragmentShaderWithInput() { return 0; }"),
             ("fragmentShader", vertex + "kernel void fragmentShader() {}"),
             ("vertexShader", "fragment float4 vertexShader() { return 1; }\n" + fragment)

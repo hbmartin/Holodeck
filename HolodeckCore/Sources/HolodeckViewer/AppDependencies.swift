@@ -53,7 +53,20 @@ nonisolated public struct ShaderPreferences: Sendable {
     }
 }
 
+nonisolated private enum SceneEnvironmentKey: DependencyKey {
+    static let liveValue = SceneEnvironment.live()
+    static let testValue = SceneEnvironment(uniforms: {
+        reportIssue("Override sceneEnvironment before drawing an environment scene in a test.")
+        return .preview
+    }, setCoordinates: { _ in reportIssue("Override sceneEnvironment before setting coordinates in a test.") })
+}
+
 extension DependencyValues {
+    public var sceneEnvironment: SceneEnvironment {
+        get { self[SceneEnvironmentKey.self] }
+        set { self[SceneEnvironmentKey.self] = newValue }
+    }
+
     public var metalDevice: (any MTLDevice)? {
         get { self[MetalDeviceKey.self] }
         set { self[MetalDeviceKey.self] = newValue }

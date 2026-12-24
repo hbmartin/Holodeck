@@ -27,6 +27,7 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
             let isTestHost = $0.context == .test
             $0.context = .live
             if isTestHost {
+                $0.sunLocation = { NoSunLocation() }
                 $0.shaderPreferences = .inMemory()
                 $0.catalogService = CatalogService.offline()
             }

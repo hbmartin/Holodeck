@@ -28,6 +28,10 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
     @Dependency(\.shaderPreferences) private var shaderPreferences
     @Dependency(\.catalogService) private var catalogService
     @Dependency(\.localCatalogClient) private var localClient
+    private let sunLocation: any SunLocation = {
+        @Dependency(\.sunLocation) var makeSunLocation
+        return makeSunLocation()
+    }()
     @Dependency(\.photoCamera) private var makePhotoCamera
     private lazy var session = withDependencies(from: self) {
         ViewerSession(catalogService: catalogService, preferences: shaderPreferences, policy: .tv)
@@ -418,6 +422,7 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
             updateStatus()
             updateVisibleCards()
         case .activated(let origin):
+            if renderer?.readsEnvironment == true { sunLocation.sceneNeedsSun() }
             updateStatus()
             updateVisibleCards()
             if origin == .startup {

@@ -78,7 +78,8 @@ public final class OffscreenRenderer {
         try render(time: time, interaction: ShaderInteractionUniforms())
     }
 
-    public func render(time: Float, interaction: ShaderInteractionUniforms) throws -> RenderedFrame {
+    public func render(time: Float, interaction: ShaderInteractionUniforms = .init(),
+                       environment: ShaderEnvironmentUniforms = .preview) throws -> RenderedFrame {
         try validateRenderTime(time)
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = texture
@@ -92,6 +93,7 @@ public final class OffscreenRenderer {
         encoder.setRenderPipelineState(pipeline)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<ShaderUniforms>.stride, index: 0)
         interaction.bind(to: encoder)
+        environment.bind(to: encoder)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
         command.commit()

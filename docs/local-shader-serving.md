@@ -338,6 +338,18 @@ Protocol version 2 and local manifest/cache format 2 require both apps to update
 
 Implementation: [CatalogService.swift](../HolodeckCore/Sources/HolodeckCatalog/CatalogService.swift), [ViewerSession.swift](../HolodeckCore/Sources/HolodeckViewer/ViewerSession.swift), and [ShaderCompiler.swift](../Packages/MetalShaderRuntime/Sources/MetalShaderRuntime/ShaderCompiler.swift).
 
+### Local time and solar direction
+
+The runtime prefers `fragmentShaderWithEnvironment`, then `fragmentShaderWithInput`, then the required `fragmentShader`. Environment scenes consume the same Siri Remote gestures as input scenes. Fragment buffer 2 contains four 32-bit floats in order — local seconds since midnight, season phase, geometric sun altitude and clockwise azimuth from north in radians. See [the authoring contract](../AGENTS.md#environment-shader-authoring).
+
+On the first activation of an environment scene, Apple TV requests when-in-use authorization if undecided. With permission it requests one fix per launch at three-kilometer accuracy. Only latitude and longitude rounded to 0.1° are saved in local UserDefaults. Denial or revocation removes the saved fix. The TV sends no coordinates to the Mac, the shader or crash reporting. Mac playback and TVs without a fix use the time zone’s IANA representative city, falling back to 40° N on the UTC offset meridian. Run `python3 tools/generate_time_zone_cities.py /path/to/zone.tab` to update the embedded city table.
+
+The viewer updates the clock on each draw and recomputes the season and sun after a minute, a clock rollback, a time-zone change or a new location. A TV request captures the displayed scene with live conditions. Mac review renders and cached previews use fixed spring afternoon conditions. To override the preview for a single CLI render, supply any of the four options below.
+
+```sh
+metal-shader-tool render scene.metal night.png --day-seconds 79200 --year-fraction 0.5 --sun-altitude -0.68 --sun-azimuth 5.2
+```
+
 ## Developer setup and testing
 
 ### Build and run

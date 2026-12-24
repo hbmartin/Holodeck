@@ -25,6 +25,7 @@ final class UITestFixtures: NSObject {
         precondition(!(holdsStartup || failsStartup || arguments.contains("--ui-test-pending-pairing")) || catalogFixture != nil,
                      "Startup UI test controls require a valid HOLODECK_UI_TEST_CATALOG fixture")
         if configuration.storageSuite != nil {
+            dependencies.sunLocation = { NoSunLocation() }
             configuration.cleanupStorageSuite()
             if configuration.contains("--ui-test-cleanup-storage-suite"), let suite = configuration.storageSuite {
                 try? LocalCatalogClient.removeTestingSecrets(namespace: suite)
