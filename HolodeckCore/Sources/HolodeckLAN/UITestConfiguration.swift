@@ -155,7 +155,7 @@ private actor ShaderRequestUITestBackend {
     func exchange(_ packet: LocalPacket) throws -> LocalPacket {
         var message = LocalMessage(operation: "ok")
         switch packet.message.operation {
-        case "hello": message.serverID = macID; message.capabilities = ["shaderRequests1"]
+        case "hello": message.serverID = macID; message.capabilities = ["shaderRequests1", "requestPhotos1"]
         case "pair", "pairStatus": message.token = "fixture-approved-token"
         case "authenticate": break
         default:

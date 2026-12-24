@@ -459,6 +459,59 @@ if check:
         self.assertEqual(implementation['args'].count('--image'), 0)
         self.assertEqual(review['args'].count('--image'), 3)
         self.assertIn('"capturedContext": null', review['prompt'])
+        for call in (implementation, review): self.assertNotIn('reference photo', call['prompt'])
+
+    def test_photo_guides_implementation_and_only_the_primary_review(self):
+        photo = self.job/'photo.jpg'; photo.write_bytes(b'\xff\xd8 a drawing held up to the camera')
+        self.request['prompt'] = 'helper'
+        self.save_request()
+
+        code, events = self.run_worker()
+
+        self.assertEqual(code, 0, events)
+        def images(call): return [value for flag, value in zip(call['args'], call['args'][1:]) if flag == '--image']
+        implementation, *reviews = self.invocations()
+        self.assertEqual(images(implementation), [str(self.job/'captured.png'), str(photo)])
+        self.assertIn('reference photo', implementation['prompt'])
+        primary = [call for call in reviews if '"primary": true' in call['prompt']]
+        others = [call for call in reviews if '"primary": false' in call['prompt']]
+        self.assertEqual((len(primary), len(others)), (1, 1))
+        self.assertEqual(images(primary[0])[-2:], [str(self.job/'captured.png'), str(photo)])
+        self.assertIn('reference photo', primary[0]['prompt'])
+        self.assertNotIn(str(photo), images(others[0]))
+        self.assertNotIn('reference photo', others[0]['prompt'])
+        encoded = base64.b64encode(photo.read_bytes()).decode()
+        for call in self.invocations(): self.assertNotIn(encoded, call['prompt'])
+
+    def test_photo_changes_only_the_primary_evidence_digest(self):
+        worker = self.ignored_worker()
+        (self.job/'captured.png').write_bytes(b'capture')
+        worker.save(attemptID='initial')
+        frame = self.base/'frame.png'
+        stamps = []
+
+        def review(prompt, schema, label, images):
+            stamps.append(schema['properties']['evidenceDigest']['enum'][0])
+            reply = dict(passed=True, reason='fixture', evidenceDigest=stamps[-1])
+            (self.job/(label + '-reply.json')).write_text(json.dumps(reply))
+            return reply
+
+        def digests(attempt):
+            stamps.clear()
+            for shader_id in ('alpha', 'beta'):
+                worker.review_shader(shader_id, {'before': 'before', 'after': 'after'}, {'shaderID': 'alpha'},
+                                     self.job/'evidence'/f'attempt-{attempt}', {}, 'tool')
+            return tuple(stamps)
+
+        with patch.object(worker, 'codex_candidate_turn', side_effect=review), \
+                patch.object(worker, 'render_sample', return_value=frame), contextlib.redirect_stdout(io.StringIO()):
+            without = digests(1)
+            (self.job/'photo.jpg').write_bytes(b'first')
+            first = digests(2)
+            (self.job/'photo.jpg').write_bytes(b'second')
+            second = digests(3)
+        self.assertEqual(len({without[0], first[0], second[0]}), 3)
+        self.assertEqual(len({without[1], first[1], second[1]}), 1)
 
     def test_mac_creation_cannot_edit_its_reference(self):
         self.request['intent'] = 'createNew'

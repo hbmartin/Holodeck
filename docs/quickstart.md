@@ -44,7 +44,7 @@ Keep the Mac awake and the app running while the TV downloads. Closing its viewe
 4. When the codes match, click **Approve** on the Mac. If they do not match, click **Decline**.
 5. Wait for the library to download and the default scene to play. The approval is saved for future connections.
 
-Press **Back** to open the Gallery, browse with directional controls, and press **Select** to play. Select the playing scene to return to it, or press **Back** again to leave the app.
+Press **Back** to open the Gallery, browse with directional controls, and press **Select** to play. The most recently updated scenes come first. Select the playing scene to return to it, or press **Back** again to leave the app.
 
 ## Publish changes and manage access
 
@@ -79,6 +79,8 @@ For authoring requirements, see [the workflow guide](shader-catalog-workflow.md)
 In the local Mac build, choose **File → Request New Shader…**. Describe the scene and optionally attach the one currently playing as a reference. Follow the job and answer clarifications in **Shader Requests**. After publication, choose **Play Result** or **Export Shader Source…**. From the viewer, **File → Export Shader Source…** saves the playing shader as one assembled `.metal` file in either Mac build.
 
 On Apple TV, press **Select** during playback, or choose **New** in the Gallery. The keyboard opens right away. Enter a change or describe a new scene, then press **Done**. **Back** closes the keyboard and discards the text. The TV captures the scene as it looked when the keyboard opened. A clarification may ask you to choose an answer or enter more detail. The completion message says whether the output is new or edited and discloses any runtime approximations.
+
+To base a request on a drawing, an album cover or something else in the room, choose **New from Photo** in the Gallery. If the camera isn’t connected yet, tvOS helps you connect an iPhone or iPad. Press **Select** to start a three-second countdown, then choose **Use Photo** or **Retake**. Describe what you want from the photo, or press **Done** with an empty field to create a scene inspired by it. **Back** in the camera returns to the Gallery, and **Back** in the keyboard discards the text and photo. Your Mac sends the photo to Codex and deletes its own copy when the request finishes, fails or is cancelled. Codex’s session history and the service it uses may keep the image. This needs an Apple TV 4K (2nd generation or later), an iPhone or iPad with iOS or iPadOS 17 or later, and a Mac app that supports photos; otherwise the button is hidden.
 
 First enable **Codex Shader Requests** in Mac Settings. Select an explicit model and verify setup. Codex must be logged in; Git must have credentials and identity; Python 3.9 or later and Xcode's macOS/tvOS Metal compilers must work. The selected checkout must be clean, include the latest `origin/main`, and have the native shader-tool/preview migration completed. A successful request push also publishes local commits on the current branch. Requests are disabled until this setup succeeds. The app manages that checkout and pushes verified results directly to main.
 

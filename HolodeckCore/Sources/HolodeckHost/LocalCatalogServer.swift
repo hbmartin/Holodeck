@@ -599,7 +599,7 @@ public actor LocalCatalogServer {
         switch message.operation {
         case "hello":
             response.serverID = identity?.id
-            if binding?.service != nil { response.capabilities = ["shaderRequests1"] }
+            if binding?.service != nil { response.capabilities = ["shaderRequests1", "requestPhotos1"] }
         case "authenticate":
             guard let deviceID = message.deviceID, let token = message.token, token.count <= 100,
                   let record = approved[deviceID], record.tokenHash == CatalogHash.sha256(Data(token.utf8)) else {

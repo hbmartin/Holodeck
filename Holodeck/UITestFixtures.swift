@@ -33,6 +33,7 @@ final class UITestFixtures: NSObject {
             dependencies.catalogService = configuration.makeCatalogService()
             if let client = configuration.makeShaderRequestsClient() ?? configuration.makePendingPairingClient() { dependencies.localCatalogClient = client }
         }
+        if arguments.contains("--ui-test-photo-camera") { dependencies.photoCamera = { FixturePhotoCamera() } }
         if arguments.contains("--ui-test-metal-unavailable") {
             dependencies.metalDevice = nil
         } else if holdsStartup || failsStartup {
@@ -81,6 +82,23 @@ final class UITestFixtures: NSObject {
         controller?.setSceneActive(true)
         controller?.setSceneActive(true)
     }
+}
+
+/// The Simulator has no camera, so this one always shows the same picture.
+private final class FixturePhotoCamera: PhotoCamera {
+    let preview = UIView()
+    var onDisconnect: (() -> Void)?
+    init() { preview.backgroundColor = .systemTeal }
+    func start(presenting _: UIViewController) async throws -> Bool { true }
+    func capture() async throws -> Data {
+        UIGraphicsImageRenderer(size: CGSize(width: 640, height: 480)).jpegData(withCompressionQuality: 0.8) { context in
+            UIColor.systemTeal.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 640, height: 480))
+            UIColor.systemOrange.setFill()
+            context.cgContext.fillEllipse(in: CGRect(x: 200, y: 120, width: 240, height: 240))
+        }
+    }
+    func stop() {}
 }
 
 private actor HeldInitialShaderCompiler: ShaderCompiling {

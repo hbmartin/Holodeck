@@ -31,6 +31,11 @@ struct RequestsView: View {
                             LabeledContent(job.isLocal ? "Reference" : "Context", value: "\(context.name) (\(context.shaderID))")
                                 .textSelection(.enabled)
                         }
+                        if let photo = model.photo(for: job) {
+                            Image(nsImage: photo).resizable().scaledToFit().frame(maxWidth: 320, maxHeight: 320, alignment: .leading)
+                                .accessibilityLabel("Reference photo")
+                                .accessibilityIdentifier("shader-request-photo")
+                        }
                         if let result = job.result {
                             Text(result.changed ? "\(result.outputKind == .new ? "Created" : "Edited") \(result.shaderID)" : "Already matches: \(result.shaderID)")
                             ForEach(result.approximations, id: \.self) { Text($0) }

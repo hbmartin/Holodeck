@@ -148,6 +148,65 @@ final class HolodeckUITests: XCTestCase {
         XCTAssertTrue(completion.waitForExistence(timeout: 30), app.debugDescription)
     }
 
+    func testNewFromPhotoTakesAPhotoAndSendsItWithoutText() {
+        let app = isolatedApp()
+        app.launchArguments += ["--ui-test-shader-requests", "--ui-test-photo-camera"]
+        app.launch()
+        _ = waitForAvailableRequest(in: app)
+        let newFromPhoto = app.buttons["new-shader-from-photo"]
+        waitForFocus(card("plasma", in: app))
+        remote.press(.up)
+        remote.press(.up)
+        for _ in 0..<4 where !newFromPhoto.hasFocus { remote.press(.right) }
+        waitForFocus(newFromPhoto)
+
+        remote.press(.select)
+        waitForFocus(app.buttons["Take Photo"])
+        remote.press(.menu) // Back leaves the camera without a photo.
+        XCTAssertTrue(app.buttons["Take Photo"].waitForNonExistence(timeout: 5))
+        XCTAssertEqual(app.state, .runningForeground)
+        waitForFocus(newFromPhoto)
+
+        remote.press(.select)
+        waitForFocus(app.buttons["Take Photo"])
+        remote.press(.select)
+        XCTAssertTrue(app.buttons["Use Photo"].waitForExistence(timeout: 10), app.debugDescription)
+        waitForFocus(app.buttons["Use Photo"])
+        let review = XCTAttachment(screenshot: app.screenshot())
+        review.name = "Photo review"
+        review.lifetime = .keepAlways
+        add(review)
+        remote.press(.right)
+        waitForFocus(app.buttons["Retake"])
+        remote.press(.select)
+        waitForFocus(app.buttons["Take Photo"])
+        remote.press(.select)
+        XCTAssertTrue(app.buttons["Use Photo"].waitForExistence(timeout: 10), app.debugDescription)
+        waitForFocus(app.buttons["Use Photo"])
+        remote.press(.select)
+        waitForKeyboard(in: app)
+        let keyboard = XCTAttachment(screenshot: app.screenshot())
+        keyboard.name = "Keyboard with the photo"
+        keyboard.lifetime = .keepAlways
+        add(keyboard)
+        remote.press(.menu) // Back discards the photo.
+        waitForKeyboardToClose(in: app)
+        waitForFocus(newFromPhoto)
+        XCTAssertFalse(app.descendants(matching: .any).matching(identifier: "request-progress").firstMatch.exists)
+
+        remote.press(.select)
+        waitForFocus(app.buttons["Take Photo"])
+        remote.press(.select)
+        XCTAssertTrue(app.buttons["Use Photo"].waitForExistence(timeout: 10), app.debugDescription)
+        waitForFocus(app.buttons["Use Photo"])
+        remote.press(.select)
+        waitForKeyboard(in: app)
+        app.typeText("\n")
+        let sent = app.staticTexts.matching(NSPredicate(format: "label ENDSWITH %@", "\nCreate a new scene inspired by this photo.")).firstMatch
+        XCTAssertTrue(sent.waitForExistence(timeout: 5), app.debugDescription)
+        openPickerAfterCompletion(in: app)
+    }
+
     func testControlCenterWhileTypingKeepsThePromptUnsent() {
         let app = isolatedApp()
         app.launchArguments.append("--ui-test-shader-requests")
@@ -282,12 +341,18 @@ final class HolodeckUITests: XCTestCase {
         remote.press(.playPause)
         waitForFocus(aurora)
         XCTAssertEqual(aurora.value as? String, "")
-        // The refresh reverses the scenes, so Plasma ends the second row and the new scene starts the third.
-        remote.press(.right)
+        // The new scene now comes first, so the oldest one starts a third row.
+        remote.press(.left)
         let plasma = card("plasma", in: app)
         waitForFocus(plasma)
         XCTAssertEqual(plasma.value as? String, "Now showing")
+        remote.press(.down)
+        waitForFocus(card("starfield", in: app))
         remote.press(.down) // Nothing is directly below, so focus moves to the last scene.
+        waitForFocus(card("iridescent", in: app))
+        remote.press(.up)
+        waitForFocus(card("kaleidoscope", in: app))
+        remote.press(.up)
         let ninth = card("ninth-shader", in: app)
         waitForFocus(ninth)
         XCTAssertTrue(ninth.label.contains("Updated"))

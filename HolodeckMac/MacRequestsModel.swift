@@ -295,6 +295,11 @@ final class MacRequestsModel {
             return String(decoding: try handle.readToEnd() ?? Data(), as: UTF8.self)
         } catch { return error.localizedDescription }
     }
+    /// The TV's reference photo. The service removes it once the request finishes.
+    func photo(for job: ShaderRequestStatus) -> NSImage? {
+        guard !job.stage.terminal else { return nil }
+        return NSImage(contentsOf: directory.appendingPathComponent(job.id.uuidString).appendingPathComponent(RequestPhoto.filename))
+    }
     func frames(_ id: UUID) -> [URL] {
         let root = directory.appendingPathComponent(id.uuidString).appendingPathComponent("evidence")
         guard let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) else { return [] }

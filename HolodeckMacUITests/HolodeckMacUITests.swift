@@ -71,6 +71,10 @@ final class HolodeckMacUITests: XCTestCase {
         var evidence = Data()
         for record in timingRecords { evidence.append(record); evidence.append(10) }
         try evidence.write(to: jobDirectory.appendingPathComponent("timings.jsonl"))
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 32, pixelsHigh: 24, bitsPerSample: 8, samplesPerPixel: 3,
+                                                    hasAlpha: false, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        let photo = jobDirectory.appendingPathComponent("photo.jpg")
+        try XCTUnwrap(bitmap.representation(using: .jpeg, properties: [:])).write(to: photo)
         let request: [String: Any] = ["id": id, "purpose": "creative", "origin": "manual", "prompt": "UI request fixture", "context": [
             "shaderID": "plasma", "name": "Plasma", "category": "PROCEDURAL", "description": "Captured scene", "colors": [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]],
             "source": "", "sourceHash": String(repeating: "0", count: 64), "screenshot": "", "animationTime": 3.0, "drawableWidth": 1920, "drawableHeight": 1080]]
@@ -102,9 +106,13 @@ final class HolodeckMacUITests: XCTestCase {
             .withOffset(CGVector(dx: 25, dy: 0)).click()
         let activation = app.staticTexts.matching(NSPredicate(format: "value CONTAINS %@", "Repair requested")).firstMatch
         XCTAssertTrue(activation.waitForExistence(timeout: 5))
+        XCTAssertTrue(element("shader-request-photo", in: app).exists)
         let cancel = app.buttons["Cancel Queued Request"].firstMatch
         XCTAssertTrue(cancel.waitForExistence(timeout: 10)); cancel.click()
         XCTAssertTrue(app.buttons["Delete Record"].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertFalse(element("shader-request-photo", in: app).exists)
+        let photoRemoved = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in !FileManager.default.fileExists(atPath: photo.path) }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [photoRemoved], timeout: 10), .completed)
         XCTAssertTrue(app.buttons["Open Logs and Evidence"].firstMatch.exists)
         let attachment = XCTAttachment(screenshot: app.screenshot()); attachment.name = "Requests window retains cancelled work"; attachment.lifetime = .keepAlways; add(attachment)
         app.buttons["Delete Record"].firstMatch.click()

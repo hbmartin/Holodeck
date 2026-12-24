@@ -50,6 +50,19 @@ final class LocalClientRecoveryTests: XCTestCase {
         try await wait { if case .connected = await client.currentState.status { return true }; return false }
     }
 
+    func testPhotosNeedAMacThatAcceptsThemWithRequests() async throws {
+        for (capabilities, photos) in [(["shaderRequests1"], false), (["requestPhotos1"], false), (["shaderRequests1", "requestPhotos1"], true)] {
+            let channel = RecoveryChannel()
+            await channel.setCapabilities(capabilities)
+            let (client, _, _) = try fixture(channel: channel)
+            await client.start(); try await discover([mac], client: client); try await connected(client)
+            let state = await client.currentState
+            XCTAssertEqual(state.photosSupported, photos)
+            XCTAssertEqual(state.requestsSupported, capabilities.contains("shaderRequests1"))
+            await client.stop()
+        }
+    }
+
     func testDiscoveryLossAndBrowserErrorsPreserveHealthyConnection() async throws {
         let (client, channel, _) = try fixture()
         await client.start(); try await discover([mac], client: client); try await connected(client)
@@ -322,6 +335,8 @@ private actor RecoveryChannel: LocalRequestConnection {
     private var oversizedFrameFailure = false
     private(set) var operations: [String] = []
     init(startGate: RecoveryGate? = nil) { self.startGate = startGate }
+    private var capabilities: [String]?
+    func setCapabilities(_ value: [String]) { capabilities = value }
     func setPending(_ value: Bool) { pending = value }
     func setRevoked(_ value: Bool) { revoked = value }
     func setStartFailure(_ value: Bool) { startFailure = value }
@@ -337,7 +352,7 @@ private actor RecoveryChannel: LocalRequestConnection {
         operations.append(packet.message.operation)
         var message = LocalMessage(operation: "ok")
         switch packet.message.operation {
-        case "hello": message.serverID = serverIdentity.value
+        case "hello": message.serverID = serverIdentity.value; message.capabilities = capabilities
         case "authenticate": if revoked { message.error = "revoked" }
         case "pair", "pairStatus":
             if pending { message.operation = "pending" } else { message.token = "new-token" }

@@ -561,6 +561,8 @@ public actor ShaderRequestService {
     private let removeRecordDirectory: @Sendable (URL) throws -> Void
     private var configuration = ShaderRequestConfiguration()
     private var records: [UUID: Record] = [:]
+    /// Finished requests already seen without a photo.
+    private var photolessRequests: Set<UUID> = []
     private var observers: [UUID: AsyncStream<[ShaderRequestStatus]>.Continuation] = [:]
     private var localObservers: [UUID: AsyncStream<ShaderRequestLocalState>.Continuation] = [:]
     private var localSnapshots = 0, setupQueries = 0
@@ -4142,19 +4144,27 @@ public actor ShaderRequestService {
             let isLocal = deviceID == ShaderRequestStatus.localOwnerID
             guard let request = payload.request, isLocal == (request.intent == .createNew) else { throw ShaderRequestError.invalidRequest }
             try request.validate()
+            // The photo has its own file, so the saved request, journal and status replies never contain it.
+            var stored = request; stored.photo = nil
+            let photo = folder(request.id).appendingPathComponent(RequestPhoto.filename)
             if let existing = records[request.id] {
                 guard existing.status.deviceID == deviceID else { throw ShaderRequestError.notFound }
                 let original = try JSONDecoder().decode(ShaderRequest.self, from: Data(contentsOf: folder(request.id).appendingPathComponent("request.json")))
-                guard original == request else { throw ShaderRequestError.invalidRequest }
+                guard original == stored else { throw ShaderRequestError.invalidRequest }
+                // A late retry still matches after the finished request's photo is removed.
+                let saved = try? Data(contentsOf: photo)
+                guard saved == request.photo || (saved == nil && existing.status.stage.terminal) else { throw ShaderRequestError.invalidRequest }
                 return StorageProposal()
             }
             if acceptedPerformanceID(request, deviceID: deviceID) != nil { return StorageProposal() }
             if request.purpose == .creative, records.values.contains(where: { $0.status.deviceID == deviceID && $0.status.blocksBrowsing }) {
                 throw ShaderRequestError.unavailable(isLocal ? "This Mac already has a request in progress." : "This TV already has a manual request in progress.")
             }
-            var lightweight = request; lightweight.context?.source = ""; lightweight.context?.screenshot = Data()
+            var lightweight = stored; lightweight.context?.source = ""; lightweight.context?.screenshot = Data()
             let record = Record(status: ShaderRequestStatus(request: lightweight, deviceID: deviceID), configuration: configuration)
-            return StorageProposal(records: [request.id: record], files: [.init(url: folder(request.id).appendingPathComponent("request.json"), value: request)])
+            var files = [RequestPersistence.File(url: folder(request.id).appendingPathComponent("request.json"), value: stored)]
+            if let bytes = request.photo { files.append(.init(url: photo, bytes: bytes)) }
+            return StorageProposal(records: [request.id: record], files: files)
         }
         guard let id = payload.requestID, var record = records[id], record.deletionPending != true, record.status.deviceID == deviceID, !record.revoked else { throw ShaderRequestError.notFound }
         var files: [RequestPersistence.File] = []
@@ -4206,7 +4216,26 @@ public actor ShaderRequestService {
                                         message: blocker ?? (configuration.enabled ? "Ready for shader requests" : setupMessage), jobs: jobs,
                                         publicationRevision: await catalog.publicationRevisionValue())
     }
+    /// A photo is needed only while its request runs. Every wakeup, including startup, retries an unfinished removal.
+    private func removeFinishedPhotos() {
+        let finished = records.filter { $0.value.status.stage.terminal && $0.key != activeID }.map(\.key)
+        // A deleted request's ID can be submitted again with a photo.
+        photolessRequests.formIntersection(finished)
+        var photos: [URL] = []
+        for id in finished where !photolessRequests.contains(id) {
+            let photo = folder(id).appendingPathComponent(RequestPhoto.filename)
+            if RequestProcessIdentity.evidenceExists(photo) { photos.append(photo) } else { photolessRequests.insert(id) }
+        }
+        guard !photos.isEmpty, let permit = try? admitMetadataMutation() else { return }
+        let removing = photos
+        Task {
+            try? await persistence.mutate(metadataPermit: permit) {
+                for photo in removing { try? RequestJournalWriter.remove(photo) }
+            }
+        }
+    }
     private func kick() {
+        removeFinishedPhotos()
         // Recheck after worker cleanup or revocation settles, outside provisional recovery mutations.
         resolveDetachedPublicationFailureIfUnblocked()
         // Host loss concerns new waiters, including ones queued behind an active
