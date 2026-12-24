@@ -216,7 +216,7 @@ final class HolodeckTests: XCTestCase {
         try await waitForRequest("aurora", in: compiler)
         let pending = try XCTUnwrap(controller.shaderSelectionTask)
         var refreshed = TestCatalog.snapshot
-        refreshed.manifest.shaders.reverse()
+        refreshed.manifest.shaders[7].updatedAt = "2026-10-10T00:00:00Z" // Moves the last scene to the front.
         refreshed.publicationRevision = String(repeating: "a", count: 40)
         controller.applyCatalog(try! refreshed.validated())
         XCTAssertEqual(controller.collectionView(collection, numberOfItemsInSection: 0), 8)
@@ -226,7 +226,7 @@ final class HolodeckTests: XCTestCase {
         try await waitForSelection(pending)
         XCTAssertTrue(status.text?.hasPrefix("Now showing Aurora") == true)
         controller.openPickerFromRemote()
-        XCTAssertEqual(controller.indexPathForPreferredFocusedView(in: collection)?.item, 6)
+        XCTAssertEqual(controller.indexPathForPreferredFocusedView(in: collection)?.item, 2)
     }
 
     func testRemovedActiveShaderKeepsPlayingAndNewSelectionIsAvailable() async throws {
@@ -253,7 +253,7 @@ final class HolodeckTests: XCTestCase {
         let status: UILabel = try findView("shader-status", in: controller)
         XCTAssertTrue(status.text?.hasPrefix("Now showing Plasma") == true)
         XCTAssertEqual(preferences.id, "plasma")
-        controller.collectionView(collection, didSelectItemAt: IndexPath(item: 7, section: 0))
+        controller.collectionView(collection, didSelectItemAt: IndexPath(item: 0, section: 0)) // The newest scene comes first.
         try await waitForRequest("ninth-shader", in: compiler)
         let selection = try XCTUnwrap(controller.shaderSelectionTask)
         await compiler.complete("ninth-shader", pipeline: pipeline)

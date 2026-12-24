@@ -37,7 +37,7 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
     private var collectionID = "all"
     private var mood = ""
     private var motion = ""
-    private let filterCache = SceneFilterCache()
+    private let filterCache = SceneFilterCache(newestFirst: true)
     private var visibleShaders: [ShaderDefinition] {
         filterCache.filter(catalog, collectionID: collectionID,
                            mood: mood.isEmpty ? nil : mood, motion: motion.isEmpty ? nil : motion)

@@ -35,6 +35,13 @@ nonisolated public enum SceneLibrary {
         let values = Set(shaders.compactMap { $0.discovery.map { SceneDiscovery.normalized($0.motion) } })
         return ["slow", "steady", "fast"].filter { values.contains($0) } + values.subtracting(["slow", "steady", "fast"]).sorted()
     }
+    /// Orders scenes by update date. The library appends new scenes, so on equal dates the later one comes first.
+    static func newestFirst(_ shaders: [ShaderDefinition]) -> [ShaderDefinition] {
+        shaders.enumerated().sorted { left, right in
+            let dates = (left.element.updatedAt ?? .distantPast, right.element.updatedAt ?? .distantPast)
+            return dates.0 == dates.1 ? left.offset > right.offset : dates.0 > dates.1
+        }.map(\.element)
+    }
     public static func filter(_ shaders: [ShaderDefinition], query: String, favoritesOnly: Bool,
                               favorites: Set<String>, collection: CatalogCollection? = nil,
                               mood: String? = nil, motion: String? = nil) -> [ShaderDefinition] {
@@ -69,7 +76,8 @@ nonisolated public enum SceneLibrary {
     private var key: Key?
     private var results: [ShaderDefinition] = []
     private(set) var computationCount = 0
-    public init() {}
+    private let newestFirst: Bool
+    public init(newestFirst: Bool = false) { self.newestFirst = newestFirst }
 
     public func filter(_ catalog: ValidatedCatalog?, query: String = "", favoritesOnly: Bool = false,
                        favorites: Set<String> = [], collectionID: String = "all",
@@ -78,8 +86,9 @@ nonisolated public enum SceneLibrary {
         let next = Key(revision: catalog.publicationRevision, query: query, favoritesOnly: favoritesOnly,
                        favorites: favorites, collectionID: collectionID, mood: mood, motion: motion)
         if next != key {
-            results = SceneLibrary.filter(catalog.shaders, query: query, favoritesOnly: favoritesOnly, favorites: favorites,
-                                          collection: catalog.collections.first { $0.id == collectionID }, mood: mood, motion: motion)
+            let matches = SceneLibrary.filter(catalog.shaders, query: query, favoritesOnly: favoritesOnly, favorites: favorites,
+                                              collection: catalog.collections.first { $0.id == collectionID }, mood: mood, motion: motion)
+            results = newestFirst ? SceneLibrary.newestFirst(matches) : matches
             key = next
             computationCount += 1
         }

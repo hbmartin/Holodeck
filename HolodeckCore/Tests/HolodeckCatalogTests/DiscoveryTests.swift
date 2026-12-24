@@ -132,6 +132,22 @@ final class DiscoveryTests: XCTestCase {
         XCTAssertEqual(cache.computationCount, count + 1)
     }
 
+    func testNewestScenesComeFirstAndEqualDatesPutLaterAdditionsFirst() throws {
+        var snapshot = try fixture()
+        for index in snapshot.manifest.shaders.indices { snapshot.manifest.shaders[index].updatedAt = "2026-10-09T17:00:00Z" }
+        snapshot.manifest.shaders[2].updatedAt = "2026-10-11T00:00:00Z" // waves
+        snapshot.manifest.shaders[1].updatedAt = "2026-10-01T00:00:00Z" // aurora
+        let catalog = try snapshot.validated()
+        XCTAssertEqual(SceneFilterCache(newestFirst: true).filter(catalog).map(\.id),
+                       ["waves", "iridescent", "brushed-gold", "chrome", "starfield", "kaleidoscope", "plasma", "aurora"])
+        let collection = catalog.collections[0]
+        XCTAssertEqual(SceneFilterCache(newestFirst: true).filter(catalog, collectionID: collection.id).map(\.id),
+                       ["waves", "chrome", "kaleidoscope", "aurora"])
+        XCTAssertEqual(SceneFilterCache().filter(catalog).map(\.id), catalog.shaders.map(\.id), "Other lists keep the library's order")
+        var undated = catalog.shaders[2]; undated.updatedAt = nil
+        XCTAssertEqual(SceneLibrary.newestFirst([undated, catalog.shaders[1]]).map(\.id), ["aurora", "waves"])
+    }
+
     func testRefreshPersistsSanitizedDiscoveryAndInvalidRefreshRetainsSnapshot() async throws {
         var snapshot = try fixture()
         snapshot.manifest.shaders[0].discovery!.moods = (0..<9).map { "mood\($0)" }

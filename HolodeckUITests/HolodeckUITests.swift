@@ -282,12 +282,18 @@ final class HolodeckUITests: XCTestCase {
         remote.press(.playPause)
         waitForFocus(aurora)
         XCTAssertEqual(aurora.value as? String, "")
-        // The refresh reverses the scenes, so Plasma ends the second row and the new scene starts the third.
-        remote.press(.right)
+        // The new scene now comes first, so the oldest one starts a third row.
+        remote.press(.left)
         let plasma = card("plasma", in: app)
         waitForFocus(plasma)
         XCTAssertEqual(plasma.value as? String, "Now showing")
+        remote.press(.down)
+        waitForFocus(card("starfield", in: app))
         remote.press(.down) // Nothing is directly below, so focus moves to the last scene.
+        waitForFocus(card("iridescent", in: app))
+        remote.press(.up)
+        waitForFocus(card("kaleidoscope", in: app))
+        remote.press(.up)
         let ninth = card("ninth-shader", in: app)
         waitForFocus(ninth)
         XCTAssertTrue(ninth.label.contains("Updated"))

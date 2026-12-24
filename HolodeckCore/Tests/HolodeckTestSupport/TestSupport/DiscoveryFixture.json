@@ -113,7 +113,7 @@
         "previewSHA256": "8fd681b22bed0d6a89050d6b53f73a4c16ffa8aaa19415ce93a3873b5c16b104",
         "sourcePath": "sources/aurora.metal",
         "sourceSHA256": "a469fcdff1e66ee6cb9137fc486a07637838b6fd1addfcb86206b264dca9db8d",
-        "updatedAt": "2026-10-09T17:04:08Z"
+        "updatedAt": "2026-10-09T17:03:08Z"
       },
       {
         "category": "PROCEDURAL",
@@ -148,7 +148,7 @@
         "previewSHA256": "c83ba0e9f2252edb0ad4cb088e54b28a8f5447f876a7d3c358f12e058c40bca5",
         "sourcePath": "sources/waves.metal",
         "sourceSHA256": "c5ab7d48c1bdcb9eaabc8744d7c49795591baf5080c5a6af4aa9157c80af86b6",
-        "updatedAt": "2026-10-09T17:04:08Z"
+        "updatedAt": "2026-10-09T17:02:08Z"
       },
       {
         "category": "PROCEDURAL",
@@ -182,7 +182,7 @@
         "previewSHA256": "ea50aa266297be1ecabc5efec7deb37843c313fadd63b064a9016f44619a6ccc",
         "sourcePath": "sources/kaleidoscope.metal",
         "sourceSHA256": "2b833a9de09e3a8c2abacedb77f259cc332c4ba7165495f449bb43ed145e3549",
-        "updatedAt": "2026-10-09T17:04:08Z"
+        "updatedAt": "2026-10-09T17:01:08Z"
       },
       {
         "category": "PROCEDURAL",
@@ -218,7 +218,7 @@
         "previewSHA256": "137b53175a5bcb1dbd2f3a72167783f5d9c9c689cd2bb88eff9aadb735603d3b",
         "sourcePath": "sources/starfield.metal",
         "sourceSHA256": "1ddd39408b837603c721288a36ed94fb82df5994bf9636cd7c60b5ea41b5c867",
-        "updatedAt": "2026-10-09T17:04:08Z"
+        "updatedAt": "2026-10-09T17:00:08Z"
       },
       {
         "category": "3D MATERIAL",
@@ -253,7 +253,7 @@
         "previewSHA256": "bfc15eb9f4464e287c9a515f0c3db0586c0cb8e5a6ce8839ceffdb1303b871f8",
         "sourcePath": "sources/chrome.metal",
         "sourceSHA256": "e38e15ed044c38be482446abd16b761f15721211ab42a4bd49f2734f29016038",
-        "updatedAt": "2026-10-09T17:04:08Z"
+        "updatedAt": "2026-10-09T16:59:08Z"
       },
       {
         "category": "3D MATERIAL",
@@ -288,7 +288,7 @@
         "previewSHA256": "f8c6630d18b2d306feb7894d8ef45aa41fdfb66e414050351662f392ad9c7852",
         "sourcePath": "sources/brushed-gold.metal",
         "sourceSHA256": "745570a1dc512e6d20e8abbfebb561cfb65b0b2694e4573045057f2f0af3e00e",
-        "updatedAt": "2026-10-09T17:04:08Z"
+        "updatedAt": "2026-10-09T16:58:08Z"
       },
       {
         "category": "3D MATERIAL",
@@ -323,7 +323,7 @@
         "previewSHA256": "9e66b83c06f0f3d0c0510558a8b18ee423cc8ec233238b5a9d9fc865e16a603c",
         "sourcePath": "sources/iridescent.metal",
         "sourceSHA256": "7a40900e31b781b3d6fdff789db07cab31fb13a752776b93de61c169b186f419",
-        "updatedAt": "2026-10-09T17:04:08Z"
+        "updatedAt": "2026-10-09T16:57:08Z"
       }
     ],
     "sourceRevision": "7cf5b39e56ef84b924613681491bffc7878204e2"

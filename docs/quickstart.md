@@ -44,7 +44,7 @@ Keep the Mac awake and the app running while the TV downloads. Closing its viewe
 4. When the codes match, click **Approve** on the Mac. If they do not match, click **Decline**.
 5. Wait for the library to download and the default scene to play. The approval is saved for future connections.
 
-Press **Back** to open the Gallery, browse with directional controls, and press **Select** to play. Select the playing scene to return to it, or press **Back** again to leave the app.
+Press **Back** to open the Gallery, browse with directional controls, and press **Select** to play. The most recently updated scenes come first. Select the playing scene to return to it, or press **Back** again to leave the app.
 
 ## Publish changes and manage access
 
