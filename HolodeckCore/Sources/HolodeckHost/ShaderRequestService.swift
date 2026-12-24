@@ -2504,6 +2504,7 @@ public actor ShaderRequestService {
         try await MetadataAuthority.$recovery.withValue(attempt) {
             var token: RequestPersistence.RecoveryToken?
             let issueID = metadataIssue?.id
+            let retryPhotoCleanup = persistenceFailure != nil
             do {
                 while let retirementTask { _ = try? await retirementTask.value }
                 try await inspectStorage()
@@ -2530,7 +2531,7 @@ public actor ShaderRequestService {
                 if (validationBlocker?.revision ?? 0) <= validationRevision { validationBlocker = nil }
                 if let validationBlocker { throw RequestPersistence.ValidationError(message: validationBlocker.message) }
                 startupFinalizationFailure = nil
-                if persistenceFailure == nil { removeOrphanedPhotos() }
+                if retryPhotoCleanup, persistenceFailure == nil { removeOrphanedPhotos() }
                 // Recovery can clear a different blocker after Detach already disabled requests.
                 if setupMessage != Self.detachmentCompleteMessage || configuration.enabled || requiresVerification {
                     refreshSetupMessage()
@@ -4240,6 +4241,8 @@ public actor ShaderRequestService {
     }
     // A crash can leave request files on disk before the journal replacement.
     private func removeOrphanedPhotos() {
+        // A submission owns this gate from before writing the JPEG until its record is visible.
+        guard storageCommit == nil else { return }
         guard let children = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else { return }
         for child in children {
             guard let id = UUID(uuidString: child.lastPathComponent), records[id] == nil,
