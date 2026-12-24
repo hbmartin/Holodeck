@@ -33,11 +33,12 @@ nonisolated public struct ShaderRequestConfiguration: Codable, Sendable, Equatab
     public var shaderTool: String
     public var model: String
     public var reasoning: String
+    public var fastMode = false
     public var checkoutID: String?
     var detachedOwner: DetachedCheckoutAcknowledgement?
     public var enabled: Bool
     private enum CodingKeys: String, CodingKey {
-        case repository, codex, python, git, shaderTool, model, reasoning, checkoutID, detachedOwner, enabled
+        case repository, codex, python, git, shaderTool, model, reasoning, fastMode, checkoutID, detachedOwner, enabled
     }
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -48,6 +49,8 @@ nonisolated public struct ShaderRequestConfiguration: Codable, Sendable, Equatab
         shaderTool = try values.decode(String.self, forKey: .shaderTool)
         model = try values.decode(String.self, forKey: .model)
         reasoning = try values.decode(String.self, forKey: .reasoning)
+        // Older preferences and captured jobs predate the Fast opt-in.
+        fastMode = values.contains(.fastMode) ? try values.decode(Bool.self, forKey: .fastMode) : false
         checkoutID = try values.decodeIfPresent(String.self, forKey: .checkoutID)
         detachedOwner = try values.decodeIfPresent(DetachedCheckoutAcknowledgement.self, forKey: .detachedOwner)
         enabled = try values.decode(Bool.self, forKey: .enabled)

@@ -7393,6 +7393,20 @@ extension ShaderRequestTests {
         }
     }
 
+    func testFastModeIsOptInForPreferencesAndCapturedJobs() throws {
+        var config = ShaderRequestConfiguration()
+        XCTAssertFalse(config.fastMode)
+        config.fastMode = true
+        let encoded = try JSONEncoder().encode(config)
+        XCTAssertTrue(try ShaderRequestConfiguration.decodePreferences(encoded).fastMode)
+        XCTAssertTrue(try JSONDecoder().decode(ShaderRequestConfiguration.self, from: encoded).fastMode)
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        legacy.removeValue(forKey: "fastMode")
+        let old = try JSONSerialization.data(withJSONObject: legacy)
+        XCTAssertFalse(try ShaderRequestConfiguration.decodePreferences(old).fastMode)
+        XCTAssertFalse(try JSONDecoder().decode(ShaderRequestConfiguration.self, from: old).fastMode)
+    }
+
     func testLegacyPreferencesDecodeOnceAndUnsupportedShapesStayBlocked() async throws {
         let (root, script) = try recoveryFixture(), file = root.appendingPathComponent("preferences.json")
         var value = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(ShaderRequestConfiguration(repository: root.path, model: "legacy", enabled: false))) as? [String: Any])

@@ -471,6 +471,8 @@ if check:
         self.assertEqual(code, 0, events)
         def images(call): return [value for flag, value in zip(call['args'], call['args'][1:]) if flag == '--image']
         implementation, *reviews = self.invocations()
+        for call in [implementation, *reviews]:
+            self.assertFalse(any(arg.startswith("service_tier=") for arg in call["args"]))
         self.assertEqual(images(implementation), [str(self.job/'captured.png'), str(photo)])
         self.assertIn('reference photo', implementation['prompt'])
         primary = [call for call in reviews if '"primary": true' in call['prompt']]
@@ -574,12 +576,19 @@ if check:
         self.assertEqual(existing_metadata.read_text(), source)
 
     def test_clarification_parks_clean_then_resumes_explicit_session(self):
+        self.config_path.write_text(json.dumps(dict(self.config, fastMode=True)))
         self.request['prompt']='ambiguous';self.save_request()
         code,events=self.run_worker();self.assertEqual(code,0,events)
         self.assertTrue(any(e['event']=='clarification' for e in events));self.assertEqual(self.git(self.root,'status','--porcelain').strip(),'')
         (self.job/'answer.json').write_text(json.dumps('Edit Alpha'))
         code,events=self.run_worker();self.assertEqual(code,0,events)
-        invocation = self.invocations()[1]
+        calls = self.invocations()
+        self.assertTrue(any("read-only" in call["args"] for call in calls))
+        for call in calls:
+            args = call["args"]
+            self.assertIn('service_tier="fast"', args[:args.index("exec")])
+            self.assertIn('model_reasoning_effort="high"', args)
+        invocation = calls[1]
         args = invocation['args']
         self.assertEqual(args[args.index('resume')+1], '00000000-0000-0000-0000-000000000042')
         prompt = json.loads('{' + invocation['prompt'].split('\n{', 1)[1])

@@ -170,6 +170,13 @@ struct RequestSettingsView: View {
             Picker("Reasoning", selection: $model.configuration.reasoning) {
                 ForEach(["low", "medium", "high", "xhigh"], id: \.self) { Text($0.capitalized).tag($0) }
             }
+            Toggle("Use Codex Fast mode for the whole request", isOn: $model.configuration.fastMode)
+                .toggleStyle(.checkbox)
+                .disabled(model.checking)
+                .accessibilityIdentifier("request-fast-mode")
+            Text("Includes generation and reviews for this Mac and paired TVs. Fast mode may cost more. Verify setup to apply changes.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
             HStack {
                 Button("Verify Setup and Enable") { model.verify() }.disabled(model.checking || model.hasUnfinishedJobs || model.configuration.repository.isEmpty || model.configuration.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     .accessibilityIdentifier("enable-shader-requests")
