@@ -199,7 +199,7 @@ final class LocalCatalogServerTests: XCTestCase {
         try await server.start()
         let (channel, _) = try await tlsClient(server)
         let hello = try await channel.exchange(LocalPacket(message: .init(operation: "hello")))
-        XCTAssertTrue(hello.message.capabilities?.contains("shaderRequests1") == true)
+        XCTAssertEqual(hello.message.capabilities, ["shaderRequests1", "requestPhotos1"])
         let denied = try await channel.exchange(LocalPacket(message: .init(operation: "requestStatus"), payload: JSONEncoder().encode(ShaderRequestControl())))
         XCTAssertEqual(denied.message.error, "revoked")
         let device = UUID().uuidString

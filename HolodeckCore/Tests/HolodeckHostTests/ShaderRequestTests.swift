@@ -235,6 +235,69 @@ final class ShaderRequestTests: XCTestCase {
         try await restarted.deleteFinished(request.id)
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent(request.id.uuidString).path))
     }
+    func testPhotoIsStoredApartFromTheRequestAndRemovedOnceItIsCancelledOrRevoked() async throws {
+        for revokes in [false, true] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+            let service = try await service(root)
+            let context = try context(), photo = try RequestPhoto.encode(context.screenshot)
+            let request = ShaderRequest(prompt: "Like this drawing", context: context, photo: photo)
+            let accepted = try await service.control(operation: "requestSubmit", payload: .init(request: request), deviceID: "TV-A")
+            XCTAssertEqual(accepted.jobs.map(\.id), [request.id])
+            XCTAssertNil(accepted.jobs.first?.request.photo, "Status replies repeat every two seconds")
+            let folder = root.appendingPathComponent(request.id.uuidString), file = folder.appendingPathComponent("photo.jpg")
+            func exists() -> Bool { FileManager.default.fileExists(atPath: file.path) }
+            XCTAssertEqual(try Data(contentsOf: file), photo)
+            for saved in [folder.appendingPathComponent("request.json"), root.appendingPathComponent("journal.json")] {
+                XCTAssertFalse(String(decoding: try Data(contentsOf: saved), as: UTF8.self).contains("\"photo\""), saved.lastPathComponent)
+            }
+
+            let duplicate = try await service.control(operation: "requestSubmit", payload: .init(request: request), deviceID: "TV-A")
+            XCTAssertEqual(duplicate.jobs.first?.id, request.id)
+            for other in [nil, photo + Data([0])] {
+                var altered = request; altered.photo = other
+                do { _ = try await service.control(operation: "requestSubmit", payload: .init(request: altered), deviceID: "TV-A"); XCTFail("Changed photo accepted") }
+                catch ShaderRequestError.invalidRequest {}
+            }
+
+            let restarted = try await self.service(root)
+            XCTAssertTrue(exists(), "An unfinished request keeps its photo")
+            if revokes { try await restarted.revoke("TV-A") } else { try await restarted.cancelQueued(request.id) }
+            try await waitFor { !exists() }
+            if !revokes {
+                let late = try await restarted.control(operation: "requestSubmit", payload: .init(request: request), deviceID: "TV-A")
+                XCTAssertEqual(late.jobs.first?.stage, .cancelled, "A late retry still matches")
+                XCTAssertFalse(exists())
+            }
+
+            // The Mac app can quit before it removes the photo.
+            try photo.write(to: file)
+            let relaunched = try await self.service(root)
+            await relaunched.activateScheduling()
+            try await waitFor { !exists() }
+            XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appendingPathComponent("request.json").path))
+        }
+    }
+    func testWorkerReadsThePhotoBeforeAFailureRemovesIt() async throws {
+        let (root, script) = try recoveryFixture()
+        try """
+        import json, sys
+        from pathlib import Path
+        if sys.argv[1]=='discard': print(json.dumps(dict(event='discarded')),flush=True); raise SystemExit(0)
+        job=Path(sys.argv[3])
+        (job/'photo-seen').write_bytes((job/'photo.jpg').read_bytes())
+        print(json.dumps(dict(event='failure',message='Fixture failure')),flush=True); raise SystemExit(1)
+        """.write(to: script, atomically: true, encoding: .utf8)
+        let service = try await recoveryService(root, script: script)
+        let context = try context(), photo = try RequestPhoto.encode(context.screenshot)
+        let request = ShaderRequest(prompt: "Like this drawing", context: context, photo: photo)
+        _ = try await service.control(operation: "requestSubmit", payload: .init(request: request), deviceID: "TV-A")
+        let job = root.appendingPathComponent(request.id.uuidString)
+        await service.resume()
+        try await waitFor { await service.allJobs().first?.stage == .failed }
+        try await waitFor { !FileManager.default.fileExists(atPath: job.appendingPathComponent("photo.jpg").path) }
+        XCTAssertEqual(try Data(contentsOf: job.appendingPathComponent("photo-seen")), photo)
+    }
     func testInterruptedActiveJobRecoversBeforeQueuedJobsAndCannotBeCancelled() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }

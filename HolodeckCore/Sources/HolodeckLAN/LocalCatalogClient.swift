@@ -29,6 +29,8 @@ nonisolated public struct LocalClientState: Sendable {
     public var macChoiceID: UUID?
     public var generation: UInt64 = 0
     public var requestsSupported = false
+    /// An older Mac app accepts requests but would drop their photos.
+    public var photosSupported = false
     public init() {}
 }
 
@@ -451,6 +453,7 @@ public actor LocalCatalogClient {
             try dependencies.writeSecret(JSONEncoder().encode(approved), secretNamespace + "-pairing")
             stopRequestChannel()
             state.requestsSupported = hello.message.capabilities?.contains("shaderRequests1") == true
+            state.photosSupported = state.requestsSupported && hello.message.capabilities?.contains("requestPhotos1") == true
             pairing = approved; connection = channel; connectionTag = tag
             cancelReconnect()
             state.generation &+= 1; publish(.connected(mac.name))

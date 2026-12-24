@@ -74,11 +74,14 @@ nonisolated public struct ShaderRequest: Codable, Sendable, Equatable, Identifia
     public var intent: Intent?
     public var performance: PerformanceEvidence?
     public var parentRequestID: UUID?
+    /// Present only on the way to the Mac, which stores it apart from the request.
+    public var photo: Data?
     public init(id: UUID = UUID(), purpose: Purpose = .creative, origin: Origin = .manual,
                 prompt: String, context: ShaderRequestContext?, performance: PerformanceEvidence? = nil,
-                parentRequestID: UUID? = nil, intent: Intent? = nil) {
+                parentRequestID: UUID? = nil, intent: Intent? = nil, photo: Data? = nil) {
         self.id = id; self.purpose = purpose; self.origin = origin; self.prompt = prompt
         self.context = context; self.performance = performance; self.parentRequestID = parentRequestID; self.intent = intent
+        self.photo = photo
     }
     public static func validID(_ id: String) -> Bool {
         id.count <= 100 && id.range(of: "^[a-z0-9]+(-[a-z0-9]+)*$", options: .regularExpression) != nil
@@ -95,6 +98,10 @@ nonisolated public struct ShaderRequest: Codable, Sendable, Equatable, Identifia
             throw ShaderRequestError.invalidRequest
         }
         try context?.validate()
+        if let photo {
+            guard purpose == .creative, origin == .manual else { throw ShaderRequestError.invalidRequest }
+            try RequestPhoto.validate(photo)
+        }
         if purpose == .performance {
             guard let context, let performance else { throw ShaderRequestError.invalidRequest }
             let target = performance.targetFramesPerSecond ?? 30
