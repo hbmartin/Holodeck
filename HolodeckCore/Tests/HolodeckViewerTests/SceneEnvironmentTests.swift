@@ -51,6 +51,16 @@ final class SceneEnvironmentTests: XCTestCase {
         XCTAssertEqual(cache.uniforms(at: before, calendar: calendar, timeZone: zone).daySeconds, 7199)
     }
 
+    func testLegacyAliasesUseTheGeographicCity() {
+        XCTAssertEqual(TimeZoneCities.coordinates["Pacific/Yap"], SceneCoordinates(latitude: 9.516667, longitude: 138.133333))
+        for (alias, city) in [("Pacific/Ponape", "Pacific/Pohnpei"), ("Pacific/Truk", "Pacific/Chuuk"),
+                              ("Africa/Asmera", "Africa/Asmara"), ("Iceland", "Atlantic/Reykjavik"),
+                              ("America/Virgin", "America/St_Thomas")] {
+            XCTAssertNotNil(TimeZoneCities.coordinates[city])
+            XCTAssertEqual(TimeZoneCities.coordinates[alias], TimeZoneCities.coordinates[city], alias)
+        }
+    }
+
     @MainActor func testCityFallbackAndSouthernSeasons() {
         let noon = date("2026-06-21T12:00:00Z")
         let zone = TimeZone(identifier: "Australia/Sydney")!
