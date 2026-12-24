@@ -119,16 +119,36 @@ final class HolodeckUITests: XCTestCase {
     }
 
     func testGalleryNewOpensTheKeyboardAndBackRestoresFocus() {
+        checkGalleryTextRequest(withCamera: false)
+    }
+
+    func testGalleryDescribeWithTextOpensTheKeyboardAndBackRestoresFocus() {
+        checkGalleryTextRequest(withCamera: true)
+    }
+
+    private func checkGalleryTextRequest(withCamera: Bool) {
         let app = isolatedApp()
         app.launchArguments.append("--ui-test-shader-requests")
+        if withCamera { app.launchArguments.append("--ui-test-photo-camera") }
+
+        func chooseText() {
+            remote.press(.select)
+            if withCamera {
+                let text = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Describe with Text")).firstMatch
+                // tvOS exposes the menu label on a container, not the focused item.
+                XCTAssertTrue(text.waitForExistence(timeout: 5))
+                remote.press(.select)
+            }
+            waitForKeyboard(in: app)
+        }
+
         app.launch()
         let new = waitForAvailableRequest(in: app)
         waitForFocus(card("plasma", in: app))
         remote.press(.up)
         for _ in 0..<3 where !new.hasFocus { remote.press(.right) }
         waitForFocus(new)
-        remote.press(.select)
-        waitForKeyboard(in: app)
+        chooseText()
         XCTAssertFalse(app.alerts.firstMatch.exists)
         app.typeText("Make it warmer")
         remote.press(.menu) // One Back press closes the keyboard and discards the text.
@@ -138,11 +158,11 @@ final class HolodeckUITests: XCTestCase {
         waitForFocus(new)
         XCTAssertFalse(app.descendants(matching: .any).matching(identifier: "request-progress").firstMatch.exists)
 
-        remote.press(.select)
-        waitForKeyboard(in: app)
+        chooseText()
         app.typeText("Slow it down\n")
-        let sent = app.staticTexts.matching(NSPredicate(format: "label ENDSWITH %@", "\nSlow it down")).firstMatch
-        XCTAssertTrue(sent.waitForExistence(timeout: 5), "Discarded text must not come back")
+        let sent = app.staticTexts.matching(NSPredicate(format: "label ENDSWITH %@", "Slow it down")).firstMatch
+        XCTAssertTrue(sent.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertFalse(sent.label.contains("Make it warmer"), "Discarded text must not come back")
         let completion = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Already matches:")).firstMatch
         XCTAssertTrue(completion.waitForExistence(timeout: 30), app.debugDescription)
     }

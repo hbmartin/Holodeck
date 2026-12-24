@@ -1506,7 +1506,20 @@ private nonisolated final class TVRecoveryChannel: LocalRequestConnection, @unch
     private(set) var captures = 0
     private(set) var stops = 0
 
-    func start(presenting _: UIViewController) async throws -> Bool { try starts.isEmpty ? true : starts.removeFirst().get() }
+    var waitForPicker = false
+    var picker: CheckedContinuation<Void, Never>?
+    private(set) var starting = false
+    private(set) var overlappingStarts = false
+    func start(presenting _: UIViewController) async throws -> Bool {
+        if starting { overlappingStarts = true }
+        starting = true
+        defer { starting = false }
+        if waitForPicker {
+            waitForPicker = false
+            await withCheckedContinuation { picker = $0 }
+        }
+        return try starts.isEmpty ? true : starts.removeFirst().get()
+    }
     func capture() async throws -> Data {
         captures += 1
         if captures <= failsCaptures { throw PhotoCameraError.captureFailed }
@@ -2304,6 +2317,20 @@ extension HolodeckTests {
         XCTAssertEqual(results(), [try RequestPhoto.encode(camera.picture)])
     }
 
+    func testPhotoResumeWaitsForPendingPicker() async throws {
+        let camera = FakePhotoCamera()
+        camera.waitForPicker = true
+        let (capture, _) = try await photoCapture(camera)
+        try await waitUntil("picker opens") { camera.picker != nil }
+        camera.onInterruptionChanged?(true)
+        camera.onInterruptionChanged?(false)
+        await Task.yield()
+        camera.picker?.resume()
+        camera.picker = nil
+        try await waitUntil("preview resumes") { button("Take Photo", in: capture) != nil }
+        XCTAssertFalse(camera.overlappingStarts)
+    }
+
     func testPhotoInterruptionResumesPreviewWithoutRestartingCountdown() async throws {
         let camera = FakePhotoCamera(), clock = TestClock()
         camera.starts = [.failure(PhotoCameraError.interrupted)]
@@ -2404,6 +2431,11 @@ extension HolodeckTests {
         location.authorizationChanged()
         location.sceneNeedsSun()
         XCTAssertEqual(manager.fixes, 1)
+        location.locationManager(CLLocationManager(), didFailWithError: CLError(.locationUnknown))
+        XCTAssertEqual(manager.fixes, 1)
+        location.sceneNeedsSun()
+        location.sceneNeedsSun()
+        XCTAssertEqual(manager.fixes, 2)
         let fix = CLLocation(latitude: -33.867, longitude: 151.213)
         location.accept(fix)
         let rounded = SceneCoordinates(latitude: -33.9, longitude: 151.2)
@@ -2411,7 +2443,9 @@ extension HolodeckTests {
         coordinates = nil
         let next = TVSunLocation(manager: manager, defaults: defaults, environment: environment)
         XCTAssertEqual(coordinates, rounded)
-        XCTAssertEqual(manager.fixes, 1)
+        XCTAssertEqual(manager.fixes, 2)
+        next.sceneNeedsSun()
+        XCTAssertEqual(manager.fixes, 3)
         manager.authorizationStatus = .denied
         next.authorizationChanged()
         next.accept(fix)
@@ -2419,6 +2453,10 @@ extension HolodeckTests {
         XCTAssertTrue(defaults.persistentDomain(forName: suite)?.isEmpty ?? true)
         next.sceneNeedsSun()
         XCTAssertEqual(manager.prompts, 1)
-        XCTAssertEqual(manager.fixes, 1)
+        XCTAssertEqual(manager.fixes, 3)
+        manager.authorizationStatus = .authorizedWhenInUse
+        next.authorizationChanged()
+        next.sceneNeedsSun()
+        XCTAssertEqual(manager.fixes, 4)
     }
 }
