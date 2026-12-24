@@ -1574,13 +1574,14 @@ public actor ShaderRequestService {
         do {
             try await inspectStorage()
             try await reloadAcceptedMetadata()
-            removeOrphanedPhotos()
         } catch {
             if error is MetadataIssue { publishMetadataIssue(error, file: directory.path) }
             else { publishStorageFault(error) }
             return
         }
         guard persistenceFailure == nil else { return }
+        // Rollback may still need the original photo even when there is no journal row.
+        removeOrphanedPhotos()
         do {
             try await beforeStartupFinalization()
             try await persist()
@@ -2529,6 +2530,7 @@ public actor ShaderRequestService {
                 if (validationBlocker?.revision ?? 0) <= validationRevision { validationBlocker = nil }
                 if let validationBlocker { throw RequestPersistence.ValidationError(message: validationBlocker.message) }
                 startupFinalizationFailure = nil
+                if persistenceFailure == nil { removeOrphanedPhotos() }
                 // Recovery can clear a different blocker after Detach already disabled requests.
                 if setupMessage != Self.detachmentCompleteMessage || configuration.enabled || requiresVerification {
                     refreshSetupMessage()

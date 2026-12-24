@@ -307,6 +307,24 @@ final class ShaderRequestTests: XCTestCase {
         }
     }
 
+    func testOrphanPhotoNeededForStorageRecoverySurvivesUntilVerification() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let job = root.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: job, withIntermediateDirectories: true)
+        let file = job.appendingPathComponent("photo.jpg")
+        let photo = try RequestPhoto.encode(context().screenshot)
+        try photo.write(to: file)
+        let fault = RequestPersistence.Fault(id: UUID(), generation: 1, operation: "requestSubmit",
+            paths: [file.path], primary: "Interrupted rollback", expected: [file.path: CatalogHash.sha256(photo)])
+        try JSONEncoder().encode(fault).write(to: root.appendingPathComponent("storage-recovery.json"))
+
+        let host = try await service(root)
+        XCTAssertEqual(try Data(contentsOf: file), photo)
+        try await host.retryReconciliation()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    }
+
     func testLateRetriesCheckPhotoIdentityAfterCleanupAndRestart() async throws {
         let context = try context()
         let photo = try RequestPhoto.encode(context.screenshot)
