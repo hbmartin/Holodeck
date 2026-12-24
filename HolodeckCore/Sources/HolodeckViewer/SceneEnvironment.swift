@@ -26,7 +26,7 @@ public struct SceneEnvironment: Sendable {
 @MainActor
 final class EnvironmentCache {
     var coordinates: SceneCoordinates? {
-        didSet { if coordinates != oldValue { anchor = nil } }
+        didSet { anchor = nil }
     }
     private struct Anchor {
         let date: Date
@@ -59,7 +59,8 @@ final class EnvironmentCache {
         let year = local.dateInterval(of: .year, for: date)!
         // December 21 is the northern midwinter anchor, eleven days before January 1.
         let phase = (date.timeIntervalSince(year.start) + 11 * 86400) / year.duration
-        let season = (phase + (location.latitude < 0 ? 0.5 : 0)).truncatingRemainder(dividingBy: 1)
+        // A rounded fix just south of the equator has latitude -0.0.
+        let season = (phase + (location.latitude.sign == .minus ? 0.5 : 0)).truncatingRemainder(dividingBy: 1)
         let wallTime = date.timeIntervalSince1970 + Double(offset)
         let current = Anchor(date: date, zoneID: timeZone.identifier, offset: offset,
                              seconds: wallTime - floor(wallTime / 86400) * 86400, season: Float(season),

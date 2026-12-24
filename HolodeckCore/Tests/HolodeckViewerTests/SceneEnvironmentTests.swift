@@ -71,6 +71,10 @@ final class SceneEnvironmentTests: XCTestCase {
         let north = environment.uniforms()
         XCTAssertEqual(abs(north.yearFraction - south.yearFraction), 0.5, accuracy: 0.0001)
         XCTAssertEqual(north.yearFraction, 0.5, accuracy: 0.01)
+        environment.setCoordinates(SceneCoordinates(latitude: 0, longitude: 0))
+        XCTAssertEqual(environment.uniforms().yearFraction, north.yearFraction)
+        environment.setCoordinates(SceneCoordinates(latitude: -0.0, longitude: 0))
+        XCTAssertEqual(environment.uniforms().yearFraction, south.yearFraction)
         environment.setCoordinates(nil)
         XCTAssertEqual(environment.uniforms(), south)
     }
