@@ -15,12 +15,12 @@ public actor ShaderPreviewGenerator {
     private let rendererVersion: String
     private let render: Render
 
-    public init(directory: URL, rendererVersion: String = "1") {
+    public init(directory: URL, rendererVersion: String = "2") {
         self.directory = directory; self.rendererVersion = rendererVersion
         render = Self.renderPNG
     }
 
-    package init(directory: URL, rendererVersion: String = "1", render: @escaping Render) {
+    package init(directory: URL, rendererVersion: String = "2", render: @escaping Render) {
         self.directory = directory; self.rendererVersion = rendererVersion; self.render = render
     }
 
