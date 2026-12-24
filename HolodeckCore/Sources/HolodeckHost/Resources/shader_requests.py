@@ -22,6 +22,14 @@ import time
 SHADER_ID_PATTERN = r"[a-z0-9]+(?:-[a-z0-9]+)*"
 TECHNICAL_PHASES = {"compile": "--compile", "gpu": "--gpu-only"}
 SAMPLE_TIMES = (0, 3, 10)
+# Compare lighting at the same animation instant as the ordinary 3s preview.
+ENVIRONMENT_SAMPLES = {
+    "night": {"day-seconds": 79200, "year-fraction": 0.25, "sun-altitude": -0.6, "sun-azimuth": 5.2},
+    "winter": {"day-seconds": 43200, "year-fraction": 0, "sun-altitude": 0.31, "sun-azimuth": 3.14},
+}
+REVIEW_SAMPLES = (*SAMPLE_TIMES, *ENVIRONMENT_SAMPLES)
+
+
 CANDIDATE_CHECKPOINT = "candidate-checkpoint.json"
 PREVIOUS_CANDIDATE_CHECKPOINT = "candidate-checkpoint.previous.json"
 FETCHED_MAIN = "refs/holodeck/main"
@@ -43,6 +51,15 @@ CLARIFICATION_ROUNDS = 8
 CLARIFICATION_OPTIONS = 8
 CLARIFICATION_LIMIT_MESSAGE = "The clarification limit was reached. Submit a narrower shader request."
 REVERIFIED_SUMMARY = "Verified again after activation repair; no further source changes were necessary."
+
+
+def render_options(sample):
+    if sample in SAMPLE_TIMES:
+        return ["--time", str(sample)]
+    options = ["--time", "3"]
+    for name, value in ENVIRONMENT_SAMPLES[sample].items():
+        options.extend(["--" + name, str(value)])
+    return options
 
 
 class CandidateError(RuntimeError):
@@ -1852,7 +1869,7 @@ Make one candidate and return the schema. A host independently verifies and revi
         for sample in SAMPLE_TIMES if time is None else (time,):
             png = directory / f"{sample}.png"
             png.unlink(missing_ok=True)
-            result = run([self.config["shaderTool"], "render", source, png, "--width", "1280", "--height", "720", "--time", str(sample)], self.root, self.env, timeout=60, check=False)
+            result = run([self.config["shaderTool"], "render", source, png, "--width", "1280", "--height", "720", *render_options(sample)], self.root, self.env, timeout=60, check=False)
             if result.returncode or not self.valid_image(png):
                 raise OperationalError("Baseline rendering or host GPU failed: " + sid)
 
@@ -1976,10 +1993,10 @@ Make one candidate and return the schema. A host independently verifies and revi
             before = context["source"]
         return {"before": before, "after": after}
 
-    def render_sample(self, evidence_root, evidence, shader_id, variant, source, time):
+    def render_sample(self, evidence_root, evidence, shader_id, variant, source, sample):
         path = evidence_root / shader_id / variant
-        png = path / f"{time}.png"
-        key = (shader_id, variant, time)
+        png = path / f"{sample}.png"
+        key = (shader_id, variant, sample)
         source_hash = digest(source)
         previous = evidence.get(key)
         if previous:
@@ -1993,12 +2010,12 @@ Make one candidate and return the schema. A host independently verifies and revi
         png.unlink(missing_ok=True)
         try:
             result = run([self.config["shaderTool"], "render", metal, png, "--width", "1280", "--height", "720",
-                          "--time", str(time)], self.root, self.env, timeout=60, check=False)
+                          *render_options(sample)], self.root, self.env, timeout=60, check=False)
         except subprocess.TimeoutExpired as error:
             if variant == "before":
                 raise OperationalError("Baseline render timed out: " + shader_id) from error
             raise VerificationError("Candidate render timed out: " + shader_id, shader_id=shader_id,
-                                    time=time, phase="render") from error
+                                    time=sample, phase="render") from error
         if result.returncode or not self.valid_image(png):
             if variant == "before":
                 raise OperationalError("Baseline sample or host rendering failed: " + shader_id)
@@ -2006,9 +2023,11 @@ Make one candidate and return the schema. A host independently verifies and revi
             detail = (result.stdout + result.stderr)[-12000:].strip()
             if detail:
                 message += "\n" + detail
-            raise VerificationError(message, shader_id=shader_id, time=time, phase="render")
-        evidence[key] = {"shaderID": shader_id, "variant": variant, "time": time,
+            raise VerificationError(message, shader_id=shader_id, time=sample, phase="render")
+        evidence[key] = {"shaderID": shader_id, "variant": variant, "time": 3 if sample in ENVIRONMENT_SAMPLES else sample,
                          "sourceHash": source_hash, "imageHash": digest(png.read_bytes()), "path": str(png)}
+        if sample in ENVIRONMENT_SAMPLES:
+            evidence[key]["environment"] = ENVIRONMENT_SAMPLES[sample]
         return png
 
     def archive_rejected_review(self, label, directory, failure):
@@ -2028,9 +2047,11 @@ Make one candidate and return the schema. A host independently verifies and revi
 
     def review_shader(self, shader_id, sources, outcome, evidence_root, evidence, tool_hash):
         self.stage("reviewing", f"Rendering previews of {shader_id} at 0, 3 and 10 seconds")
+        uses_environment = any(source and "fragmentShaderWithEnvironment" in source for source in sources.values())
+        samples = REVIEW_SAMPLES if uses_environment else SAMPLE_TIMES
         with self.timed("sampleRender"):
-            images = [self.render_sample(evidence_root, evidence, shader_id, variant, source, time)
-                      for variant, source in sources.items() if source is not None for time in SAMPLE_TIMES]
+            images = [self.render_sample(evidence_root, evidence, shader_id, variant, source, sample)
+                      for variant, source in sources.items() if source is not None for sample in samples]
         hashes = {variant: digest(source) for variant, source in sources.items() if source is not None}
         context = self.request.get("context")
         captured = self.directory / "captured.png" if context else None
@@ -2044,11 +2065,18 @@ Make one candidate and return the schema. A host independently verifies and revi
                                     "diffHash": digest(self.git("diff", self.checkpoint["base"], raw=True)),
                                     "sources": hashes, "images": [digest(p.read_bytes()) for p in images],
                                     "size": [1280, 720], "times": SAMPLE_TIMES, "tool": tool_hash,
+                                    **({"environmentSamples": ENVIRONMENT_SAMPLES} if uses_environment else {}),
                                     **({"photo": digest(photo.read_bytes())} if photo else {})}, sort_keys=True))
         schema = {"type": "object", "properties": {"passed": {"type": "boolean"}, "reason": {"type": "string"},
                   "evidenceDigest": {"type": "string", "enum": [stamp]}},
                   "required": ["passed", "reason", "evidenceDigest"], "additionalProperties": False}
         prompt = "Independently review the attached ACTUAL timed images (before if available, then after, each at 0,3,10 seconds). Do not modify files. "
+        if uses_environment:
+            prompt += ("Each set starts with the spring afternoon sequence, followed by night and winter noon "
+                       "at animation time 3s. Check both lighting and seasonal behavior. "
+                       "These are synthetic conditions, not the TV's exact capture conditions. ")
+            if captured:
+                prompt += "The live capture follows all render sets. "
         prompt += "Check rendering, visual coherence and requested intent. For performance requests preserve composition, colors, motion and detail. "
         prompt += "For other affected shaders reject unintended visual regressions. Approximations are allowed only for unsupported runtime capabilities and must be disclosed. "
         prompt += "You may inspect source/diff; no physical TV or frame-rate success is claimed. "
@@ -2111,7 +2139,7 @@ Make one candidate and return the schema. A host independently verifies and revi
         target = repair.get("shaderID")
         shader_ids = sorted(path.parent.name for path in (self.root / "shaders").glob("*/metadata.json"))
         before_ids = set(self.baseline_ids())
-        retry_render = phase == "render" and repair.get("sampleTime") in SAMPLE_TIMES
+        retry_render = phase == "render" and repair.get("sampleTime") in REVIEW_SAMPLES
         focused_sources = None
         if target in shader_ids and (retry_render or phase == "review"):
             focused_sources = self.visual_sources(target, outcome, before_ids)
@@ -2126,7 +2154,7 @@ Make one candidate and return the schema. A host independently verifies and revi
         reviewed = None
         if focused_sources:
             if retry_render:
-                self.stage("reviewing", f"Retrying the preview of {target} at {repair['sampleTime']}s")
+                self.stage("reviewing", f"Retrying the preview of {target} (sample {repair['sampleTime']})")
                 with self.timed("sampleRender"):
                     self.render_sample(evidence_root, evidence, target, "after", focused_sources["after"], repair["sampleTime"])
             self.technical()
@@ -2141,7 +2169,7 @@ Make one candidate and return the schema. A host independently verifies and revi
                 self.review_shader(shader_id, sources, outcome, evidence_root, evidence, tool_hash)
         if digest(tool.read_bytes()) != tool_hash:
             raise OperationalError("The shader tool changed during candidate verification")
-        ordered = sorted(evidence, key=lambda key: (key[0], key[1] != "before", key[2]))
+        ordered = sorted(evidence, key=lambda key: (key[0], key[1] != "before", REVIEW_SAMPLES.index(key[2])))
         write(evidence_root / "manifest.json", [evidence[key] for key in ordered])
 
     def required_previews(self, outcome=None):
