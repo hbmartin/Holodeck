@@ -61,6 +61,8 @@ private final class ContinuityCamera: NSObject, PhotoCamera, AVContinuityDeviceP
     private var pickedDevice: AVContinuityDevice?
 
     func start(presenting presenter: UIViewController) async throws -> Bool {
+        // The person can leave before this runs, and nothing would close a picker opened after that.
+        try Task.checkCancellation()
         if device?.isConnected == true, runner.session.isRunning { return true }
         // Without permission, connecting a device would lead nowhere.
         let authorization = AVCaptureDevice.authorizationStatus(for: .video)

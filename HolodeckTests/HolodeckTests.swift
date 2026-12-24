@@ -1537,6 +1537,7 @@ private nonisolated final class TVRecoveryChannel: LocalRequestConnection, @unch
     /// What each start does. Later ones succeed.
     var starts: [Result<Bool, any Error>] = []
     var failsCaptures = 0
+    var disconnectsAfterCapture = false
     let picture = try! RequestScreenshot.encode(pixels: Data([128, 64, 32, 255]), width: 1, height: 1, bytesPerRow: 4)
     private(set) var captures = 0
     private(set) var stops = 0
@@ -1545,6 +1546,8 @@ private nonisolated final class TVRecoveryChannel: LocalRequestConnection, @unch
     func capture() async throws -> Data {
         captures += 1
         if captures <= failsCaptures { throw PhotoCameraError.captureFailed }
+        // Runs once the caller has the picture and waits for it to be encoded.
+        if disconnectsAfterCapture { Task { onDisconnect?() } }
         return picture
     }
     func stop() { stops += 1 }
@@ -2196,6 +2199,27 @@ extension HolodeckTests {
         XCTAssertFalse(showsPhoto(textOnly), "An older Mac still accepts text")
     }
 
+    func testKeptPhotoIsNotSentToAnOlderMac() async throws {
+        let mac = try RequestMac()
+        let photo = try RequestPhoto.encode(mac.context.screenshot)
+        let (presenter, controller, _) = try await requestController(mac)
+        try await interrupt(openKeyboard(controller, in: presenter, photo: photo), typing: "", controller)
+        var state = LocalClientState(); state.status = .connected("Test Mac"); state.requestsSupported = true
+        controller.applyConnection(state)
+        pressDone(try await openKeyboard(controller, in: presenter))
+        try await waitUntil("the problem is explained") {
+            let message = requestMessage(in: presenter)
+            return message.hasPrefix("Update Holodeck on your Mac") && message.contains("Your photo request is kept")
+        }
+        XCTAssertTrue(mac.submissions.isEmpty)
+
+        state.photosSupported = true
+        controller.applyConnection(state)
+        pressDone(try await openKeyboard(controller, in: presenter))
+        try await waitUntil("the request is sent") { mac.submissions.count == 1 }
+        XCTAssertEqual(mac.submissions[0].photo, photo)
+    }
+
     func testNewFromPhotoNeedsACameraAndAMacThatAcceptsPhotos() async throws {
         for hasCamera in [false, true] {
             let controller = try await hostController(dependencies: {
@@ -2294,6 +2318,15 @@ extension HolodeckTests {
         try await press("Try Again", in: capture)
         try await waitUntil("the camera closes") { results() == [nil] }
         XCTAssertEqual(camera.stops, 1)
+    }
+
+    func testPhotoSurvivesADisconnectionWhileItIsPrepared() async throws {
+        let camera = FakePhotoCamera()
+        camera.disconnectsAfterCapture = true
+        let (capture, results) = try await photoCapture(camera)
+        try await press("Take Photo", in: capture)
+        try await press("Use Photo", in: capture)
+        XCTAssertEqual(results(), [try RequestPhoto.encode(camera.picture)])
     }
 
     func testKeyboardWaitsForALoadingScene() async throws {

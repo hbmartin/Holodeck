@@ -5,7 +5,7 @@ import UIKit
 /// Takes one photo with a connected iPhone or iPad and returns it ready to send.
 final class PhotoCaptureViewController: UIViewController {
     private enum Stage {
-        case connecting, ready, counting(Int), taking, review(Data), problem(String)
+        case connecting, ready, counting(Int), taking, preparing, review(Data), problem(String)
     }
     @Dependency(\.continuousClock) private var clock
     private let camera: any PhotoCamera
@@ -123,6 +123,7 @@ final class PhotoCaptureViewController: UIViewController {
             }
             stage = .taking
             let picture = try await camera.capture()
+            stage = .preparing
             let photo = try await Task.detached { try RequestPhoto.encode(picture) }.value
             try Task.checkCancellation()
             stage = .review(photo)
@@ -140,7 +141,7 @@ final class PhotoCaptureViewController: UIViewController {
     private func cameraDisconnected() {
         switch stage {
         // A photo that was already taken can still be used.
-        case .review, .problem: break
+        case .preparing, .review, .problem: break
         case .connecting, .ready, .counting, .taking:
             task?.cancel()
             stage = .problem(PhotoCameraError.disconnected.localizedDescription)
@@ -164,7 +165,7 @@ final class PhotoCaptureViewController: UIViewController {
         case .ready: takePhoto()
         case .review(let photo): finish(photo)
         case .problem: connect()
-        case .connecting, .counting, .taking: break
+        case .connecting, .counting, .taking, .preparing: break
         }
     }
 
@@ -186,7 +187,7 @@ final class PhotoCaptureViewController: UIViewController {
         case .counting(let remaining):
             message.text = "Hold still…"
             count = "\(remaining)"
-        case .taking: message.text = "Taking the photo…"
+        case .taking, .preparing: message.text = "Taking the photo…"
         case .review(let data):
             message.text = "Your Mac sends this photo to Codex."
             photo = UIImage(data: data)

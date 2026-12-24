@@ -280,7 +280,7 @@ final class TVRequestsController {
     func compose(photo: Data? = nil) {
         if let photo {
             // The Mac can change while the camera is open, and an older one would ignore the photo.
-            guard photosSupported else { showBanner("Update Holodeck on your Mac to use photos."); return }
+            guard photosSupported else { showBanner(Self.photosUnsupported); return }
             // Kept first, so a problem below doesn't lose it.
             draft = Draft(text: draft?.text ?? "", photo: photo)
         }
@@ -406,6 +406,8 @@ final class TVRequestsController {
             request = try await self.request(for: prompt, from: composer)
             composer.undelivered = request
             problem = await inputProblem()
+            // The Mac can also have changed since a kept photo was taken.
+            if problem == nil, request?.photo != nil, !photosSupported { problem = Self.photosUnsupported }
         } catch { problem = Self.captureProblem(error) }
         guard !Task.isCancelled, composer === self.composer else { return }
         self.composer = nil
@@ -417,6 +419,7 @@ final class TVRequestsController {
             showBanner((problem ?? availabilityMessage) + "\n" + keptMessage)
         }
     }
+    private static let photosUnsupported = "Update Holodeck on your Mac to use photos."
     private static let reopenHint = "Press Select during playback to try again."
     private var keptMessage: String { "Your \(draft?.photo == nil ? "text" : "photo request") is kept. " + Self.reopenHint }
     private static func captureProblem(_ error: any Error) -> String { "Couldn’t capture the scene. \(error.localizedDescription)" }
