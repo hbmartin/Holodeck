@@ -1485,7 +1485,10 @@ class Worker:
         output.unlink(missing_ok=True)
         args = [self.config["codex"], "--sandbox", "workspace-write" if label == "implementation" else "read-only",
                 "--ask-for-approval", "never", "--model", self.config["model"],
-                "--config", "model_reasoning_effort=" + json.dumps(self.config["reasoning"]), "exec"]
+                "--config", "model_reasoning_effort=" + json.dumps(self.config["reasoning"])]
+        if self.config.get("fastMode") is True:
+            args.extend(["--config", 'service_tier="fast"'])
+        args.append("exec")
         thread_id = self.checkpoint.get("threadID") if resume else None
         if thread_id:
             args.extend(["resume", thread_id])

@@ -113,6 +113,7 @@ final class MacRequestsModel {
                 for field: WritableKeyPath<ShaderRequestConfiguration, String> in [\.codex, \.python, \.git, \.shaderTool, \.model, \.reasoning] {
                     if configuration[keyPath: field] != previous[keyPath: field] { merged[keyPath: field] = configuration[keyPath: field] }
                 }
+                if configuration.fastMode != previous.fastMode { merged.fastMode = configuration.fastMode }
                 configuration = merged
             } else { configuration = accepted }
             acceptedSetup = accepted

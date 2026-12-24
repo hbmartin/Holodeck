@@ -276,7 +276,10 @@ nonisolated struct RequestWorkerOperation: Codable, Sendable {
         _ = try rotate(mode: saved.mode, configuration: replacement, in: directory, writer: writer)
     }
     static func matches(_ bytes: Data, configuration: ShaderRequestConfiguration, id: UUID?) throws -> Bool {
-        try JSONSerialization.data(withJSONObject: configurationObject(bytes), options: .sortedKeys) == encodedConfiguration(configuration, id: id)
+        var saved = try configurationObject(bytes)
+        // Pre-Fast worker bindings omit this key and must still match Standard requests.
+        if saved["fastMode"] == nil { saved["fastMode"] = false }
+        return try JSONSerialization.data(withJSONObject: saved, options: .sortedKeys) == encodedConfiguration(configuration, id: id)
     }
     /// Explicit, settled recovery: replay exactly the recorded binding replacement.
     static func repair(in directory: URL, mode: String, previous: ShaderRequestConfiguration,
