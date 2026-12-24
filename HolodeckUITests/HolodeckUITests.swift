@@ -46,13 +46,13 @@ final class HolodeckUITests: XCTestCase {
         XCTAssertTrue(plasma.waitForExistence(timeout: 120), app.debugDescription)
         let playing = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "Now showing"), object: plasma)
         XCTAssertEqual(XCTWaiter.wait(for: [playing], timeout: 30), .completed)
-        XCTAssertTrue(status.label.hasPrefix("Connected to"))
+        XCTAssertTrue(app.buttons["change-mac"].label.hasPrefix("Connected to"))
         remote.press(.menu)
         app.terminate()
         app.launch()
         XCTAssertTrue(playbackHint(in: app).waitForExistence(timeout: 30))
         openPicker(in: app)
-        let connected = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label BEGINSWITH %@", "Connected to"), object: status)
+        let connected = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label BEGINSWITH %@", "Connected to"), object: app.buttons["change-mac"])
         XCTAssertEqual(XCTWaiter.wait(for: [connected], timeout: 30), .completed)
         XCTAssertEqual(card("plasma", in: app).value as? String, "Now showing")
         if ProcessInfo.processInfo.environment["HOLODECK_PHYSICAL_OFFLINE_TEST"] == "1" {
@@ -64,7 +64,7 @@ final class HolodeckUITests: XCTestCase {
             XCTAssertTrue(playbackHint(in: app).waitForExistence(timeout: 30))
             openPicker(in: app)
             XCTAssertEqual(card("plasma", in: app).value as? String, "Now showing")
-            XCTAssertFalse(status.label.hasPrefix("Connected to"))
+            XCTAssertFalse(app.buttons["change-mac"].label.hasPrefix("Connected to"))
         }
     }
 
@@ -125,7 +125,6 @@ final class HolodeckUITests: XCTestCase {
         let new = waitForAvailableRequest(in: app)
         waitForFocus(card("plasma", in: app))
         remote.press(.up)
-        remote.press(.up)
         for _ in 0..<3 where !new.hasFocus { remote.press(.right) }
         waitForFocus(new)
         remote.press(.select)
@@ -152,23 +151,24 @@ final class HolodeckUITests: XCTestCase {
         let app = isolatedApp()
         app.launchArguments += ["--ui-test-shader-requests", "--ui-test-photo-camera"]
         app.launch()
-        _ = waitForAvailableRequest(in: app)
-        let newFromPhoto = app.buttons["new-shader-from-photo"]
+        let new = waitForAvailableRequest(in: app)
+        func choosePhoto() {
+            waitForFocus(new)
+            remote.press(.select)
+            let photo = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "New from Photo")).firstMatch
+            XCTAssertTrue(photo.waitForExistence(timeout: 5))
+            if !photo.hasFocus { remote.press(.down) }
+            remote.press(.select)
+            waitForFocus(app.buttons["Take Photo"])
+        }
         waitForFocus(card("plasma", in: app))
         remote.press(.up)
-        remote.press(.up)
-        for _ in 0..<4 where !newFromPhoto.hasFocus { remote.press(.right) }
-        waitForFocus(newFromPhoto)
-
-        remote.press(.select)
-        waitForFocus(app.buttons["Take Photo"])
+        for _ in 0..<4 where !new.hasFocus { remote.press(.right) }
+        choosePhoto()
         remote.press(.menu) // Back leaves the camera without a photo.
         XCTAssertTrue(app.buttons["Take Photo"].waitForNonExistence(timeout: 5))
         XCTAssertEqual(app.state, .runningForeground)
-        waitForFocus(newFromPhoto)
-
-        remote.press(.select)
-        waitForFocus(app.buttons["Take Photo"])
+        choosePhoto()
         remote.press(.select)
         XCTAssertTrue(app.buttons["Use Photo"].waitForExistence(timeout: 10), app.debugDescription)
         waitForFocus(app.buttons["Use Photo"])
@@ -191,11 +191,10 @@ final class HolodeckUITests: XCTestCase {
         add(keyboard)
         remote.press(.menu) // Back discards the photo.
         waitForKeyboardToClose(in: app)
-        waitForFocus(newFromPhoto)
+        waitForFocus(new)
         XCTAssertFalse(app.descendants(matching: .any).matching(identifier: "request-progress").firstMatch.exists)
 
-        remote.press(.select)
-        waitForFocus(app.buttons["Take Photo"])
+        choosePhoto()
         remote.press(.select)
         XCTAssertTrue(app.buttons["Use Photo"].waitForExistence(timeout: 10), app.debugDescription)
         waitForFocus(app.buttons["Use Photo"])
@@ -518,9 +517,9 @@ final class HolodeckUITests: XCTestCase {
         openPicker(in: app, whilePlaying: false)
         browseToChrome(in: app)
         remote.press(.playPause)
-        let text = fails ? "Couldn’t load Plasma" : "Now showing Plasma"
-        let finished = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label BEGINSWITH %@", text),
-                                                object: app.staticTexts["shader-status"])
+        let finished = fails
+            ? XCTNSPredicateExpectation(predicate: NSPredicate(format: "label BEGINSWITH %@", "Couldn’t load Plasma"), object: app.staticTexts["shader-status"])
+            : XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "Now showing"), object: card("plasma", in: app))
         XCTAssertEqual(XCTWaiter.wait(for: [finished], timeout: 10), .completed)
         XCTAssertTrue(app.otherElements["shader-picker"].exists)
         waitForFocus(card("chrome", in: app))
@@ -574,7 +573,7 @@ final class HolodeckUITests: XCTestCase {
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 5))
         XCTAssertTrue(app.otherElements["shader-picker"].waitForExistence(timeout: 5))
         waitForFocus(card("chrome", in: app))
-        XCTAssertTrue(app.staticTexts["shader-status"].label.hasPrefix("Now showing Plasma"))
+        XCTAssertEqual(card("plasma", in: app).value as? String, "Now showing")
     }
 
     func testControlCenterPreservesPendingPairingConnection() {
@@ -686,11 +685,6 @@ final class HolodeckUITests: XCTestCase {
         XCTAssertEqual(XCTWaiter.wait(for: [focused], timeout: 5), .completed, element.identifier)
     }
 
-    /// Any filter will do, because Up leaves from the focused column.
-    private func waitForFilterFocus(in app: XCUIApplication) {
-        waitForFocus(app.buttons.matching(NSPredicate(format: "identifier ENDSWITH %@ AND hasFocus == YES", "-filter")).firstMatch)
-    }
-
     private func waitForBackground(_ app: XCUIApplication) {
         let states = [XCUIApplication.State.runningBackground.rawValue,
                       XCUIApplication.State.runningBackgroundSuspended.rawValue] as NSArray
@@ -763,107 +757,18 @@ final class HolodeckUITests: XCTestCase {
         app.descendants(matching: .any).matching(identifier: "shader-\(id)").firstMatch
     }
 
-    func testDiscoveryChooserFilteringEmptyResultsAndBack() {
+    func testGalleryShowsAllScenesWithoutDiscoveryControls() {
         let app = isolatedApp(discovery: true)
         app.launch()
         XCTAssertTrue(playbackHint(in: app).waitForExistence(timeout: 15))
         openPicker(in: app)
         waitForFocus(card("plasma", in: app))
-        for id in ["aurora", "waves", "kaleidoscope"] {
-            remote.press(.right)
-            waitForFocus(card(id, in: app))
-            remote.press(.up)
-            waitForFilterFocus(in: app)
-            remote.press(.down)
-            waitForFocus(card(id, in: app))
+        for id in ["collection-filter", "mood-filter", "motion-filter", "reset-filters"] {
+            XCTAssertFalse(app.buttons[id].exists)
         }
-        for _ in 0..<3 { remote.press(.left) }
-        waitForFocus(card("plasma", in: app))
-        remote.press(.up)
-        let collection = app.buttons["collection-filter"]
-        waitForFocus(collection)
-        remote.press(.select)
-        XCTAssertTrue(app.alerts.firstMatch.waitForExistence(timeout: 5))
-        remote.press(.down) // All -> Featured
-        remote.press(.down) // Featured -> Atmospheric
-        remote.press(.select)
-        XCTAssertTrue(app.alerts.firstMatch.waitForNonExistence(timeout: 5))
-        XCTAssertTrue(collection.label.contains("Atmospheric"), collection.label)
-        waitForFocus(collection)
-        remote.press(.down)
-        waitForFocus(card("aurora", in: app))
-        XCTAssertFalse(card("plasma", in: app).exists)
-        let filtered = XCTAttachment(screenshot: app.screenshot())
-        filtered.name = "Atmospheric collection keeps Plasma playing"
-        filtered.lifetime = .keepAlways
-        add(filtered)
-        remote.press(.up)
-        waitForFocus(collection)
-        remote.press(.right)
-        let mood = app.buttons["mood-filter"]
-        waitForFocus(mood)
-        remote.press(.select)
-        XCTAssertTrue(app.alerts.firstMatch.waitForExistence(timeout: 5))
-        remote.press(.down) // Any -> Calm
-        remote.press(.down) // Calm -> Dreamy
-        remote.press(.down) // Dreamy -> Energetic
-        remote.press(.select)
-        XCTAssertTrue(app.staticTexts["no-matching-shaders"].waitForExistence(timeout: 5))
-        waitForFocus(mood)
-        remote.press(.right)
-        let motion = app.buttons["motion-filter"]
-        waitForFocus(motion)
-        remote.press(.select)
-        XCTAssertTrue(app.alerts.firstMatch.waitForExistence(timeout: 5))
-        remote.press(.down) // Any -> Slow
-        remote.press(.select)
-        waitForFocus(motion)
-        XCTAssertTrue(motion.label.contains("Slow"), motion.label)
-        XCTAssertTrue(app.staticTexts["no-matching-shaders"].exists)
-        let empty = XCTAttachment(screenshot: app.screenshot())
-        empty.name = "Empty intersection retains usable TV controls"
-        empty.lifetime = .keepAlways
-        add(empty)
-        remote.press(.right)
-        waitForFocus(app.buttons["reset-filters"])
-        remote.press(.select)
-        waitForFocus(collection)
-        remote.press(.select)
-        XCTAssertTrue(app.alerts.firstMatch.waitForExistence(timeout: 5))
-        remote.press(.menu)
-        XCTAssertTrue(app.alerts.firstMatch.waitForNonExistence(timeout: 5))
-        XCTAssertTrue(app.otherElements["shader-picker"].exists)
-        waitForFocus(collection)
-        remote.press(.down)
-        waitForFocus(card("plasma", in: app)) // Empty results reset to the active shader.
+        XCTAssertFalse(app.staticTexts["HOLODECK / SHADER SHOWCASE"].exists)
+        XCTAssertFalse(app.staticTexts["Choose a shader"].exists)
         returnToPlayback(in: app)
-    }
-
-    func testRefreshDoesNotRestoreAnOldFilterButtonFocus() {
-        let app = isolatedApp(discovery: true)
-        app.launchArguments.append("--ui-test-refresh-catalog")
-        app.launch()
-        XCTAssertTrue(playbackHint(in: app).waitForExistence(timeout: 15))
-        openPicker(in: app)
-        remote.press(.up)
-        let collection = app.buttons["collection-filter"]
-        waitForFocus(collection)
-        remote.press(.select)
-        XCTAssertTrue(app.alerts.firstMatch.waitForExistence(timeout: 5))
-        // Select All again so the active card stays visible after the refresh.
-        remote.press(.select)
-        XCTAssertTrue(app.alerts.firstMatch.waitForNonExistence(timeout: 5))
-        waitForFocus(collection)
-        remote.press(.right)
-        let mood = app.buttons["mood-filter"]
-        waitForFocus(mood)
-        remote.press(.playPause)
-        waitForFocus(mood)
-        remote.press(.down)
-        waitForFocus(card("plasma", in: app))
-        remote.press(.playPause)
-        waitForFocus(card("plasma", in: app))
-        XCTAssertEqual(card("plasma", in: app).value as? String, "Now showing")
     }
 
     func testCachedUpdateFailureStaysInsidePickerAndRetryRecovers() {
@@ -877,14 +782,12 @@ final class HolodeckUITests: XCTestCase {
         XCTAssertTrue(notice.waitForExistence(timeout: 5))
         XCTAssertFalse(app.alerts.firstMatch.exists)
         remote.press(.up)
-        waitForFocus(app.buttons["collection-filter"])
-        remote.press(.right)
         let retry = app.buttons["retry-scene-updates"]
         waitForFocus(retry)
         XCTAssertTrue(retry.isEnabled)
         remote.press(.select)
         XCTAssertTrue(notice.waitForNonExistence(timeout: 10))
-        waitForFocus(app.buttons["collection-filter"])
-        XCTAssertTrue(app.staticTexts["shader-status"].label.hasPrefix("Now showing Plasma"))
+        waitForFocus(card("plasma", in: app))
+        XCTAssertEqual(card("plasma", in: app).value as? String, "Now showing")
     }
 }

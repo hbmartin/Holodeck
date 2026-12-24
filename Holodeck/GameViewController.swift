@@ -16,7 +16,7 @@ struct EmptyPickerFocusRestoration {
 
 /// What one Menu/Back press does. The Gallery is the top level, so Back there leaves the app.
 enum BackAction {
-    case openGallery, closeGallery, closeChooser
+    case openGallery, closeGallery
     /// Consumes a press that arrives while a dialog is opening or closing.
     case ignore
     /// Leaves the press to a dialog or tvOS, which returns to the Home screen.
@@ -34,22 +34,13 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
     }
     private var catalog: ValidatedCatalog? { session.catalog }
     private var shaders: [ShaderDefinition] { session.shaders }
-    private var collections: [CatalogCollection] { catalog?.collections ?? [] }
-    private var collectionID = "all"
-    private var mood = ""
-    private var motion = ""
     private let filterCache = SceneFilterCache(newestFirst: true)
-    private var visibleShaders: [ShaderDefinition] {
-        filterCache.filter(catalog, collectionID: collectionID,
-                           mood: mood.isEmpty ? nil : mood, motion: motion.isEmpty ? nil : motion)
-    }
-    private let filterControls = UIStackView()
+    private var visibleShaders: [ShaderDefinition] { filterCache.filter(catalog) }
     private let localStatusLabel = UILabel()
     private let localControls = UIStackView()
     private let changeMacButton = UIButton(type: .system)
     private let checkUpdatesButton = UIButton(type: .system)
     private let newShaderButton = UIButton(type: .system)
-    private let newFromPhotoButton = UIButton(type: .system)
     /// Nil when this Apple TV can't use an iPhone or iPad camera.
     private lazy var photoCamera = makePhotoCamera()
     private weak var emptyPickerFocusButton: UIButton?
@@ -65,14 +56,8 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
     private var macChooser: UIAlertController?
     private var macChooserIsAutomatic = false
     private(set) var sceneIsForeground = false
-    private let collectionButton = UIButton(type: .system)
-    private let moodButton = UIButton(type: .system)
-    private let motionButton = UIButton(type: .system)
-    private let resetButton = UIButton(type: .system)
     private let retryUpdatesButton = UIButton(type: .system)
     private let updateNotice = UILabel()
-    private let emptyResults = UILabel()
-    private var chooser: UIAlertController?
     private let cardsFocusGuide = UIFocusGuide()
     /// Fills the empty slots of a short last row, so Down reaches that row from every column.
     private let lastRowFocusGuide = UIFocusGuide()
@@ -82,7 +67,6 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
         width: lastRowFocusGuide.widthAnchor.constraint(equalToConstant: 0),
         height: lastRowFocusGuide.heightAnchor.constraint(equalToConstant: 0))
     private weak var returnFocusButton: UIButton?
-    private weak var chooserSourceButton: UIButton?
     private var startupShader: ShaderDefinition? { session.startupShader }
     private var pendingSelection: ViewerSession.PendingSelection? { session.pendingSelection }
     private typealias SelectionOrigin = ViewerSession.SelectionOrigin
@@ -138,7 +122,6 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
             guard catalogService.usesLocalNetwork else { return [view] }
             return [preferredEmptyPickerControl]
         }
-        if visibleShaders.isEmpty { return [resetButton] }
         if let cell = collectionView.cellForItem(at: browsingIndexPath ?? preferredShaderIndexPath) { return [cell] }
         return [collectionView]
     }
@@ -311,7 +294,14 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
         localState = state
         requestsController?.applyConnection(state)
         updateNewShaderButton()
-        localStatusLabel.text = state.status.message
+        if case .connected = state.status {
+            changeMacButton.setTitle(state.status.message, for: .normal)
+            localStatusLabel.isHidden = true
+        } else {
+            changeMacButton.setTitle("Change Mac", for: .normal)
+            localStatusLabel.text = state.status.message
+            localStatusLabel.isHidden = !catalogService.usesLocalNetwork
+        }
         if shaders.isEmpty {
             catalogErrorMessage = session.catalogFailure?.message
             updateStatus(); showLoadingHintIfNeeded()
@@ -449,14 +439,6 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
         picker.accessibilityIdentifier = "shader-picker"
         view.addSubview(picker)
 
-        let eyebrow = UILabel()
-        eyebrow.text = "HOLODECK / SHADER SHOWCASE"
-        eyebrow.font = .systemFont(ofSize: 16, weight: .bold)
-        eyebrow.textColor = UIColor.white.withAlphaComponent(0.65)
-        let title = UILabel()
-        title.text = "Choose a shader"
-        title.font = .systemFont(ofSize: 36, weight: .semibold)
-        title.textColor = .white
         statusLabel.font = .systemFont(ofSize: 20)
         statusLabel.textColor = UIColor.white.withAlphaComponent(0.8)
         statusLabel.accessibilityIdentifier = "shader-status"
@@ -469,7 +451,10 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
         statusRow.spacing = 12
         statusRow.alignment = .center
         statusRow.heightAnchor.constraint(equalToConstant: max(40, spinner.intrinsicContentSize.height)).isActive = true
-        buildFilterControls()
+        retryUpdatesButton.accessibilityIdentifier = "retry-scene-updates"
+        retryUpdatesButton.setTitle("Retry Updates", for: .normal)
+        retryUpdatesButton.isHidden = true
+        retryUpdatesButton.addTarget(self, action: #selector(retryUpdates), for: .primaryActionTriggered)
         updateNotice.font = .systemFont(ofSize: 17)
         updateNotice.textColor = UIColor.white.withAlphaComponent(0.7)
         updateNotice.accessibilityIdentifier = "catalog-update-notice"
@@ -482,24 +467,23 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
         changeMacButton.setTitle("Change Mac", for: .normal)
         changeMacButton.accessibilityIdentifier = "change-mac"
         changeMacButton.addTarget(self, action: #selector(changeMac), for: .primaryActionTriggered)
-        checkUpdatesButton.setTitle("Check for Scene Updates", for: .normal)
+        checkUpdatesButton.setTitle("Refresh from Mac", for: .normal)
         checkUpdatesButton.accessibilityIdentifier = "check-scene-updates"
         checkUpdatesButton.addTarget(self, action: #selector(checkLocalUpdates), for: .primaryActionTriggered)
-        newShaderButton.setTitle("New", for: .normal)
+        newShaderButton.setTitle("New Screensaver", for: .normal)
         newShaderButton.accessibilityIdentifier = "new-shader"
         newShaderButton.addTarget(self, action: #selector(openRequestInput), for: .primaryActionTriggered)
         newShaderButton.isEnabled = false
-        localControls.addArrangedSubview(changeMacButton)
-        localControls.addArrangedSubview(checkUpdatesButton)
-        localControls.addArrangedSubview(newShaderButton)
-        newFromPhotoButton.setTitle("New from Photo", for: .normal)
-        newFromPhotoButton.accessibilityIdentifier = "new-shader-from-photo"
-        newFromPhotoButton.addTarget(self, action: #selector(openPhotoCapture), for: .primaryActionTriggered)
-        newFromPhotoButton.isHidden = true
-        localControls.addArrangedSubview(newFromPhotoButton)
+        for button in [changeMacButton, checkUpdatesButton, newShaderButton] {
+            button.titleLabel?.adjustsFontSizeToFitWidth = true
+            button.titleLabel?.minimumScaleFactor = 0.7
+            button.titleLabel?.lineBreakMode = .byTruncatingTail
+            localControls.addArrangedSubview(button)
+        }
+        localControls.distribution = .fillEqually
         localControls.spacing = 24
         localControls.isHidden = !catalogService.usesLocalNetwork
-        let heading = UIStackView(arrangedSubviews: [eyebrow, title, statusRow, localStatusLabel, localControls, filterControls])
+        let heading = UIStackView(arrangedSubviews: [localStatusLabel, localControls, statusRow, retryUpdatesButton])
         heading.axis = .vertical
         heading.spacing = 8
         heading.translatesAutoresizingMaskIntoConstraints = false
@@ -516,20 +500,13 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
         collectionView.dataSource = self
         collectionView.delegate = self
         collectionView.register(ShaderCardCell.self, forCellWithReuseIdentifier: ShaderCardCell.reuseIdentifier)
-        emptyResults.text = "No matching shaders"
-        emptyResults.textColor = .white
-        emptyResults.textAlignment = .center
-        emptyResults.font = .systemFont(ofSize: 24)
-        emptyResults.accessibilityIdentifier = "no-matching-shaders"
-        collectionView.backgroundView = emptyResults
-        updateFilterControls()
         picker.contentView.addSubview(collectionView)
         picker.contentView.addLayoutGuide(cardsFocusGuide)
         cardsFocusGuide.preferredFocusEnvironments = [collectionView]
         collectionView.addLayoutGuide(lastRowFocusGuide)
         lastRowFocusGuide.isEnabled = false
         NSLayoutConstraint.activate([
-            cardsFocusGuide.topAnchor.constraint(equalTo: filterControls.bottomAnchor),
+            cardsFocusGuide.topAnchor.constraint(equalTo: heading.bottomAnchor),
             cardsFocusGuide.bottomAnchor.constraint(equalTo: collectionView.topAnchor),
             cardsFocusGuide.leadingAnchor.constraint(equalTo: collectionView.leadingAnchor),
             cardsFocusGuide.trailingAnchor.constraint(equalTo: collectionView.trailingAnchor),
@@ -570,7 +547,10 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
     }
 
     private var catalogLoadingMessage: String {
-        if catalogService.usesLocalNetwork, shaders.isEmpty { return localState.status.message }
+        if catalogService.usesLocalNetwork, shaders.isEmpty {
+            if case .connected = localState.status { return "Loading scenes…" }
+            return localState.status.message
+        }
         return session.hasCheckedCache ? "Downloading shaders…" : "Loading scenes…"
     }
 
@@ -583,8 +563,13 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
 
     private func updateNewShaderButton() {
         newShaderButton.isEnabled = session.activeShader != nil && pendingSelection == nil && requestsController?.canInput == true
-        newFromPhotoButton.isEnabled = newShaderButton.isEnabled
-        newFromPhotoButton.isHidden = photoCamera == nil || !localState.photosSupported
+        let offersPhoto = localState.photosSupported && photoCamera != nil
+        guard offersPhoto != (newShaderButton.menu != nil) else { return }
+        newShaderButton.menu = offersPhoto ? UIMenu(children: [
+            UIAction(title: "Describe with Text") { [weak self] _ in self?.openRequestInput() },
+            UIAction(title: "New from Photo") { [weak self] _ in self?.openPhotoCapture() }
+        ]) : nil
+        newShaderButton.showsMenuAsPrimaryAction = offersPhoto
     }
 
     var backAction: BackAction {
@@ -592,7 +577,7 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
         if let dialog = presentedViewController {
             if dialog.isBeingPresented || dialog.isBeingDismissed { return .ignore }
             // Other dialogs handle their own Back press.
-            return dialog === chooser ? .closeChooser : .system
+            return .system
         }
         // The request keyboard handles its own Back press.
         if requestsController?.isTyping == true { return .system }
@@ -639,7 +624,7 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
         updateInteractionState()
         (view as? ShowcaseMetalView)?.acceptsFocus = unavailableMessage != nil || (shaders.isEmpty && !catalogService.usesLocalNetwork)
         picker.isHidden = false
-        updateFilterControls()
+        updateGalleryControls()
         if pendingSelection == nil { updateStatus() }
         updateVisibleCards()
         guard !wasVisible else { return }
@@ -676,9 +661,6 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
             return
         }
         pickerIsVisible = false
-        chooser?.dismiss(animated: false)
-        chooser = nil
-        chooserSourceButton = nil
         returnFocusButton = nil
         emptyPickerFocusButton = nil
         emptyPickerRestoration.pending = false
@@ -711,7 +693,7 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
     @objc private func menuFromRemote() {
         switch receivedBackAction {
         case .openGallery: openPickerFromRemote()
-        case .closeGallery, .closeChooser: closePickerFromRemote()
+        case .closeGallery: closePickerFromRemote()
         case .ignore, .system: break
         }
     }
@@ -723,7 +705,7 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
         if pickerIsVisible, requestsController?.isTyping == true { returnFocusButton = newShaderButton }
     }
 
-    @objc private func openPhotoCapture() {
+    private func openPhotoCapture() {
         guard let photoCamera, presentedViewController == nil, session.activeShader != nil, pendingSelection == nil else { return }
         let capture = withDependencies(from: self) {
             PhotoCaptureViewController(camera: photoCamera) { [weak self] photo in self?.closePhotoCapture(using: photo) }
@@ -735,8 +717,8 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
     private func closePhotoCapture(using photo: Data?) {
         let resume = { [self] in
             if let photo { requestsController?.compose(photo: photo) }
-            if pickerIsVisible, requestsController?.isTyping == true { returnFocusButton = newFromPhotoButton }
-            else { restoreControlFocus(to: newFromPhotoButton) }
+            if pickerIsVisible, requestsController?.isTyping == true { returnFocusButton = newShaderButton }
+            else { restoreControlFocus(to: newShaderButton) }
         }
         // UIKit may have dismissed the camera already.
         if presentedViewController == nil { resume() } else { dismiss(animated: true, completion: resume) }
@@ -787,13 +769,13 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
     @objc private func previousScenePressed() { switchScene(by: -1) }
     @objc private func nextScenePressed() { switchScene(by: 1) }
 
-    /// Plays the neighboring scene in the Gallery's filtered order, wrapping at either end.
+    /// Plays the neighboring scene in the Gallery's order, wrapping at either end.
     func switchScene(by offset: Int) {
         // Count from a scene that is still loading so quick presses keep advancing.
         guard canSwitchScenes, let current = pendingSelection?.shader ?? session.activeShader else { return }
         let scenes = visibleShaders
         guard !scenes.isEmpty else { return }
-        // Filters or a catalog update can leave the current scene out. Start from the end being entered.
+        // A catalog update can leave the current scene out. Start from the end being entered.
         let index = scenes.firstIndex { $0.id == current.id }.map { $0 + offset } ?? (offset > 0 ? 0 : -1)
         chooseShader(scenes[(index + scenes.count) % scenes.count])
     }
@@ -805,14 +787,6 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
 
     @objc func closePickerFromRemote() {
         guard pickerIsVisible, unavailableMessage == nil else { return }
-        if let chooser, chooser.presentingViewController != nil {
-            let sender = chooserSourceButton
-            chooser.dismiss(animated: true) { [weak self] in self?.restoreControlFocus(to: sender) }
-            self.chooser = nil
-            chooserSourceButton = nil
-            return
-        }
-        chooser = nil
         hidePicker()
     }
 
@@ -851,10 +825,8 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
             statusLabel.text = loadingMessage(pendingSelection.shader)
         } else if case .selection(let shader, _) = session.failure?.operation {
             statusLabel.text = "Couldn’t load \(shader.title). Choose another shader."
-        } else if let active = renderer?.activeShader {
-            statusLabel.text = "Now showing \(active.title) · Select to play · Back to exit"
         } else {
-            statusLabel.text = "Select a shader to begin"
+            statusLabel.text = nil
         }
     }
 
@@ -931,38 +903,7 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
         }
     }
 
-    private func buildFilterControls() {
-        filterControls.axis = .horizontal
-        filterControls.spacing = 24
-        filterControls.alignment = .center
-        for (button, id) in [(collectionButton, "collection-filter"), (moodButton, "mood-filter"), (motionButton, "motion-filter"), (resetButton, "reset-filters"), (retryUpdatesButton, "retry-scene-updates")] {
-            button.accessibilityIdentifier = id
-            button.titleLabel?.font = .systemFont(ofSize: 20, weight: .medium)
-            filterControls.addArrangedSubview(button)
-            button.heightAnchor.constraint(equalToConstant: 54).isActive = true
-        }
-        collectionButton.addTarget(self, action: #selector(chooseCollection), for: .primaryActionTriggered)
-        moodButton.addTarget(self, action: #selector(chooseMood), for: .primaryActionTriggered)
-        motionButton.addTarget(self, action: #selector(chooseMotion), for: .primaryActionTriggered)
-        resetButton.addTarget(self, action: #selector(resetFilters), for: .primaryActionTriggered)
-        retryUpdatesButton.setTitle("Retry Updates", for: .normal)
-        retryUpdatesButton.isHidden = true
-        retryUpdatesButton.addTarget(self, action: #selector(retryUpdates), for: .primaryActionTriggered)
-    }
-
-    private func updateFilterControls() {
-        // Hidden filters keep their space, so the cards below don't move.
-        let showsFilters = !shaders.isEmpty && unavailableMessage == nil
-        filterControls.alpha = showsFilters ? 1 : 0
-        filterControls.isUserInteractionEnabled = showsFilters
-        collectionButton.setTitle("Collection: " + (collections.first { $0.id == collectionID }?.name ?? "All"), for: .normal)
-        moodButton.setTitle("Mood: " + (mood.isEmpty ? "Any" : mood.capitalized), for: .normal)
-        motionButton.setTitle("Motion: " + (motion.isEmpty ? "Any" : motion.capitalized), for: .normal)
-        moodButton.isHidden = catalog?.moods.isEmpty != false
-        motionButton.isHidden = catalog?.motions.isEmpty != false
-        resetButton.setTitle("Reset Filters", for: .normal)
-        resetButton.isHidden = collectionID == "all" && mood.isEmpty && motion.isEmpty
-        emptyResults.isHidden = shaders.isEmpty || !visibleShaders.isEmpty
+    private func updateGalleryControls() {
         updateCatalogNotice()
         updateCardsFocusGuide(focused: UIFocusSystem.focusSystem(for: view)?.focusedItem as? UIView)
     }
@@ -973,25 +914,22 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
         let wasFocused = UIFocusSystem.focusSystem(for: view)?.focusedItem === retryUpdatesButton
         retryUpdatesButton.isHidden = session.catalogUpdateFailure == nil
         retryUpdatesButton.isEnabled = !session.isRefreshing
-        if wasFocused, retryUpdatesButton.isHidden { restoreControlFocus(to: collectionButton) }
+        if wasFocused, retryUpdatesButton.isHidden { restoreControlFocus() }
     }
 
     private func updateCardsFocusGuide(focused: UIView?) {
         cardsFocusGuide.isEnabled = pickerIsVisible && unavailableMessage == nil && !visibleShaders.isEmpty
-            && (focused?.isDescendant(of: filterControls) == true || focused?.isDescendant(of: localControls) == true)
+            && (focused === retryUpdatesButton || focused?.isDescendant(of: localControls) == true)
     }
 
     @objc private func retryUpdates() {
         if let failure = session.catalogUpdateFailure { session.retry(failure) }
     }
 
-    private func refreshBrowsing(returningTo button: UIButton? = nil) {
+    private func refreshBrowsing() {
         let focused = UIFocusSystem.focusSystem(for: view)?.focusedItem as? UIButton
-        let focusedControl = focused?.isDescendant(of: filterControls) == true || focused?.isDescendant(of: localControls) == true ? focused : nil
-        if !collections.contains(where: { $0.id == collectionID }) { collectionID = "all" }
-        if catalog?.moods.contains(mood) != true { mood = "" }
-        if catalog?.motions.contains(motion) != true { motion = "" }
-        updateFilterControls()
+        let focusedControl = focused === retryUpdatesButton || focused?.isDescendant(of: localControls) == true ? focused : nil
+        updateGalleryControls()
         browsingIndexPath = browsingShaderID.flatMap { id in visibleShaders.firstIndex { $0.id == id }.map { IndexPath(item: $0, section: 0) } }
         browsingIndexPath = browsingIndexPath ?? (visibleShaders.isEmpty ? nil : preferredShaderIndexPath)
         browsingShaderID = browsingIndexPath.map { visibleShaders[$0.item].id }
@@ -1002,51 +940,16 @@ final class GameViewController: UIViewController, UICollectionViewDataSource, UI
             view.layoutIfNeeded()
             if let browsingIndexPath { collectionView.scrollToItem(at: browsingIndexPath, at: .centeredVertically, animated: false) }
             collectionView.layoutIfNeeded()
-            if chooser?.presentingViewController == nil { restoreControlFocus(to: button ?? focusedControl) }
+            restoreControlFocus(to: focusedControl)
         }
     }
 
     private func restoreControlFocus(to button: UIButton? = nil) {
         // While the keyboard is open, focus stays there.
         guard pickerIsVisible, requestsController?.isTyping != true else { return }
-        returnFocusButton = button.map { $0.isHidden || !$0.isEnabled ? collectionButton : $0 }
+        returnFocusButton = button
         defer { returnFocusButton = nil }
         setNeedsFocusUpdate()
         updateFocusIfNeeded()
     }
-
-    private func showOptions(_ title: String, values: [(String, String)], selected: String, sender: UIButton,
-                             apply: @escaping (String) -> Void) {
-        guard chooser?.presentingViewController == nil else { return }
-        chooserSourceButton = sender
-        let alert = UIAlertController(title: title, message: nil, preferredStyle: .alert)
-        for (value, label) in values {
-            let action = UIAlertAction(title: label, style: .default) { [weak self] _ in
-                apply(value)
-                self?.chooser = nil
-                self?.chooserSourceButton = nil
-                self?.refreshBrowsing(returningTo: sender)
-            }
-            alert.addAction(action)
-            if value == selected { alert.preferredAction = action }
-        }
-        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { [weak self] _ in
-            self?.chooser = nil
-            self?.chooserSourceButton = nil
-            self?.restoreControlFocus(to: sender)
-        })
-        chooser = alert
-        present(alert, animated: true)
-    }
-
-    @objc private func chooseCollection() {
-        showOptions("Collection", values: [("all", "All")] + collections.map { ($0.id, $0.name) }, selected: collectionID, sender: collectionButton) { [weak self] in self?.collectionID = $0 }
-    }
-    @objc private func chooseMood() {
-        showOptions("Mood", values: [("", "Any")] + (catalog?.moods ?? []).map { ($0, $0.capitalized) }, selected: mood, sender: moodButton) { [weak self] in self?.mood = $0 }
-    }
-    @objc private func chooseMotion() {
-        showOptions("Motion", values: [("", "Any")] + (catalog?.motions ?? []).map { ($0, $0.capitalized) }, selected: motion, sender: motionButton) { [weak self] in self?.motion = $0 }
-    }
-    @objc private func resetFilters() { collectionID = "all"; mood = ""; motion = ""; refreshBrowsing(returningTo: collectionButton) }
 }
